@@ -207,10 +207,16 @@ def test_sqla_w203_mutable_default():
 
 
 def test_sqla_w204_default_and_server_default():
-    """Column sets both default and server_default → SQLA-W204."""
-    findings = check("w204")
+    """Column sets both default and server_default → SQLA-W204 (off by default; needs explicit --select)."""
+    findings = check("w204", "--select", "SQLA-W204")
     assert "SQLA-W204" in codes(findings)
     assert all(f["code"] == "SQLA-W204" for f in findings), codes(findings)
+
+
+def test_sqla_w204_off_by_default():
+    """SQLA-W204 does not fire without an explicit --select."""
+    findings = check("w204")
+    assert "SQLA-W204" not in codes(findings)
 
 
 # ── 3xx foreign keys ───────────────────────────────────────────────────────────

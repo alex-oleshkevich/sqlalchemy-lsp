@@ -190,15 +190,39 @@ pub fn load_config(workspace_root: &Path) -> Config {
 
 // ── Diagnostic filtering ──────────────────────────────────────────────────────
 
-/// Remove diagnostics whose code matches any entry in `diag_config.ignore`.
-/// Supports exact code strings (`"SQLA-W303"`) and class tokens (`"SQLA-3xx"`).
+/// Codes that are off by default under the `recommended` preset (the
+/// default `select`). They only fire when explicitly named in `select`
+/// (a specific code or class token) or when `select` includes `"all"`.
+pub const DEFAULT_OFF: &[&str] = &["SQLA-W204"];
+
+/// Returns `true` if `select` explicitly names `code` — a specific code or a
+/// class token, not the `all`/`none`/`recommended` presets.
+fn explicitly_selected(select: &[String], code: &str) -> bool {
+    select.iter().any(|s| {
+        s != "all"
+            && s != "none"
+            && s != "recommended"
+            && (s == code || code_matches_class_token(code, s))
+    })
+}
+
+/// Returns `true` if `code` should be reported given `select`. Codes in
+/// [`DEFAULT_OFF`] are excluded under the default/`recommended` preset unless
+/// `select` explicitly names them, or `select` includes `"all"`.
+pub fn is_enabled_by_default(code: &str, select: &[String]) -> bool {
+    if select.iter().any(|s| s == "all") {
+        return true;
+    }
+    !DEFAULT_OFF.contains(&code) || explicitly_selected(select, code)
+}
+
+/// Remove diagnostics that are off by default (see [`DEFAULT_OFF`]) or whose
+/// code matches any entry in `diag_config.ignore`. Ignore supports exact code
+/// strings (`"SQLA-W303"`) and class tokens (`"SQLA-3xx"`).
 pub fn filter_diagnostics(
     diags: Vec<Diagnostic>,
     diag_config: &DiagnosticsConfig,
 ) -> Vec<Diagnostic> {
-    if diag_config.ignore.is_empty() {
-        return diags;
-    }
     diags
         .into_iter()
         .filter(|d| {
@@ -206,6 +230,9 @@ pub fn filter_diagnostics(
                 Some(NumberOrString::String(s)) => s.as_str(),
                 _ => return true,
             };
+            if !is_enabled_by_default(code_str, &diag_config.select) {
+                return false;
+            }
             !diag_config
                 .ignore
                 .iter()
@@ -326,6 +353,41 @@ mod tests {
     fn noqa_absent_returns_none() {
         assert!(NoqaMarker::parse("x = 1  # a normal comment").is_none());
         assert!(NoqaMarker::parse("x = 1").is_none());
+    }
+
+    // ── Default-off codes ───────────────────────────────────────────────────
+
+    #[test]
+    fn default_off_code_excluded_under_recommended() {
+        assert!(!is_enabled_by_default("SQLA-W204", &default_select()));
+    }
+
+    #[test]
+    fn default_off_code_included_when_explicitly_selected() {
+        let select = vec!["recommended".to_string(), "SQLA-W204".to_string()];
+        assert!(is_enabled_by_default("SQLA-W204", &select));
+    }
+
+    #[test]
+    fn default_off_code_included_under_select_all() {
+        assert!(is_enabled_by_default("SQLA-W204", &["all".to_string()]));
+    }
+
+    #[test]
+    fn non_default_off_code_included_under_recommended() {
+        assert!(is_enabled_by_default("SQLA-W303", &default_select()));
+    }
+
+    #[test]
+    fn filter_diagnostics_drops_default_off_code() {
+        let diag = Diagnostic {
+            range: Default::default(),
+            code: Some(NumberOrString::String("SQLA-W204".to_string())),
+            message: String::new(),
+            ..Default::default()
+        };
+        let diags = filter_diagnostics(vec![diag], &DiagnosticsConfig::default());
+        assert!(diags.is_empty());
     }
 
     // ── REQ-CFG-01: per-key merge ─────────────────────────────────────────────

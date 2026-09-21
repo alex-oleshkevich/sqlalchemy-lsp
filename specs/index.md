@@ -76,6 +76,7 @@
 | [ADR-006](decisions/ADR-006-debounce-and-generation-counter.md) | Debounce + generation counter | 2026-06-17 | ✅ |
 | [ADR-007](decisions/ADR-007-companion-to-python-lsp.md) | Companion to a Python LSP, not a replacement | 2026-06-17 | ✅ |
 | [ADR-008](decisions/ADR-008-default-off-missing-column-comment.md) | `SQLA-I207` ships off by default (amends ADR-003) | 2026-06-18 | ✅ |
+| [ADR-009](decisions/ADR-009-default-off-default-and-server-default.md) | `SQLA-W204` ships off by default (amends ADR-003) | 2026-09-21 | ✅ |
 
 ## Deprecated
 
@@ -99,6 +100,7 @@ When you author or change a spec, update its row here in the same edit. When a s
 
 ## Changelog
 
+- **2026-09-21** — `SQLA-W204` (default-and-server-default) now ships **off by default** ([ADR-009](decisions/ADR-009-default-off-default-and-server-default.md), amending ADR-003): the off-by-default set is now four rules (`H416`/`H602` as shaky heuristics, `I207`/`W204` as opt-in style). Propagated through `F02` (v0.5) and `E15` (v0.5).
 - **2026-06-18** — **Approved the whole suite:** F06–F16 flipped to ✅ (all features and foundations are now Approved; only the `F00` template remains a boilerplate).
 - **2026-06-18** — Added Alembic diagnostic **`SQLA-W704` null-constraint-name** (a migration passing `None` as a constraint name) to `F13`, with the `null-constraint-name` fixture in `E17`.
 - **2026-06-18** — F08 narrowed to Alembic-revision workspace symbols (search a migration by revision id or message); it no longer provides a document-symbol outline or model/table/column search. Updated its index row.

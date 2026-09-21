@@ -306,14 +306,15 @@ fn noqa_suppresses(line: &str, code: &str) -> bool {
 
 fn apply_filter(findings: &mut Vec<Finding>, select: &[String], ignore: &[String]) {
     findings.retain(|f| {
-        let included =
-            if select.is_empty() || select.iter().any(|s| s == "all" || s == "recommended") {
-                true
-            } else if select.iter().any(|s| s == "none") {
-                false
-            } else {
-                select.iter().any(|s| matches_filter(&f.code, s))
-            };
+        let included = if select.iter().any(|s| s == "all") {
+            true
+        } else if select.is_empty() || select.iter().any(|s| s == "recommended") {
+            crate::config::is_enabled_by_default(&f.code, select)
+        } else if select.iter().any(|s| s == "none") {
+            false
+        } else {
+            select.iter().any(|s| matches_filter(&f.code, s))
+        };
 
         if !included {
             return false;
@@ -625,6 +626,67 @@ mod tests {
         let mut findings = vec![finding("SQLA-W303"), finding("SQLA-W402")];
         apply_filter(&mut findings, &["all".to_string()], &[]);
         assert_eq!(findings.len(), 2);
+    }
+
+    #[test]
+    fn req_cli_04_default_off_excluded_by_default() {
+        let finding = |code: &str| super::Finding {
+            rel_path: "x.py".to_string(),
+            code: code.to_string(),
+            message: String::new(),
+            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 5,
+            fix_kind: FixKind::None,
+            source_line: None,
+        };
+
+        let mut findings = vec![finding("SQLA-W204"), finding("SQLA-W303")];
+        apply_filter(&mut findings, &[], &[]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "SQLA-W303");
+    }
+
+    #[test]
+    fn req_cli_04_default_off_included_via_select_all() {
+        let finding = |code: &str| super::Finding {
+            rel_path: "x.py".to_string(),
+            code: code.to_string(),
+            message: String::new(),
+            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 5,
+            fix_kind: FixKind::None,
+            source_line: None,
+        };
+
+        let mut findings = vec![finding("SQLA-W204")];
+        apply_filter(&mut findings, &["all".to_string()], &[]);
+        assert_eq!(findings.len(), 1);
+    }
+
+    #[test]
+    fn req_cli_04_default_off_included_via_explicit_select() {
+        let finding = |code: &str| super::Finding {
+            rel_path: "x.py".to_string(),
+            code: code.to_string(),
+            message: String::new(),
+            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 5,
+            fix_kind: FixKind::None,
+            source_line: None,
+        };
+
+        let mut findings = vec![finding("SQLA-W204")];
+        apply_filter(&mut findings, &["SQLA-W204".to_string()], &[]);
+        assert_eq!(findings.len(), 1);
     }
 
     #[test]
