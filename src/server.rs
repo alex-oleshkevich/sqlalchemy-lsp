@@ -96,26 +96,45 @@ impl Backend {
     /// Bump the generation counter and schedule a debounced Pass 2 (~300 ms).
     /// Any previously pending Pass 2 task is aborted.
     fn schedule_relink(&self) {
-        let target = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let old = {
-            let mut guard = self.debounce_handle.lock().unwrap();
-            let state = Arc::clone(&self.state);
-            let gen_counter = Arc::clone(&self.generation);
-            let client = self.client.clone();
-            let refresh = self.supports_inlay_hint_refresh.load(Ordering::Relaxed);
-            let handle = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                // Discard this Pass 2 if a newer change has superseded it.
-                if gen_counter.load(Ordering::SeqCst) != target {
-                    return;
-                }
-                run_pass2(&state, &client, refresh).await;
-            });
-            guard.replace(handle)
-        };
-        if let Some(h) = old {
-            h.abort();
-        }
+        spawn_relink_debounce(
+            &self.state,
+            &self.generation,
+            &self.debounce_handle,
+            &self.client,
+            self.supports_inlay_hint_refresh.load(Ordering::Relaxed),
+        );
+    }
+}
+
+/// Free-function core of [`Backend::schedule_relink`], callable from spawned Pass 1
+/// tasks too (see `did_open`/`did_change`/`did_save`) — it must run *after* Pass 1
+/// has stored this edit's facts, not before, or Pass 2 can relink on stale state
+/// with no later relink ever correcting it.
+fn spawn_relink_debounce(
+    state: &Arc<WorkspaceState>,
+    generation: &Arc<AtomicU64>,
+    debounce_handle: &Arc<Mutex<Option<JoinHandle<()>>>>,
+    client: &Client,
+    refresh: bool,
+) {
+    let target = generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let old = {
+        let mut guard = debounce_handle.lock().unwrap();
+        let state = Arc::clone(state);
+        let gen_counter = Arc::clone(generation);
+        let client = client.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Discard this Pass 2 if a newer change has superseded it.
+            if gen_counter.load(Ordering::SeqCst) != target {
+                return;
+            }
+            run_pass2(&state, &client, refresh).await;
+        });
+        guard.replace(handle)
+    };
+    if let Some(h) = old {
+        h.abort();
     }
 }
 
@@ -320,13 +339,25 @@ impl LanguageServer for Backend {
         let source = params.text_document.text;
         tracing::debug!(uri = uri.as_str(), bytes = source.len(), "did_open");
         self.state.open_uris.insert(uri.clone(), ());
-        {
-            let lock = self.uri_lock(&uri);
+        // Pass 1 (parse + publish diagnostics) is a client round-trip; run it off the
+        // request-handling concurrency slot so a burst of edits can't stall the server.
+        // The per-URI lock still serializes it against other did_open/did_change/did_save
+        // for the same file, so ordering is preserved.
+        let state = Arc::clone(&self.state);
+        let client = self.client.clone();
+        let lock = self.uri_lock(&uri);
+        let generation = Arc::clone(&self.generation);
+        let debounce_handle = Arc::clone(&self.debounce_handle);
+        let refresh = self.supports_inlay_hint_refresh.load(Ordering::Relaxed);
+        tokio::spawn(async move {
             let _guard = lock.lock().await;
-            self.state.file_sources.insert(uri.clone(), source.clone());
-        }
-        run_pass1(uri.clone(), source, &self.state, &self.client).await;
-        self.schedule_relink();
+            state.file_sources.insert(uri.clone(), source.clone());
+            run_pass1(uri, source, &state, &client).await;
+            // Only schedule Pass 2 once Pass 1 has actually stored this edit's facts —
+            // otherwise the debounce timer can fire on stale state with nothing to
+            // correct it afterward.
+            spawn_relink_debounce(&state, &generation, &debounce_handle, &client, refresh);
+        });
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
@@ -337,22 +368,27 @@ impl LanguageServer for Backend {
             "did_change"
         );
         let encoding = self.encoding();
-        // Apply incremental edits atomically: serialize per-URI so burst changes land in order.
-        let new_source = {
-            let lock = self.uri_lock(&uri);
+        // Apply incremental edits and run Pass 1 off the request-handling concurrency slot
+        // (see did_open); the per-URI lock keeps burst changes landing in order.
+        let state = Arc::clone(&self.state);
+        let client = self.client.clone();
+        let lock = self.uri_lock(&uri);
+        let content_changes = params.content_changes;
+        let generation = Arc::clone(&self.generation);
+        let debounce_handle = Arc::clone(&self.debounce_handle);
+        let refresh = self.supports_inlay_hint_refresh.load(Ordering::Relaxed);
+        tokio::spawn(async move {
             let _guard = lock.lock().await;
-            let current = self
-                .state
+            let current = state
                 .file_sources
                 .get(&uri)
                 .map(|s| s.clone())
                 .unwrap_or_default();
-            let next = apply_changes(&current, &params.content_changes, &encoding);
-            self.state.file_sources.insert(uri.clone(), next.clone());
-            next
-        };
-        run_pass1(uri.clone(), new_source, &self.state, &self.client).await;
-        self.schedule_relink();
+            let next = apply_changes(&current, &content_changes, &encoding);
+            state.file_sources.insert(uri.clone(), next.clone());
+            run_pass1(uri, next, &state, &client).await;
+            spawn_relink_debounce(&state, &generation, &debounce_handle, &client, refresh);
+        });
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
@@ -363,8 +399,18 @@ impl LanguageServer for Backend {
             .text
             .or_else(|| self.state.file_sources.get(&uri).map(|s| s.clone()));
         if let Some(src) = source {
-            run_pass1(uri, src, &self.state, &self.client).await;
-            self.schedule_relink();
+            // Off the concurrency slot, same as did_open/did_change.
+            let state = Arc::clone(&self.state);
+            let client = self.client.clone();
+            let lock = self.uri_lock(&uri);
+            let generation = Arc::clone(&self.generation);
+            let debounce_handle = Arc::clone(&self.debounce_handle);
+            let refresh = self.supports_inlay_hint_refresh.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                let _guard = lock.lock().await;
+                run_pass1(uri, src, &state, &client).await;
+                spawn_relink_debounce(&state, &generation, &debounce_handle, &client, refresh);
+            });
         }
     }
 

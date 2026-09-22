@@ -336,7 +336,7 @@ fn line_prefix(source: &str, line: u32, col: u32) -> String {
     source
         .lines()
         .nth(line as usize)
-        .map(|l| l[..col.min(l.len() as u32) as usize].to_string())
+        .map(|l| l[..crate::util::positions::safe_byte_col(l, col as usize)].to_string())
         .unwrap_or_default()
 }
 
@@ -1393,5 +1393,16 @@ mod tests {
         // This line ends with "title.lower()" and cursor is inside lower() call
         // but "lower" is not an SA call, so should return None
         assert!(provide_completions(&u, src, pos, &state).is_none());
+    }
+
+    // ── Non-char-boundary column safety ──────────────────────────────────────
+
+    #[test]
+    fn line_prefix_does_not_panic_mid_multibyte_char() {
+        // "х" (Cyrillic) is bytes 2..4; col=3 lands inside it.
+        let src = "x х y";
+        assert_eq!(line_prefix(src, 0, 3), "x ");
+        // Also safe when col is past the line entirely.
+        assert_eq!(line_prefix(src, 0, 1000), src);
     }
 }

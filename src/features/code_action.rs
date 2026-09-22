@@ -469,7 +469,7 @@ fn find_closing_paren_of_call(source: &str, full_range: MRange) -> Option<Positi
     } else {
         line.len()
     };
-    let search_col = end_col.min(line.len());
+    let search_col = crate::util::positions::safe_byte_col(line, end_col);
 
     // Search backwards for the last ')' on the end line
     let pos = line[..search_col].rfind(')')?;

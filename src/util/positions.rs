@@ -50,6 +50,22 @@ pub fn position_to_offset(source: &str, pos: Position, encoding: &PositionEncodi
     (line_start + char_offset).min(source.len())
 }
 
+/// Clamp a raw LSP `character` value to the nearest valid UTF-8 char boundary
+/// in `line`, never past its byte length.
+///
+/// Feature handlers that slice a line directly by `pos.character` (rather than
+/// going through [`position_to_offset`]) treat it as a raw byte offset; under
+/// UTF-16 encoding, or when the position is stale relative to the current
+/// text, that offset can land mid-character and panic on `line[..idx]`. This
+/// snaps it back to a safe boundary instead.
+pub fn safe_byte_col(line: &str, col: usize) -> usize {
+    let mut idx = col.min(line.len());
+    while idx > 0 && !line.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 fn character_to_byte(line: &str, character: u32, encoding: &PositionEncodingKind) -> usize {
     if *encoding == PositionEncodingKind::UTF8 {
         (character as usize).min(line.len())
@@ -204,5 +220,16 @@ mod tests {
             let back = position_to_offset(src, pos, enc);
             assert_eq!(back, byte_offset, "round-trip failed at byte {byte_offset}");
         }
+    }
+
+    #[test]
+    fn safe_byte_col_snaps_to_boundary() {
+        // "х" (Cyrillic) occupies bytes 2..4 of "x х y".
+        let line = "x х y";
+        assert_eq!(safe_byte_col(line, 0), 0);
+        assert_eq!(safe_byte_col(line, 2), 2); // already a boundary
+        assert_eq!(safe_byte_col(line, 3), 2); // mid-char -> snaps back
+        assert_eq!(safe_byte_col(line, 4), 4); // already a boundary
+        assert_eq!(safe_byte_col(line, 1000), line.len()); // clamps past end
     }
 }

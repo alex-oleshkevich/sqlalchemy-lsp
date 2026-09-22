@@ -446,10 +446,10 @@ fn model_card(model: &Model, state: &WorkspaceState) -> String {
 /// is not on an identifier character.
 fn word_at(source: &str, pos: Position) -> Option<(String, crate::model::types::Range)> {
     let line = source.lines().nth(pos.line as usize)?;
-    let col = pos.character as usize;
-    if col > line.len() {
+    if pos.character as usize > line.len() {
         return None;
     }
+    let col = crate::util::positions::safe_byte_col(line, pos.character as usize);
     let start = line[..col]
         .rfind(|c: char| !c.is_alphanumeric() && c != '_')
         .map(|i| i + 1)
@@ -1212,5 +1212,12 @@ mod tests {
             .file_sources
             .insert(router_uri.clone(), router_src.to_string());
         assert!(provide_hover(&router_uri, pos(0, 4), &state).is_none());
+    }
+
+    #[test]
+    fn word_at_does_not_panic_mid_multibyte_char() {
+        // "х" (Cyrillic) occupies bytes 2..4; character=3 lands inside it.
+        let src = "x х y";
+        let _ = word_at(src, pos(0, 3));
     }
 }

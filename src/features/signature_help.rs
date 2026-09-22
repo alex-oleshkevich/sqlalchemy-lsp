@@ -404,8 +404,8 @@ pub fn provide_signature_help(
     state: &WorkspaceState,
 ) -> Option<SignatureHelp> {
     let line = source.lines().nth(pos.line as usize)?;
-    let col = pos.character as usize;
-    let prefix = &line[..col.min(line.len())];
+    let col = crate::util::positions::safe_byte_col(line, pos.character as usize);
+    let prefix = &line[..col];
 
     let (base_name, open) = innermost_call(prefix)?;
     let active = active_param_from_open(prefix, open);
@@ -647,5 +647,14 @@ mod tests {
         let u = uri("file:///plain.py");
         let src = "result = print(";
         assert!(provide_signature_help(&u, src, pos(0, src.len() as u32), &state).is_none());
+    }
+
+    #[test]
+    fn does_not_panic_mid_multibyte_char() {
+        // "х" (Cyrillic) occupies bytes 2..4; character=3 lands inside it.
+        let state = WorkspaceState::new();
+        let u = uri("file:///plain.py");
+        let src = "x х y";
+        assert!(provide_signature_help(&u, src, pos(0, 3), &state).is_none());
     }
 }
