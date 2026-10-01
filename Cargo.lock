@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "sqlalchemy-lsp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "clap",
  "dashmap",
