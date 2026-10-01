@@ -89,6 +89,33 @@ pub struct ColumnArgs {
     pub default: Option<String>,
     /// Source text of the `server_default=` argument, if present.
     pub server_default: Option<String>,
+    /// A bare `x: Mapped[Name]` whose `Name` is imported but not a known `Annotated` alias
+    /// (e.g. one defined in an installed library). Its real `mapped_column(...)` args are unknown.
+    pub unresolved_alias: bool,
+}
+
+impl ColumnArgs {
+    /// Layers `self` (what a column sets itself) over `base` (an `Annotated` alias).
+    /// Flags accumulate; `nullable`, `default` and `server_default` take `self`'s value
+    /// only when `self` actually set one.
+    pub fn over(self, base: &ColumnArgs) -> ColumnArgs {
+        let sets_nullable = self.explicit_nullable_false || self.explicit_nullable_true;
+        ColumnArgs {
+            primary_key: self.primary_key || base.primary_key,
+            nullable: if sets_nullable {
+                self.nullable
+            } else {
+                base.nullable
+            },
+            explicit_nullable_false: self.explicit_nullable_false || base.explicit_nullable_false,
+            explicit_nullable_true: self.explicit_nullable_true || base.explicit_nullable_true,
+            unique: self.unique || base.unique,
+            index: self.index || base.index,
+            default: self.default.or_else(|| base.default.clone()),
+            server_default: self.server_default.or_else(|| base.server_default.clone()),
+            unresolved_alias: false,
+        }
+    }
 }
 
 impl Default for ColumnArgs {
@@ -102,6 +129,7 @@ impl Default for ColumnArgs {
             index: false,
             default: None,
             server_default: None,
+            unresolved_alias: false,
         }
     }
 }

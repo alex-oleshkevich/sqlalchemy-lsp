@@ -119,7 +119,11 @@ fn w104_missing_primary_key(model: &Model, out: &mut Vec<Diagnostic>) {
     if model.table_name.is_none() {
         return; // abstract or base class — W101 handles this separately
     }
-    let has_pk_col = model.columns.values().any(|c| c.args.primary_key);
+    // An imported alias we cannot read may itself be `mapped_column(primary_key=True)`.
+    let has_pk_col = model
+        .columns
+        .values()
+        .any(|c| c.args.primary_key || c.args.unresolved_alias);
     let has_pk_constraint = model
         .table_args
         .iter()
@@ -522,6 +526,7 @@ mod tests {
                 index: false,
                 default: None,
                 server_default: None,
+                unresolved_alias: false,
             },
             foreign_key: None,
             doc: None,

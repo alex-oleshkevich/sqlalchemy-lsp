@@ -790,6 +790,7 @@ mod tests {
                 index: false,
                 default: None,
                 server_default: None,
+                unresolved_alias: false,
             },
             foreign_key: None,
             doc: None,
@@ -816,6 +817,7 @@ mod tests {
                 index: false,
                 default: None,
                 server_default: None,
+                unresolved_alias: false,
             },
             foreign_key: Some(ForeignKeyRef {
                 table: table.to_string(),

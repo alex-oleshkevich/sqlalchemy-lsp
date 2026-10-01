@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.3   ·   **Last updated:** 2026-06-18
+> **Version:** 0.4   ·   **Last updated:** 2026-09-30
 >
 > **Purpose:** How the server turns Python source into the facts [E07](E07-data-model.md) defines — the tree-sitter walk, the detection indicators that decide what to look at, what counts as a model, the per-file symbol table that resolves every import alias, and the resolution rules for annotated columns, forward references, and user-defined base classes.
 >
@@ -132,6 +132,8 @@ The relationship check happens before the column check, because a relationship a
 
 If the body assigns the same attribute name twice, the later one wins in `columns`, and the earlier one's name range is pushed onto `duplicate_columns` — the raw material for the duplicate-column diagnostic (`SQLA-E103`).
 
+The walk also reads the non-annotated forms that declare columns or table facts. A plain `x = Column(...)` (SQLAlchemy 1.x style, with `Column` resolved through the symbol table) is a column with an unknown mapped type. `__table__ = Table("items", metadata, Column("id", ..., primary_key=True))` supplies the table name and its columns. `__abstract__ = True` marks a class that declares members but is not itself a model. `__mapper_args__ = {"primary_key": [...]}` marks the named columns as primary keys.
+
 ### 5.5 Import & symbol resolution
 
 Everything downstream depends on knowing what a name *means*. SQLAlchemy code aliases names constantly — `import sqlalchemy as sa`, `from sqlalchemy.orm import relationship as rel`, `from sqlalchemy import String as Str`, `from .models import Base as SuperBase`, `from .users import User as SomeUser`. The extractor resolves all of them through one per-file **symbol table**, so the rest of the walk reasons about *canonical* identities, never surface spellings. Resolve by what a name is *bound to*, never by how it's spelled.
@@ -196,6 +198,8 @@ Resolution keys off the binding, never the spelling — which cuts both ways:
 - A name that merely *looks* like a SQLAlchemy symbol but is bound to something else — `from mypkg import Thing as String` — is **not** treated as SQLAlchemy's `String`. The surface text is ignored; the binding wins. (This is the negative half of alias support, and it prevents a whole class of false positives.)
 - A name that can't be resolved — it came from `from sqlalchemy import *`, a dynamic re-export, or a module the workspace hasn't indexed — is left unresolved. The construct is handled conservatively and the reference stays silent rather than mis-resolved (P4). Star imports are resolved best-effort against the known SQLAlchemy export set; anything ambiguous stays unresolved.
 
+A dotted reference whose first segment is a from-import binding resolves through that binding: after `from sqlalchemy import orm`, `orm.mapped_column` and `orm.relationship` resolve to `sqlalchemy.orm.*`, the same as the `import sqlalchemy.orm as so` form.
+
 ### 5.6 Resolution rule (a): `Annotated[...]` columns
 
 SQLAlchemy 2.0 lets column configuration travel inside the type via `Annotated`, often funneled through a `registry`. Extraction resolves both.
@@ -203,6 +207,10 @@ SQLAlchemy 2.0 lets column configuration travel inside the type via `Annotated`,
 **REQ-EXTRACT-08a — Unwrap `Annotated[...]` to its base type and merge any embedded `mapped_column`.**
 
 A column can carry its config in the annotation rather than the value. Take `Mapped[Annotated[int, mapped_column(primary_key=True)]]` — the real type is `int`, and the `mapped_column(primary_key=True)` inside the `Annotated` configures it exactly as a value-side `mapped_column` would. Extraction unwraps `Annotated[T, …]` to `T` for the `MappedType`, and reads any `mapped_column(...)` found among the `Annotated` metadata into the same `ColumnArgs`/`ForeignKeyRef` it would read from the value side.
+
+An alias is also recognised when written as a PEP 695 `type X = Annotated[...]` statement, when it calls a qualified `orm.mapped_column(...)`, or when it wraps another alias (`Annotated[IntPk, "doc"]` inherits `IntPk`'s arguments). When a column carries both an alias and its own `mapped_column(...)` — `id: Mapped[IntPk] = mapped_column(sa.Identity())` — the two merge as SQLAlchemy merges them: flags accumulate, and `nullable`, `default` and `server_default` come from the value side only where it sets them.
+
+A bare `x: Mapped[Name]` whose `Name` is imported from a module other than the standard-library type modules or `sqlalchemy`, and is not a known alias, is marked `unresolved_alias`: the alias may live in an installed package the server does not read. Rules that would conclude "this column has no primary key" stay silent for such a model (unresolvable → silence, REQ-EXTRACT-07g).
 
 **REQ-EXTRACT-08b — Resolve `registry` / `type_annotation_map` aliases to their underlying column config.**
 
@@ -257,6 +265,8 @@ The walk treats a class as a declarative base if it extends a known SQLAlchemy a
 > **Warning:** This is the subtle one. A literal allow-list of `["DeclarativeBase", "Base"]` (as the legacy code used) misfires two ways: it treats *any* class named `Base` as a base even when it isn't one, and it misses a project base named `Model` or `Entity`. Resolution by inheritance chain is what gets both right.
 
 Base resolution also carries the base's **`MetaData`**, including its `naming_convention=`. The no-naming-convention lint (`SQLA-H107`) reads the *resolved* base's `MetaData` — so a model inheriting a `Base` that sets a `naming_convention` is clean, while one whose resolved base sets none is flagged. The rule reads the resolved base, never the literal `DeclarativeBase`, which never carries a project convention.
+
+`MappedAsDataclass` is a mixin, not a base: `class M(MappedAsDataclass, Base)` is a model, and only `class B(MappedAsDataclass)` with no other base is a base. A model inherits the columns and relationships of same-file bases that do not declare their own `__tablename__` — mixins, `__abstract__` classes and a shared `Base` — and of their ancestors; a child's own declaration wins. A base that declares a table is joined-table inheritance and is not merged. Bases imported from other files are not followed.
 
 ### 5.10 Alembic extraction
 
@@ -388,6 +398,7 @@ Each row is tested twice — plain and aliased — and both must yield the same 
 
 ## 17. Changelog
 
+- **2026-09-30** — v0.4: the class-body walk reads `x = Column(...)`, `__table__`, `__abstract__` and `__mapper_args__` primary keys (§5.4); dotted names through a from-import binding resolve (§5.5); aliases cover PEP 695, qualified calls and nested aliases, merge with a value-side `mapped_column`, and an unreadable imported alias is marked `unresolved_alias` (§5.6); `MappedAsDataclass` is a mixin and same-file mixin/abstract bases are inherited (§5.9).
 - **2026-06-18** — v0.3: REQ-EXTRACT-10 now also captures the revision **message** (from the filename slug and the module docstring's first line) into `MigrationFile.message`, feeding the narrowed [F08](../features/F08-symbols.md) Alembic-revision workspace symbols.
 - **2026-06-18** — Approved.
 - **2026-06-18** — v0.2: generalized §5.5 from relationship-only alias tracking into full **import & symbol resolution** — a per-file symbol table (REQ-EXTRACT-07) resolving aliased modules, constructs, column types, bases, models, and typing helpers (REQ-EXTRACT-07b–07g), including the symbol-vs-string model-reference distinction and the resolve-by-binding-not-spelling negative rule. Added the §11 Testing section with the plain-vs-aliased resolution matrix, complex/combined cases, and the requirement-coverage table; added the alias edge cases in §10.

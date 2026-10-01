@@ -376,6 +376,7 @@ mod tests {
                 index: false,
                 default: None,
                 server_default: None,
+                unresolved_alias: false,
             },
             foreign_key: fk.map(|(t, c)| ForeignKeyRef {
                 table: t.to_string(),

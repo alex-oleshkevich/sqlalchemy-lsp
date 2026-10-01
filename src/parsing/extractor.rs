@@ -46,6 +46,10 @@ impl SymbolTable {
             if let Some(module_path) = self.module_aliases.get(prefix) {
                 return Some(format!("{}.{}", module_path, rest));
             }
+            // `from sqlalchemy import orm` binds a submodule: `orm.mapped_column`
+            if let Some(b) = self.bindings.get(prefix) {
+                return Some(format!("{}.{}.{}", b.module, b.name, rest));
+            }
         }
         for m in &self.star_imports {
             if is_known_sa_export(m, name) {
@@ -70,6 +74,13 @@ impl SymbolTable {
         matches!(
             self.resolve(local).as_deref(),
             Some("sqlalchemy.orm.mapped_column" | "sqlalchemy.mapped_column")
+        )
+    }
+
+    pub fn is_column(&self, local: &str) -> bool {
+        matches!(
+            self.resolve(local).as_deref(),
+            Some("sqlalchemy.Column" | "sqlalchemy.schema.Column")
         )
     }
 
@@ -282,28 +293,43 @@ fn collect_annotated_aliases(root: Node, source: &[u8], st: &mut SymbolTable) {
     let mut c = root.walk();
     for node in root.named_children(&mut c) {
         let stmt = unwrap_expr_stmt(node);
-        if stmt.kind() != "assignment" {
-            continue;
-        }
-        if stmt.child_by_field_name("type").is_some() {
-            continue; // annotated assignment, not a type alias
-        }
-        let Some(left) = stmt.child_by_field_name("left") else {
+        let (left, right) = match stmt.kind() {
+            // `X = Annotated[...]` (a typed `X: T = ...` is not an alias)
+            "assignment" if stmt.child_by_field_name("type").is_none() => (
+                stmt.child_by_field_name("left"),
+                stmt.child_by_field_name("right"),
+            ),
+            // PEP 695: `type X = Annotated[...]`; both sides are wrapped in a `type` node
+            "type_alias_statement" => (
+                stmt.child_by_field_name("left")
+                    .and_then(|n| n.named_child(0)),
+                stmt.child_by_field_name("right")
+                    .and_then(|n| n.named_child(0)),
+            ),
+            _ => continue,
+        };
+        let (Some(left), Some(right)) = (left, right) else {
             continue;
         };
         if left.kind() != "identifier" {
             continue;
         }
         let name = node_text(left, source).to_string();
-        let Some(right) = stmt.child_by_field_name("right") else {
-            continue;
-        };
         // Use import-aware resolution: handles Annotated, typing.Annotated, any alias
         if !rhs_is_annotated_subscript(right, source, st) {
             continue;
         }
-        if let Some(mc_args) = find_mapped_column_call_in_subtree(right, source) {
-            let (col_args, _) = parse_mapped_column_args(&mc_args, source, st);
+        let args = if let Some(mc_args) = find_mapped_column_call_in_subtree(right, source, st) {
+            Some(parse_mapped_column_args(&mc_args, source, st).0)
+        } else {
+            // `Annotated[OtherAlias, ...]` inherits the inner alias's column args
+            right.child_by_field_name("subscript").and_then(|inner| {
+                st.annotated_column_args
+                    .get(node_text(inner, source))
+                    .cloned()
+            })
+        };
+        if let Some(col_args) = args {
             st.annotated_column_args.insert(name, col_args);
         }
     }
@@ -332,19 +358,20 @@ fn is_annotated_name(name: &str, sym: &SymbolTable) -> bool {
 fn find_mapped_column_call_in_subtree<'tree>(
     node: Node<'tree>,
     source: &[u8],
+    sym: &SymbolTable,
 ) -> Option<Node<'tree>> {
     if node.kind() == "call" {
         let func_name = node
             .child_by_field_name("function")
             .map(|n| node_text(n, source))
             .unwrap_or("");
-        if func_name == "mapped_column" {
+        if func_name == "mapped_column" || sym.is_mapped_column(func_name) {
             return node.child_by_field_name("arguments");
         }
     }
     let mut c = node.walk();
     for child in node.named_children(&mut c) {
-        if let Some(result) = find_mapped_column_call_in_subtree(child, source) {
+        if let Some(result) = find_mapped_column_call_in_subtree(child, source, sym) {
             return Some(result);
         }
     }
@@ -399,12 +426,23 @@ pub fn extract_models(
         }
     }
 
+    let mut local = LocalClasses::new();
+    let mut c = root.walk();
+    for node in root.named_children(&mut c) {
+        if let Some(n) = node
+            .child_by_field_name("name")
+            .filter(|_| node.kind() == "class_definition")
+        {
+            local.insert(node_text(n, bytes).to_string(), node);
+        }
+    }
+
     // Second pass: extract ORM models
     let mut models = Vec::new();
     let mut c = root.walk();
     for node in root.named_children(&mut c) {
         if node.kind() == "class_definition" {
-            if let Some(model) = try_extract_model(&node, bytes, &sym, &bases) {
+            if let Some(model) = try_extract_model(&node, bytes, &sym, &bases, &local) {
                 models.push(model);
             }
         }
@@ -421,9 +459,14 @@ fn class_is_declarative_base(class_node: &Node, source: &[u8], sym: &SymbolTable
     let Some(args) = class_node.child_by_field_name("superclasses") else {
         return false;
     };
+    let sole_base = args.named_child_count() == 1;
     let mut c = args.walk();
     for base in args.named_children(&mut c) {
-        if sym.is_sa_abstract_base(node_text(base, source)) {
+        let text = node_text(base, source);
+        // `MappedAsDataclass` is a mixin: `class M(MappedAsDataclass, Base)` is a model.
+        let dataclass_mixin =
+            sym.resolve(text).as_deref() == Some("sqlalchemy.orm.MappedAsDataclass");
+        if sym.is_sa_abstract_base(text) && (sole_base || !dataclass_mixin) {
             return true;
         }
     }
@@ -455,7 +498,7 @@ fn class_body_has_tablename(class_node: &Node, source: &[u8]) -> bool {
         let stmt = unwrap_expr_stmt(outer);
         if stmt.kind() == "assignment" {
             if let Some(left) = stmt.child_by_field_name("left") {
-                if node_text(left, source) == "__tablename__" {
+                if matches!(node_text(left, source), "__tablename__" | "__table__") {
                     return true;
                 }
             }
@@ -466,11 +509,15 @@ fn class_body_has_tablename(class_node: &Node, source: &[u8]) -> bool {
 
 // ── Model extraction ──────────────────────────────────────────────────────────
 
+/// Class names defined at module level, for resolving same-file bases.
+type LocalClasses<'tree> = HashMap<String, Node<'tree>>;
+
 fn try_extract_model(
     class_node: &Node,
     source: &[u8],
     sym: &SymbolTable,
     bases: &BaseRegistry,
+    local: &LocalClasses,
 ) -> Option<Model> {
     let name_node = class_node.child_by_field_name("name")?;
     let name = node_text(name_node, source).to_string();
@@ -482,31 +529,51 @@ fn try_extract_model(
         return None;
     }
 
-    let name_range = ts_range(name_node);
-    let full_range = ts_range(*class_node);
-    let bases_list = extract_base_names(class_node, source);
-
-    let Some(body) = class_node.child_by_field_name("body") else {
-        return Some(Model {
-            name,
-            table_name: None,
-            bases: bases_list,
-            columns: HashMap::new(),
-            relationships: HashMap::new(),
-            table_args: Vec::new(),
-            duplicate_columns: Vec::new(),
-            docstring: None,
-            name_range,
-            full_range,
-        });
+    let mut members = match class_node.child_by_field_name("body") {
+        Some(body) => extract_members(&body, source, sym),
+        None => Members::default(),
     };
+    if members.is_abstract {
+        return None;
+    }
+    let bases_list = extract_base_names(class_node, source);
+    inherit_members(
+        &bases_list,
+        local,
+        source,
+        sym,
+        &mut members,
+        &mut vec![name.clone()],
+    );
 
-    let mut table_name: Option<String> = None;
-    let mut table_args: Vec<TableArg> = Vec::new();
-    let mut columns: HashMap<String, Column> = HashMap::new();
-    let mut relationships: HashMap<String, Relationship> = HashMap::new();
-    let mut duplicate_columns: Vec<(String, Range)> = Vec::new();
-    let mut docstring: Option<String> = None;
+    Some(Model {
+        name,
+        table_name: members.table_name,
+        bases: bases_list,
+        columns: members.columns,
+        relationships: members.relationships,
+        table_args: members.table_args,
+        duplicate_columns: members.duplicate_columns,
+        docstring: members.docstring,
+        name_range: ts_range(name_node),
+        full_range: ts_range(*class_node),
+    })
+}
+
+/// Everything a single class body declares.
+#[derive(Default)]
+struct Members {
+    table_name: Option<String>,
+    table_args: Vec<TableArg>,
+    columns: HashMap<String, Column>,
+    relationships: HashMap<String, Relationship>,
+    duplicate_columns: Vec<(String, Range)>,
+    docstring: Option<String>,
+    is_abstract: bool,
+}
+
+fn extract_members(body: &Node, source: &[u8], sym: &SymbolTable) -> Members {
+    let mut m = Members::default();
     let mut first_stmt = true;
 
     let mut c = body.walk();
@@ -518,7 +585,7 @@ fn try_extract_model(
         if first_stmt && stmt.kind() == "string" {
             let text = strip_string_quotes(node_text(stmt, source)).to_string();
             if !text.is_empty() {
-                docstring = Some(text);
+                m.docstring = Some(text);
             }
             first_stmt = false;
             continue;
@@ -531,34 +598,156 @@ fn try_extract_model(
         if stmt.child_by_field_name("type").is_some() {
             // Annotated assignment: column or relationship
             if let Some(rel) = try_extract_relationship(&stmt, source, sym) {
-                relationships.insert(rel.name.clone(), rel);
+                m.relationships.insert(rel.name.clone(), rel);
             } else if let Some(col) = try_extract_column(&stmt, source, sym) {
-                if let Some(old) = columns.insert(col.name.clone(), col.clone()) {
-                    duplicate_columns.push((old.name, old.name_range));
-                }
+                insert_column(&mut m, col);
             }
         } else {
-            // Plain assignment: __tablename__ / __table_args__
+            // Plain assignment: dunder attributes / `x = Column(...)`
+            let lhs = stmt
+                .child_by_field_name("left")
+                .map(|n| node_text(n, source))
+                .unwrap_or("");
+            let rhs = stmt.child_by_field_name("right");
             if let Some(tn) = try_extract_tablename(&stmt, source) {
-                table_name = Some(tn);
+                m.table_name = Some(tn);
             } else if let Some(args) = try_extract_table_args(&stmt, source) {
-                table_args = args;
+                m.table_args = args;
+            } else if lhs == "__abstract__" {
+                m.is_abstract = rhs.is_some_and(|r| node_text(r, source) == "True");
+            } else if lhs == "__table__" {
+                if let Some(table) = rhs.filter(|r| r.kind() == "call") {
+                    extract_imperative_table(&table, source, sym, &mut m);
+                }
+            } else if lhs == "__mapper_args__" {
+                if let Some(dict) = rhs {
+                    mark_mapper_primary_keys(&dict, source, &mut m);
+                }
+            } else if let Some(col) = try_extract_classic_column(&stmt, source, sym) {
+                insert_column(&mut m, col);
             }
         }
     }
+    m
+}
 
-    Some(Model {
-        name,
-        table_name,
-        bases: bases_list,
-        columns,
-        relationships,
-        table_args,
-        duplicate_columns,
-        docstring,
-        name_range,
-        full_range,
-    })
+fn insert_column(m: &mut Members, col: Column) {
+    if let Some(old) = m.columns.insert(col.name.clone(), col) {
+        m.duplicate_columns.push((old.name, old.name_range));
+    }
+}
+
+/// `__table__ = Table("items", metadata, Column("id", Integer, primary_key=True), ...)`
+fn extract_imperative_table(call: &Node, source: &[u8], sym: &SymbolTable, m: &mut Members) {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return;
+    };
+    let mut c = args.walk();
+    for (i, arg) in args.named_children(&mut c).enumerate() {
+        if i == 0 && arg.kind() == "string" {
+            m.table_name = Some(strip_string_quotes(node_text(arg, source)).to_string());
+        }
+        if arg.kind() != "call" {
+            continue;
+        }
+        let func = arg
+            .child_by_field_name("function")
+            .map(|n| node_text(n, source));
+        if !func.is_some_and(|f| sym.is_column(f)) {
+            continue;
+        }
+        let Some(col_args) = arg.child_by_field_name("arguments") else {
+            continue;
+        };
+        let Some(name_node) = col_args.named_child(0).filter(|n| n.kind() == "string") else {
+            continue;
+        };
+        let (args, foreign_key) = parse_mapped_column_args(&col_args, source, sym);
+        insert_column(
+            m,
+            Column {
+                name: strip_string_quotes(node_text(name_node, source)).to_string(),
+                key: None,
+                mapped_type: MappedType::Unknown("Column".to_string()),
+                args,
+                foreign_key,
+                doc: None,
+                name_range: ts_range(name_node),
+                full_range: ts_range(arg),
+            },
+        );
+    }
+}
+
+/// `__mapper_args__ = {"primary_key": ["code"]}` marks the named columns as primary keys.
+fn mark_mapper_primary_keys(dict: &Node, source: &[u8], m: &mut Members) {
+    if dict.kind() != "dictionary" {
+        return;
+    }
+    let mut c = dict.walk();
+    for pair in dict.named_children(&mut c).filter(|n| n.kind() == "pair") {
+        let key = pair
+            .child_by_field_name("key")
+            .map(|n| node_text(n, source));
+        if key.map(strip_string_quotes) != Some("primary_key") {
+            continue;
+        }
+        let Some(list) = pair.child_by_field_name("value") else {
+            continue;
+        };
+        let mut lc = list.walk();
+        for item in list.named_children(&mut lc) {
+            let col = strip_string_quotes(node_text(item, source));
+            if let Some(col) = m.columns.get_mut(col) {
+                col.args.primary_key = true;
+            }
+        }
+    }
+}
+
+/// Merges columns and relationships declared on same-file bases that do not own a table
+/// (mixins, `__abstract__` classes, a shared `Base`), walking up their ancestors. A base with its
+/// own `__tablename__` is joined-table inheritance: the child declares its own key.
+/// shortcut: bases imported from other files are not followed — resolve via the workspace index
+/// if mixins defined in other modules need to count.
+fn inherit_members(
+    base_names: &[String],
+    local: &LocalClasses,
+    source: &[u8],
+    sym: &SymbolTable,
+    into: &mut Members,
+    seen: &mut Vec<String>,
+) {
+    for base in base_names {
+        if seen.contains(base) {
+            continue;
+        }
+        let Some(base_node) = local.get(base) else {
+            continue;
+        };
+        seen.push(base.clone());
+        let Some(body) = base_node.child_by_field_name("body") else {
+            continue;
+        };
+        let inherited = extract_members(&body, source, sym);
+        if inherited.table_name.is_some() {
+            continue;
+        }
+        for (k, v) in inherited.columns {
+            into.columns.entry(k).or_insert(v);
+        }
+        for (k, v) in inherited.relationships {
+            into.relationships.entry(k).or_insert(v);
+        }
+        inherit_members(
+            &extract_base_names(base_node, source),
+            local,
+            source,
+            sym,
+            into,
+            seen,
+        );
+    }
 }
 
 /// Unwrap an `expression_statement` node to its inner expression.
@@ -942,6 +1131,36 @@ fn parse_string_fk_refs(val_node: Node, source: &[u8]) -> Vec<StringFkRef> {
 
 // ── Column extraction ─────────────────────────────────────────────────────────
 
+/// SQLAlchemy 1.x style: `x = Column(...)` with no `Mapped[]` annotation.
+fn try_extract_classic_column(assign: &Node, source: &[u8], sym: &SymbolTable) -> Option<Column> {
+    let name_node = assign.child_by_field_name("left")?;
+    let name = node_text(name_node, source);
+    if name_node.kind() != "identifier" || name.starts_with("__") {
+        return None;
+    }
+    let rhs = assign
+        .child_by_field_name("right")
+        .filter(|r| r.kind() == "call")?;
+    let func_name = node_text(rhs.child_by_field_name("function")?, source);
+    if !sym.is_column(func_name) {
+        return None;
+    }
+    let (args, foreign_key) = rhs
+        .child_by_field_name("arguments")
+        .map(|a| parse_mapped_column_args(&a, source, sym))
+        .unwrap_or_default();
+    Some(Column {
+        name: name.to_string(),
+        key: None,
+        mapped_type: MappedType::Unknown("Column".to_string()),
+        args,
+        foreign_key,
+        doc: None,
+        name_range: ts_range(name_node),
+        full_range: ts_range(*assign),
+    })
+}
+
 fn try_extract_column(assign: &Node, source: &[u8], sym: &SymbolTable) -> Option<Column> {
     let name_node = assign.child_by_field_name("left")?;
     let name = node_text(name_node, source);
@@ -962,9 +1181,19 @@ fn try_extract_column(assign: &Node, source: &[u8], sym: &SymbolTable) -> Option
                 .map(|n| node_text(n, source))
                 .unwrap_or("");
             if sym.is_mapped_column(func_name) || func_name == "mapped_column" {
-                rhs.child_by_field_name("arguments")
+                let (rhs_args, fk) = rhs
+                    .child_by_field_name("arguments")
                     .map(|a| parse_mapped_column_args(&a, source, sym))
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                // SQLAlchemy merges `Mapped[Alias] = mapped_column(...)` with the alias's own
+                // `mapped_column(...)`; the RHS wins where it sets a value.
+                match sym
+                    .annotated_column_args
+                    .get(strip_mapped_wrapper(ann_text).trim())
+                {
+                    Some(alias_args) => (rhs_args.over(alias_args), fk),
+                    None => (rhs_args, fk),
+                }
             } else {
                 (ColumnArgs::default(), None)
             }
@@ -974,15 +1203,17 @@ fn try_extract_column(assign: &Node, source: &[u8], sym: &SymbolTable) -> Option
             // (handles `id: Mapped[Annotated[T, mapped_column(...)]]` inline)
             // or fall back to the type-alias table (handles `id: Mapped[UUIDPk]` where
             // `UUIDPk = Annotated[T, mapped_column(...)]` is a module-level alias).
-            if let Some(mc_args) = find_mapped_column_call_in_subtree(annotation, source) {
+            if let Some(mc_args) = find_mapped_column_call_in_subtree(annotation, source, sym) {
                 parse_mapped_column_args(&mc_args, source, sym)
             } else {
-                let inner = strip_mapped_wrapper(ann_text);
-                let alias_args = sym
+                let inner = strip_mapped_wrapper(ann_text).trim();
+                let mut alias_args = sym
                     .annotated_column_args
-                    .get(inner.trim())
+                    .get(inner)
                     .cloned()
                     .unwrap_or_default();
+                alias_args.unresolved_alias = !sym.annotated_column_args.contains_key(inner)
+                    && is_imported_alias_candidate(inner, sym);
                 (alias_args, None)
             }
         }
@@ -999,6 +1230,29 @@ fn try_extract_column(assign: &Node, source: &[u8], sym: &SymbolTable) -> Option
         doc: None,
         name_range,
         full_range,
+    })
+}
+
+/// Stdlib modules whose imported names are plain column types, never `Annotated` aliases.
+const STDLIB_TYPE_MODULES: &[&str] = &[
+    "typing",
+    "datetime",
+    "decimal",
+    "uuid",
+    "enum",
+    "pathlib",
+    "ipaddress",
+];
+
+/// True if the leading identifier of `annotation` was imported from a module that might define
+/// an `Annotated[..., mapped_column(...)]` alias we cannot see.
+fn is_imported_alias_candidate(annotation: &str, sym: &SymbolTable) -> bool {
+    let ident: String = annotation
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    sym.bindings.get(&ident).is_some_and(|b| {
+        !STDLIB_TYPE_MODULES.contains(&b.module.as_str()) && !b.module.starts_with("sqlalchemy")
     })
 }
 
