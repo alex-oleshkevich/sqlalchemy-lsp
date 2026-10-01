@@ -193,7 +193,7 @@ pub fn load_config(workspace_root: &Path) -> Config {
 /// Codes that are off by default under the `recommended` preset (the
 /// default `select`). They only fire when explicitly named in `select`
 /// (a specific code or class token) or when `select` includes `"all"`.
-pub const DEFAULT_OFF: &[&str] = &["SQLA-W204"];
+pub const DEFAULT_OFF: &[&str] = &["SQLA-W204", "SQLA-H414"];
 
 /// Returns `true` if `select` explicitly names `code` — a specific code or a
 /// class token, not the `all`/`none`/`recommended` presets.

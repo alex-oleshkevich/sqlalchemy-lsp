@@ -274,8 +274,9 @@ def test_sqla_h410_circular_relationship():
 
 
 def test_sqla_h414_lazy_select_scalar():
-    """Scalar relationship uses lazy='select' (default) → SQLA-H414."""
-    findings = check("h414")
+    """Scalar relationship uses lazy='select' (default) → SQLA-H414 (off by default, ADR-010)."""
+    assert "SQLA-H414" not in codes(check("h414"))
+    findings = check("h414", "--select", "SQLA-H414")
     assert "SQLA-H414" in codes(findings)
     assert all(f["code"] == "SQLA-H414" for f in findings), codes(findings)
 
