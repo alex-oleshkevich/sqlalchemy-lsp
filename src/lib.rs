@@ -6,6 +6,7 @@ pub mod features;
 pub mod model;
 pub mod parsing;
 pub mod pipeline;
+pub mod query;
 pub mod server;
 pub mod state;
 pub mod util;

@@ -57,34 +57,41 @@ The tree below is the canonical layout. A new module joins the group whose respo
 # src/ — the sqlalchemy-lsp binary crate
 src/
 ├── main.rs            # clap entry: subcommand dispatch, transport, tracing setup
+├── lib.rs             # crate root (modules shared by the binary and integration tests)
 ├── server.rs          # impl LanguageServer for Backend — every request/notification handler
 ├── state.rs           # WorkspaceState, DocumentState, the model/table/revision indexes (E07)
-├── config.rs          # three-source config load + model/Alembic auto-discovery (E15)
+├── pipeline.rs        # pass 1 / pass 2 / raw diagnostics and the workspace scan shared by server and CLI (E01)
+├── config.rs          # three-source config load, scope filter, `# noqa` parsing (E15)
+├── codes.rs           # the SQLA-* code registry (E15 REQ-CFG-14)
 │
 ├── parsing/           # pass 1: source → facts (E30)
 │   ├── extractor.rs   # tree-sitter-python walk → Model/Column/Relationship/TableArg
+│   ├── facts.rs       # per-file fact bundle handed from pass 1 to the state
 │   └── python.rs      # SA/Alembic detection indicators, node helpers
 │
 ├── model/             # the extracted data types (E07)
-│   └── types.rs       # Model, Column, Relationship, TableArg, MappedType
+│   └── types.rs       # Model, Column, Relationship, TableArg, MappedType, FixKind
 │
 ├── alembic/           # migration extraction + types (F13)
 │   ├── mod.rs         # MigrationFile, OpCall, TableRef, ColumnRef, DownRevision
 │   └── extractor.rs   # tree-sitter walk of revision/down_revision/op.* calls
 │
-├── features/          # pure-function LSP capabilities (F03–F13)
+├── features/          # pure-function LSP capabilities (F03–F21)
 │   ├── completion.rs       hover.rs            definition.rs
 │   ├── references.rs       rename.rs           symbols.rs
 │   ├── signature_help.rs   inlay_hints.rs      code_action.rs
-│   ├── f01.rs / f02.rs / f02_modern.rs / alembic_diag.rs  # rule families: SQLA-* findings (F01/F02/F13)
+│   ├── code_lens.rs        document_link.rs
+│   ├── f01.rs / f02.rs / f02_modern.rs / alembic_diag.rs / model_migration.rs  # rule families: SQLA-* findings (F01/F02/F13/F20)
 │   └── schema.rs      # ER-diagram rendering for the schema command (F12)
 │
 ├── cli/               # headless subcommands (F14)
-│   ├── check.rs       # the CI linter + its output formats
-│   ├── format.rs      # output formatting shared across formats
+│   ├── check.rs       # the CI linter, `--fix`
+│   ├── format.rs      # output formatting shared across reporters
+│   ├── schema.rs      # `schema` subcommand
 │   └── stats.rs       # workspace summary counts
 │
-└── util/              # the dependency floor: offset/encoding math, URI, # noqa parsing
+└── util/              # the dependency floor
+    └── positions.rs   # UTF-8 byte ↔ client-encoding (UTF-16/UTF-32) offset math
 ```
 
 Two notes on the regrouping from legacy. The legacy `analysis/`, `sql/`, and `visualization/` modules fold into their natural homes — the rule-family modules (`features/f01.rs`, `features/f02.rs`, `features/alembic_diag.rs`) hold the diagnostic logic, and schema rendering lives in `features/schema.rs`. And `cli/` is entirely new, because the legacy server had no headless mode; it reuses the same indexing pipeline rather than duplicating it ([F14](../features/F14-cli-linter.md)).
@@ -96,12 +103,14 @@ A one-line tour, so you know where to look before you open a file:
 - **`main.rs`** — the clap entry point. It parses subcommands, and with no subcommand defaults to `lsp --stdio`. It picks the transport, initializes `tracing` (to stderr or `log_file`, never stdout), and hands off to the server or a CLI command.
 - **`server.rs`** — the one place the `LanguageServer` trait is implemented. Each handler is thin: it pulls state, calls the matching pure function in `features/`, and returns the response. Notification serialization per URI and `spawn_blocking` for parsing live here ([E01](E01-architecture.md)).
 - **`state.rs`** — the `WorkspaceState`: the `DashMap` of open documents and the model/table/revision indexes every feature reads ([E07](E07-data-model.md)).
-- **`config.rs`** — loads the three config sources in precedence order and runs model/Alembic auto-discovery ([E15](E15-app-config.md)).
+- **`pipeline.rs`** — the passes themselves: pass 1 (`run_pass1`), pass 2 (`run_pass2`/`compute_pass2`/`compute_raw_diagnostics`) and the workspace scan (`build_workspace_index`) that both `server.rs` and `cli/` call, so they can never disagree ([E01](E01-architecture.md)).
+- **`config.rs`** — loads the config sources in precedence order, owns the `ScopeFilter`, and parses `# noqa` comments (`unused_noqa`, SQLA-W901) ([E15](E15-app-config.md)).
+- **`codes.rs`** — the `SQLA-*` code registry: rule name, default severity, default-on ([E15](E15-app-config.md)).
 - **`parsing/` + `model/`** — pass 1. `parsing/` walks the tree-sitter tree and emits the facts; `model/` defines what those facts *are* ([E30](E30-extraction-and-indexing.md), [E07](E07-data-model.md)).
 - **`alembic/`** — the migration counterpart to `parsing/` + `model/`: it extracts revision links and `op.*` calls into its own types ([F13](../features/F13-alembic-support.md)).
-- **`features/`** — one file per LSP capability, each a pure function of the state. `diagnostics.rs` is special: it is the single shared engine that both the server and the CLI call, so they can never disagree (CLI/server parity, [E17](E17-testing.md)).
-- **`cli/`** — the headless subcommands. They build the same index and call the same `diagnostics.rs` engine, then format the findings for CI ([F14](../features/F14-cli-linter.md)).
-- **`util/`** — the floor. Byte/UTF-8/UTF-16 offset conversion, URI path handling, and `# noqa` comment parsing. It depends on nothing internal.
+- **`features/`** — one file per LSP capability, each a pure function of the state. The rule-family modules (`f01`, `f02`, `alembic_diag`, `model_migration`) emit the findings; `pipeline.rs` is the single shared engine that runs them for both the server and the CLI (CLI/server parity, [E17](E17-testing.md)). Features never import each other; shared helpers live in a foundation module (E16 REQ-CONV-09).
+- **`cli/`** — the headless subcommands. They build the same index with `pipeline::build_workspace_index_with`, call the same pass-2 engine, then format the findings for CI ([F14](../features/F14-cli-linter.md)).
+- **`util/`** — the floor. Byte/UTF-8/UTF-16 offset conversion (`positions.rs`). It depends on nothing internal.
 
 ### 5.3 The layering rule
 
@@ -221,5 +230,6 @@ The hint-building logic is a new capability, so it lives in `features/inlay_hint
 
 ## 10. Changelog
 
+- **2026-12-01** — §5.1/§5.2 layout updated to the real tree: `codes.rs`, `pipeline.rs`, `parsing/facts.rs`, `cli/schema.rs`, `lib.rs`, `code_lens.rs`/`document_link.rs`/`model_migration.rs`; `# noqa` parsing lives in `config.rs`; no `features/diagnostics.rs` (the shared engine is `pipeline.rs`).
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft: the `parsing` / `model` / `alembic` / `features` / `cli` / `util` layout, the downward-only layering rule, the new `cli/` tree and `util/` floor relative to legacy, the unit/integration/e2e test split, and the generated-file and fixture rules.

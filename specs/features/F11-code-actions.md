@@ -551,6 +551,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-01** — Every fix except CA-04 (verified by its plan) is verified with `build_edit` at list time, including CA-03 and CA-09; CA-03 is declined when the model already has `__tablename__` (stale squiggle). `merge_fixes`, `FixGroup` and `catalog_rank` are public so `check --fix` shares the fix-all merge (REQ-CA-23). The handler also offers `refactor`-kind code actions carrying `sqlalchemy.showSchema` (scoped to the model under the range, and full) and, on migration files, `sqlalchemy.showMigrationGraph`, for editors without a command palette ([F15](F15-editor-integration.md) §5.2–5.4).
+
 - **2026-12-01** — v0.4: added the `source.fixAll.sqlalchemy` code-action kind (REQ-CA-21..24): document-wide, Safe fixes only, merged non-overlapping, lazily resolved, byte-identical to a `check --fix` pass; resolved OQ-CA-1. Bead `sqlalchemy-lsp-njq.2`.
 - **2026-12-01** — v0.4: implemented the remaining catalog fixes (REQ-CA-05, 07, 08, 10..19), attached the FixKind to every action (REQ-CA-1A: `isPreferred` for Safe, `safe` in `data`), return actions in catalog order (REQ-CA-20), and recorded implementation status per row (§5.2). Beads `sqlalchemy-lsp-d7o.5`, `d7o.6`, `d7o.7`.
 - **2026-12-01** — REQ-CA-21: `initialize` lists `source.fixAll.sqlalchemy` in `codeActionProvider.codeActionKinds`; `textDocument/codeAction` requests, including those with `only: ["source.fixAll"]`, are routed to the single provider function. Bead `sqlalchemy-lsp-njq.2`.

@@ -17,6 +17,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: Feature modules never import siblings (E16 REQ-CONV-07/08/09)
+        run: ./scripts/check-feature-imports.sh
       - name: Build binary for self-lint
         run: cargo build
       - name: Self-lint (REQ-REL-04)
@@ -37,4 +39,15 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest pytest-asyncio pytest-lsp lsprotocol
-      - run: pytest tests/e2e
+      - name: Run e2e suite
+        env:
+          RUST_LOG: sqlalchemy_lsp=debug
+        run: pytest tests/e2e -ra --junitxml=e2e-report.xml --log-file=e2e.log --log-file-level=DEBUG
+      - name: Upload e2e logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-logs
+          path: |
+            e2e-report.xml
+            e2e.log

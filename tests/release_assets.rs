@@ -96,6 +96,24 @@ fn release_yml_has_publish_aur_job() {
     );
 }
 
+/// REQ-REL-09: publish-homebrew job bumps the tap formula, gated on HOMEBREW_GITHUB_TOKEN.
+#[test]
+fn release_yml_has_publish_homebrew_job() {
+    let content = read(".github/workflows/release.yml");
+    assert!(
+        content.contains("publish-homebrew"),
+        "publish-homebrew job must exist"
+    );
+    assert!(
+        content.contains("bump-formula-pr"),
+        "publish-homebrew must run brew bump-formula-pr"
+    );
+    assert!(
+        content.contains("env.HOMEBREW_GITHUB_TOKEN != ''"),
+        "publish-homebrew must be gated on HOMEBREW_GITHUB_TOKEN being set"
+    );
+}
+
 /// REQ-REL-10: no ${{ github.* }} context interpolated directly inside run: scripts.
 /// All github contexts must go through env: blocks, not inline in shell commands.
 #[test]

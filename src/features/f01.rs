@@ -253,6 +253,7 @@ pub fn check_file(models: &[Model], index: &Pass2Index) -> Vec<Diagnostic> {
     // H410 — whole-file cycle pass
     h410_circular_relationship(models, &mut out);
 
+    crate::util::findings::sort_findings(&mut out);
     out
 }
 
@@ -289,6 +290,18 @@ fn e102_duplicate_tablename(model: &Model, index: &Pass2Index, out: &mut Vec<Dia
     let Some(owners) = index.owners.get(&key) else {
         return;
     };
+    // The later-indexed owner is the last writer of the table index; when that owner sits in a
+    // different (root, schema) group, the last class in name order stands in.
+    let reported = match index.tables.get(table) {
+        Some(last) if owners.contains(last) => last,
+        _ => match owners.last() {
+            Some(l) => l,
+            None => return,
+        },
+    };
+    if *reported != model.name {
+        return;
+    }
     if let Some(other) = owners.iter().find(|n| **n != model.name) {
         out.push(d(
             "SQLA-E102",
@@ -534,7 +547,10 @@ fn h406_missing_fk_for_relationship(model: &Model, index: &Pass2Index, out: &mut
             continue; // Many-to-many via association table — FK lives in the secondary, not on the model
         }
         if rel.primaryjoin.is_some() {
-            continue; // Explicit join condition: the FK is not inferred from columns
+            continue;
+        }
+        if model.table_name.is_none() {
+            continue; // table name unknown (P4)
         }
         if rel.target_model.is_empty() {
             continue;
@@ -543,6 +559,9 @@ fn h406_missing_fk_for_relationship(model: &Model, index: &Pass2Index, out: &mut
         let Some(target) = index.model(&rel.target_model) else {
             continue;
         };
+        if target.table_name.is_none() {
+            continue; // table name unknown (P4)
+        }
 
         // Check if any FK column links to the target model/table
         let has_fk = model.all_columns().any(|col| {
@@ -592,16 +611,18 @@ fn h407_unique_missing_one_to_one(model: &Model, index: &Pass2Index, out: &mut V
             continue;
         }
 
-        let target = index.model(&rel.target_model);
+        let Some(target) = index.model(&rel.target_model) else {
+            continue;
+        };
+        if target.table_name.is_none() {
+            continue;
+        }
 
         for col in model.columns.values() {
             let Some(ref fk) = col.foreign_key else {
                 continue;
             };
-            let links_to_target = match target {
-                Some(t) => fk_points_at(fk, t),
-                None => short_name(&fk.table) == rel.target_model,
-            };
+            let links_to_target = fk_points_at(fk, target);
             if !links_to_target {
                 continue;
             }
@@ -1814,5 +1835,219 @@ mod tests {
             Some(NumberOrString::String(s)) => s.as_str(),
             _ => "",
         }
+    }
+
+    // ── E102 reported once, on the later-indexed owner ────────────────────────
+
+    #[test]
+    fn req_diag_02_reports_only_the_later_indexed_owner() {
+        let state = WorkspaceState::new();
+        let user = bare_model("User", Some("users"));
+        let account = bare_model("Account", Some("users"));
+        populate_state(&state, &uri("file:///a.py"), vec![user.clone()]);
+        populate_state(&state, &uri("file:///b.py"), vec![account.clone()]);
+
+        let earlier = check_file(&[user], &state);
+        assert!(
+            !earlier.iter().any(|d| code(d) == "SQLA-E102"),
+            "{earlier:?}"
+        );
+
+        let later = check_file(&[account], &state);
+        let e102: Vec<&Diagnostic> = later.iter().filter(|d| code(d) == "SQLA-E102").collect();
+        assert_eq!(e102.len(), 1, "{later:?}");
+        assert_eq!(
+            e102[0].message,
+            "Duplicate table name `users` (also used by `User`)"
+        );
+        assert_eq!(e102[0].range, to_lsp(def_range()));
+    }
+
+    // ── H406 ──────────────────────────────────────────────────────────────────
+
+    fn h406_count(profile: &Model, user: Model) -> usize {
+        let state = WorkspaceState::new();
+        populate_state(&state, &uri("file:///user.py"), vec![user]);
+        check_file(std::slice::from_ref(profile), &state)
+            .iter()
+            .filter(|d| code(d) == "SQLA-H406")
+            .count()
+    }
+
+    fn profile_with_owner_rel() -> Model {
+        let mut profile = bare_model("Profile", Some("profiles"));
+        profile
+            .relationships
+            .insert("owner".to_string(), rel("owner", "User", false, None));
+        profile
+    }
+
+    #[test]
+    fn req_diag_14_silent_with_name_id_column() {
+        let mut profile = profile_with_owner_rel();
+        assert_eq!(h406_count(&profile, bare_model("User", Some("users"))), 1);
+        profile
+            .columns
+            .insert("owner_id".to_string(), int_col("owner_id"));
+        assert_eq!(h406_count(&profile, bare_model("User", Some("users"))), 0);
+
+        let mut profile = profile_with_owner_rel();
+        profile
+            .columns
+            .insert("user_id".to_string(), int_col("user_id"));
+        assert_eq!(h406_count(&profile, bare_model("User", Some("users"))), 0);
+    }
+
+    #[test]
+    fn req_diag_14_silent_when_a_table_name_is_unknown() {
+        let profile = profile_with_owner_rel();
+        assert_eq!(h406_count(&profile, bare_model("User", None)), 0);
+
+        let mut tableless = profile_with_owner_rel();
+        tableless.table_name = None;
+        assert_eq!(h406_count(&tableless, bare_model("User", Some("users"))), 0);
+    }
+
+    // ── H407 ──────────────────────────────────────────────────────────────────
+
+    fn h407_diags(unique: bool, target: Option<Model>) -> Vec<Diagnostic> {
+        let state = WorkspaceState::new();
+        if let Some(t) = target {
+            populate_state(&state, &uri("file:///user.py"), vec![t]);
+        }
+        let mut profile = bare_model("Profile", Some("profiles"));
+        let mut fk = fk_col("user_id", "users", "id", false);
+        fk.args.unique = unique;
+        fk.name_range = Range {
+            start_line: 3,
+            start_col: 4,
+            end_line: 3,
+            end_col: 11,
+        };
+        profile.columns.insert("user_id".to_string(), fk);
+        let mut r = rel("user", "User", false, None);
+        r.uselist = Some(false);
+        profile.relationships.insert("user".to_string(), r);
+        check_file(&[profile], &state)
+            .into_iter()
+            .filter(|d| code(d) == "SQLA-H407")
+            .collect()
+    }
+
+    #[test]
+    fn req_diag_15_unique_missing_one_to_one() {
+        let diags = h407_diags(false, Some(bare_model("User", Some("users"))));
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(
+            diags[0].message,
+            "One-to-one relationship `user` — consider adding `unique=True` to column `user_id`"
+        );
+        assert_eq!(diags[0].range.start.line, 3);
+        assert_eq!(diags[0].range.start.character, 4);
+        assert_eq!(diags[0].range.end.character, 11);
+
+        assert!(h407_diags(true, Some(bare_model("User", Some("users")))).is_empty());
+    }
+
+    #[test]
+    fn req_diag_15_silent_without_resolved_target_with_table() {
+        assert!(h407_diags(false, None).is_empty());
+        assert!(h407_diags(false, Some(bare_model("User", None))).is_empty());
+    }
+
+    // ── Severity, noqa, order, partial files ──────────────────────────────────
+
+    #[test]
+    fn req_diag_19_severity_override_keeps_code() {
+        let state = WorkspaceState::new();
+        let diags = check_file(&[bare_model("User", None)], &state);
+        assert_eq!(diags[0].severity, Some(DiagnosticSeverity::WARNING));
+        let mut cfg = crate::config::DiagnosticsConfig::default();
+        cfg.severity
+            .insert("SQLA-W101".to_string(), "hint".to_string());
+        let out = crate::config::filter_diagnostics(diags, &cfg);
+        assert_eq!(out.len(), 1);
+        assert_eq!(code(&out[0]), "SQLA-W101");
+        assert_eq!(out[0].severity, Some(DiagnosticSeverity::HINT));
+    }
+
+    #[test]
+    fn req_diag_20_noqa_suppression() {
+        let state = WorkspaceState::new();
+        let cfg = crate::config::DiagnosticsConfig::default();
+        let finding = || check_file(&[bare_model("User", None)], &state);
+        let run = |src: &str| crate::config::apply_noqa_with_config(finding(), src, &cfg);
+
+        assert_eq!(run("class User(Base):\n").len(), 1);
+        assert!(run("class User(Base):  # noqa: SQLA-W101\n").is_empty());
+        assert!(run("class User(Base):  # noqa\n").is_empty());
+        assert!(run("# noqa: file\nclass User(Base):\n").is_empty());
+        // A different code does not suppress this finding.
+        let kept = run("class User(Base):  # noqa: SQLA-W303\n");
+        assert!(kept.iter().any(|d| code(d) == "SQLA-W101"), "{kept:?}");
+    }
+
+    #[test]
+    fn req_diag_21_findings_are_in_source_order() {
+        let state = WorkspaceState::new();
+        let mut model = bare_model("User", None);
+        let at = |line: u32| Range {
+            start_line: line,
+            start_col: 4,
+            end_line: line,
+            end_col: 9,
+        };
+        model.duplicate_columns.push(("title".to_string(), at(5)));
+        model.duplicate_columns.push(("id".to_string(), at(2)));
+        let diags = check_file(&[model.clone()], &state);
+        let order: Vec<(u32, &str)> = diags
+            .iter()
+            .map(|d| (d.range.start.line, code(d)))
+            .collect();
+        assert_eq!(
+            order,
+            vec![(0, "SQLA-W101"), (2, "SQLA-E103"), (5, "SQLA-E103")]
+        );
+        assert_eq!(check_file(&[model], &state), diags);
+    }
+
+    #[test]
+    fn req_diag_22_partial_file_no_panic() {
+        use crate::parsing::extractor::extract_classes;
+        let src = "\
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+class Base(DeclarativeBase):
+    pass
+
+class Good(Base):
+    __tablename__ = \"goods\"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+def broken(:
+    @@@ !!
+
+class Other(Base):
+    __tablename__ = \"others\"
+    name: Mapped[str] = mapped_column(
+";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let (models, _) = extract_classes(src, &tree, &dashmap::DashMap::new());
+        let good = models.iter().find(|m| m.name == "Good").unwrap();
+        assert_eq!(good.table_name.as_deref(), Some("goods"));
+        assert!(good.column("id").is_some());
+
+        let state = WorkspaceState::new();
+        let diags = check_file(&models, &state);
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.message.contains("`Good`") && code(d) != "SQLA-W101"),
+            "{diags:?}"
+        );
     }
 }

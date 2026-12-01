@@ -140,12 +140,12 @@ You pick an output shape with `--reporter` (the Biome-style name; `--output-form
 
 Crucially, none of these is a bespoke formatter. Each reporter is a pure function of the one [E16](../foundations/E16-conventions.md) diagnostic model — `code`, `severity`, `message`, `location`, the structured **advices**, and tags. The `full` reporter's source frame, `help:` line, and `note:` line are the diagnostic's `CodeFrame` and `Note` advices laid out for the terminal, not text the CLI hand-assembles. Add an advice in the engine once and every reporter that shows advices picks it up.
 
-**REQ-CLI-07 — `--reporter` selects one of nine renderers, each rendered from the E16 model.**
+**REQ-CLI-07 — `--reporter` selects one of nine renderers, each rendered from the finding derived from the E16 `Diagnostic`.**
 
 | Format | Shape | Best for |
 |---|---|---|
 | `concise` | One line per finding: `path:line:col: CODE message` | The terminal, quick scans (default) |
-| `full` | A source-snippet block per finding, with caret underline, `help:` and `note:` lines — rendered from the E16 `CodeFrame`/`Note` advices | Reading a finding in context |
+| `full` | A source-snippet block per finding, with caret underline, `help:` and `note:` lines — produced by the CLI formatter (`cli/format.rs`) from the finding's code | Reading a finding in context |
 | `json` | A pretty-printed JSON array of finding objects | Scripts, dashboards |
 | `json-lines` | NDJSON — one finding object per line | Streaming, large result sets |
 | `grouped` | Findings grouped under a per-file header, indented | Reading many findings across files |
@@ -492,8 +492,8 @@ Each row is a behavior under test. The renderer rows snapshot each `--output-for
 | `check --fix --unsafe` additionally applies the Unsafe edits; exit codes unchanged from `--fix` | integration | [backref-deprecated](../foundations/E17-testing.md#backref-deprecated) | REQ-CLI-06 |
 | `--unsafe` without `--fix` → exit 2 | unit | — | REQ-CLI-06 |
 | `--ignore SQLA-4xx` (class token) drops a whole diagnostic class; `--select all` enables the catalog | unit | [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-CLI-04 |
-| Each of the nine `--reporter` renderers emits its exact documented shape from the E16 model | unit (snapshot) | [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-CLI-07 |
-| The `full` reporter's frame + `help:`/`note:` render from the E16 `CodeFrame`/`Note` advices | unit (snapshot) | [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-CLI-07 |
+| Each of the nine `--reporter` renderers emits its exact documented shape from the E16 diagnostic | unit (snapshot) | [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-CLI-07 |
+| The `full` reporter's frame + `help:`/`note:` render from the CLI formatter's per-code help/note table | unit (snapshot) | [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-CLI-07 |
 | A concise line is `rel-path:line:col: CODE message` with 1-based line/col | unit (snapshot) | [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-CLI-08 |
 | The summary reads `All checks passed!`/`Found T problems (…)`; the Safe and Unsafe fixable hints split by `FixKind`; `Fixed K; R remaining (M fixable with --unsafe)`; zero-count categories omitted; omitted for machine formats | unit (snapshot) | [clean-blog](../foundations/E17-testing.md#clean-blog), [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-CLI-09 |
 | Exit 0 clean, 1 on any finding (incl. hint), 2 on bad code/config; `--exit-zero` forces 0; exit codes identical between `--fix` and `--fix --unsafe` | integration | [clean-blog](../foundations/E17-testing.md#clean-blog), [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-CLI-10 |
@@ -597,6 +597,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.6: `--fix` applies edits in UTF-8 byte columns (the encoding fix builders emit) and merges them per file with the editor's fix-all merge (`code_action::merge_fixes`, REQ-CLI-06/F11 REQ-CA-23); a finding counts as fixable only when `code_action` offers a quick-fix with a non-empty edit for that diagnostic (REQ-CLI-09), and no `(N fixable with --unsafe)` is printed after `--fix --unsafe`; `check`, `stats` and `schema` index through the same scope (`model_paths`, `alembic_path`, Alembic landmarks, relative to the root) and the project config (REQ-CLI-03/-11/-12); `schema` resolves root/config like `check` and accepts files and several paths.
+- **2026-12-01** — v0.5: REQ-CLI-07 aligned with E16's amended model — reporters render the CLI `Finding` derived 1:1 from the LSP `Diagnostic`; `help:`/`note:` text is produced by `cli/format.rs`, not by advices; `FixKind` comes from `code_action::fix_kind_for_code`.
 - **2026-12-01** — v0.4: a bare `# noqa` is no longer reported as `SQLA-W901`; only `# noqa: SQLA-…` lists and `# noqa: file` are judged (REQ-CLI-05, [E15 REQ-CFG-10](../foundations/E15-app-config.md)).
 - **2026-12-01** — v0.3: `check` now loads `[tool.sqlalchemy-lsp]`/`sqlalchemy-lsp.toml` and layers `--select`/`--ignore` over it with specificity (REQ-CLI-04); root discovery stops at the nearest marker and never filters out an explicitly named path (REQ-CLI-02); `# noqa` matching is per exact file/line, case-insensitive, with `# noqa: file` and `SQLA-W901` (REQ-CLI-05); `--fix` merges edits per file, applies only quickfixes of reported findings, and counts only applied fixes (REQ-CLI-06); `stats` shares config/filtering with `check`, takes multiple paths and rejects unknown formats (REQ-CLI-11).
 - **2026-06-18** — Approved.

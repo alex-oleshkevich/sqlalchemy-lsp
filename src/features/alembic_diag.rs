@@ -9,9 +9,7 @@
 /// `check_migration` is called from Pass 2 for every known migration URI.
 use std::collections::{HashMap, HashSet};
 
-use tower_lsp_server::ls_types::{
-    Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range, Uri,
-};
+use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 
 use crate::{
     alembic::{DownRevision, MigrationFile},
@@ -57,58 +55,7 @@ fn zero_range() -> types::Range {
 
 // ── Head-set computation ──────────────────────────────────────────────────────
 
-/// Map every head revision to all heads of its own migration history (itself included, sorted).
-///
-/// A head is a revision that no other file lists as a `down_revision` parent. A head's history is
-/// the directory of the base revision it descends from, so separate Alembic environments — one
-/// `version_locations` directory each — keep one head apiece.
-pub fn compute_head_set(state: &WorkspaceState) -> HashMap<String, Vec<String>> {
-    let mut all_parents: HashSet<String> = HashSet::new();
-    let mut first_parent: HashMap<String, String> = HashMap::new();
-    for mf in state.migration_files.iter() {
-        let parents: &[String] = match &mf.down_revision {
-            DownRevision::None => &[],
-            DownRevision::Single(p) => std::slice::from_ref(p),
-            DownRevision::Multiple(ps) => ps,
-        };
-        all_parents.extend(parents.iter().cloned());
-        if let (Some(rev), Some(p)) = (&mf.revision, parents.first()) {
-            first_parent.insert(rev.clone(), p.clone());
-        }
-    }
-    let uris: HashMap<String, Uri> = state
-        .revision_index
-        .iter()
-        .map(|e| (e.key().clone(), e.value().clone()))
-        .collect();
-
-    let mut by_base_dir: HashMap<&str, Vec<String>> = HashMap::new();
-    for head in uris.keys().filter(|r| !all_parents.contains(*r)) {
-        // Follow first parents down to the base; the step cap stops a cyclic chain.
-        let mut base = head;
-        for _ in 0..uris.len() {
-            match first_parent.get(base).filter(|p| uris.contains_key(*p)) {
-                Some(p) => base = p,
-                None => break,
-            }
-        }
-        let dir = uris[base]
-            .path()
-            .as_str()
-            .rsplit_once('/')
-            .map_or("", |(d, _)| d);
-        by_base_dir.entry(dir).or_default().push(head.clone());
-    }
-
-    let mut heads = HashMap::new();
-    for mut lineage in by_base_dir.into_values() {
-        lineage.sort(); // deterministic message
-        for rev in &lineage {
-            heads.insert(rev.clone(), lineage.clone());
-        }
-    }
-    heads
-}
+pub use crate::query::compute_head_set;
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -128,6 +75,7 @@ pub fn check_migration(
     h703_unknown_table(mf, state, &mut out);
     w704_null_constraint_name(mf, &mut out);
 
+    crate::util::findings::sort_findings(&mut out);
     out
 }
 
@@ -329,6 +277,7 @@ mod tests {
             columns: vec![],
             opaque_columns: false,
             new_column_name: None,
+            referent_table: None,
         }
     }
 
@@ -345,6 +294,7 @@ mod tests {
             columns: vec![],
             opaque_columns: false,
             new_column_name: None,
+            referent_table: None,
         }
     }
 

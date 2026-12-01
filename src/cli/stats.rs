@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::check::{collect_entries, in_targets, resolve};
-use crate::pipeline::build_workspace_index;
+use crate::pipeline::build_workspace_index_with;
 
 #[derive(Debug, clap::Args)]
 pub struct StatsArgs {
@@ -32,7 +32,7 @@ pub fn run_stats(args: StatsArgs) -> i32 {
     };
     let root = resolved.root.clone();
 
-    let state = build_workspace_index(&root);
+    let state = build_workspace_index_with(&root, &resolved.config);
     let files_checked = state.file_sources.len();
 
     // Models, columns, relationships and FKs of files under the target paths.

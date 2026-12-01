@@ -35,7 +35,7 @@ use tower_lsp_server::{
         ServerCapabilities, ServerInfo, SignatureHelpOptions, SignatureHelpParams,
         TextDocumentContentChangeEvent, TextDocumentPositionParams, TextDocumentSyncCapability,
         TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions,
-        UnchangedDocumentDiagnosticReport, Uri, WorkDoneProgress, WorkDoneProgressBegin,
+        UnchangedDocumentDiagnosticReport, Uri, WatchKind, WorkDoneProgress, WorkDoneProgressBegin,
         WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport,
         WorkspaceDiagnosticParams, WorkspaceDiagnosticReport,
         WorkspaceDiagnosticReportPartialResult, WorkspaceDiagnosticReportResult,
@@ -51,7 +51,7 @@ use crate::{
         code_action, code_lens, completion, definition, document_link, hover, inlay_hints,
         references, rename, schema, signature_help, symbols,
     },
-    pipeline::{Pass2Ctx, is_skipped_dir, run_pass1, run_pass2},
+    pipeline::{Pass2Ctx, alias_dependents, is_skipped_dir, run_alias_pass, run_pass1, run_pass2},
     state::{ScopeFilter, WorkspaceState},
     util::positions::{apply_changes, position_to_utf8, range_from_utf8, range_to_utf8},
 };
@@ -78,6 +78,19 @@ fn guarded<T>(what: &str, f: impl FnOnce() -> T) -> Option<T> {
             None
         }
     }
+}
+
+/// [`guarded`] on a blocking thread, for CPU-bound handlers (reparsing candidate files) that
+/// must not stall the async runtime (REQ-ARCH-09, REQ-STACK-05). `None` on a panic or a
+/// cancelled task.
+async fn blocking<T: Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    tokio::task::spawn_blocking(move || guarded(what, f))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Apply `changes` to the stored text of `uri` atomically (one shard write-lock), so
@@ -158,12 +171,7 @@ impl Conv<'_> {
     }
 
     fn out_diagnostics(&self, uri: &Uri, diags: &mut [Diagnostic]) {
-        if self.identity() {
-            return;
-        }
-        if let Some(src) = self.state.file_sources.get(uri) {
-            crate::util::positions::diagnostics_from_utf8(&src, diags, self.enc);
-        }
+        crate::pipeline::diagnostics_to_client(self.state, uri, diags, self.enc);
     }
 
     fn out_edit(&self, edit: &mut WorkspaceEdit) {
@@ -428,6 +436,20 @@ async fn scope_filter(state: &WorkspaceState) -> ScopeFilter {
     ScopeFilter::new(&*state.config.read().await)
 }
 
+/// True when `uri` lies below a hidden/cache directory (or is one) relative to a workspace
+/// root: the scan never indexes anything there.
+fn under_skipped_dir(roots: &[Uri], uri: &Uri) -> bool {
+    let Some(path) = uri.to_file_path() else {
+        return false;
+    };
+    roots.iter().filter_map(|r| r.to_file_path()).any(|root| {
+        path.strip_prefix(root.as_ref()).is_ok_and(|rel| {
+            rel.components()
+                .any(|c| is_skipped_dir(&c.as_os_str().to_string_lossy()))
+        })
+    })
+}
+
 /// The startup scan only indexes files inside the configured scope that look like
 /// SQLAlchemy or Alembic code.
 fn admits_file(filter: &ScopeFilter, roots: &[Uri], path: &Path, source: &str) -> bool {
@@ -452,6 +474,24 @@ fn indexed_uris(state: &WorkspaceState) -> HashSet<Uri> {
 
 // ── Pass environment ──────────────────────────────────────────────────────────
 
+/// Store disk `text` for `uri` unless the file is open in the editor (the buffer wins,
+/// REQ-ARCH-09/14). The open check and the write are one step: the `open_uris` shard stays
+/// locked while the text is stored, so a concurrent `did_open` lands strictly before or after.
+fn insert_disk_source(state: &WorkspaceState, uri: &Uri, text: String) -> bool {
+    if_closed(state, uri, || {
+        state.file_sources.insert(uri.clone(), text);
+    })
+    .is_some()
+}
+
+/// Run `f` only while `uri` is not open in the editor, atomically with `did_open`.
+fn if_closed<R>(state: &WorkspaceState, uri: &Uri, f: impl FnOnce() -> R) -> Option<R> {
+    match state.open_uris.entry(uri.clone()) {
+        Entry::Occupied(_) => None,
+        Entry::Vacant(_guard) => Some(f()),
+    }
+}
+
 /// Everything a spawned Pass 1 / Pass 2 task needs, cheap to clone.
 #[derive(Clone)]
 struct Env {
@@ -471,13 +511,106 @@ struct Env {
     uri_locks: Arc<DashMap<Uri, Arc<tokio::sync::Mutex<()>>>>,
     /// True when the client advertised `window.workDoneProgress`.
     progress_supported: bool,
+    /// Serializes Pass 2 link runs (REQ-ARCH-04).
+    pass2_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Files re-extracted by Pass 1 whose findings Pass 2 must republish.
+    stale: Arc<DashMap<Uri, ()>>,
+    /// Files whose Pass 1 must re-run because an alias they use changed; drained once per
+    /// debounce window.
+    pending_rerun: Arc<Mutex<HashSet<Uri>>>,
+    rerun_scheduled: Arc<AtomicBool>,
 }
 
 impl Env {
+    /// Return (or lazily create) the per-URI mutex that serializes Pass 1 runs.
+    fn uri_lock(&self, uri: &Uri) -> Arc<tokio::sync::Mutex<()>> {
+        let entry = self
+            .uri_locks
+            .entry(uri.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
+        Arc::clone(&*entry)
+    }
+
     /// Pass 1 for `uri`; the parse tree is kept only while the file is open in the editor.
-    async fn pass1(&self, uri: Uri, source: String) {
-        run_pass1(uri.clone(), source, &self.state, &self.client).await;
+    /// Returns the files that depend on an alias this run changed (see `run_pass1`).
+    async fn pass1(&self, uri: Uri, source: String, force: bool) -> Vec<Uri> {
+        let deps = run_pass1(uri.clone(), source, &self.state, &self.client, force).await;
+        self.stale.insert(uri.clone(), ());
         self.state.release_tree_if_closed(&uri);
+        deps
+    }
+
+    /// Pass 1 over the newest stored text of `uri`; the caller holds the URI's lock. Open
+    /// buffers are always extracted (REQ-ARCH-06).
+    async fn pass1_stored(&self, uri: &Uri) -> Vec<Uri> {
+        let Some(text) = self.state.file_sources.get(uri).map(|s| s.clone()) else {
+            return Vec::new();
+        };
+        let force = self.state.open_uris.contains_key(uri);
+        self.pass1(uri.clone(), text, force).await
+    }
+
+    /// Re-run Pass 1 (and the relink) on files whose extraction depended on a changed alias.
+    fn rerun(&self, uris: Vec<Uri>) {
+        if uris.is_empty() {
+            return;
+        }
+        lock(&self.pending_rerun).extend(uris);
+        // One drain per debounce window, however many edits queued dependents meanwhile.
+        if self.rerun_scheduled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let env = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            env.rerun_scheduled.store(false, Ordering::SeqCst);
+            let batch: Vec<Uri> = lock(&env.pending_rerun).drain().collect();
+            for uri in batch {
+                env.spawn_pass1(uri);
+            }
+        });
+    }
+
+    /// Spawn Pass 1 for `uri` over its *latest* stored text, then schedule the relink.
+    ///
+    /// The text edit itself was already applied to `file_sources` synchronously in the
+    /// notification handler (handlers start in arrival order, so edits land in order).
+    /// This task only re-reads the newest text under the per-URI lock; a stale task
+    /// recomputing the latest text is harmless, and the last task to run always sees
+    /// every edit applied before it started.
+    fn spawn_pass1(&self, uri: Uri) {
+        let env = self.clone();
+        let lock = self.uri_lock(&uri);
+        tokio::spawn(async move {
+            let guard = lock.lock().await;
+            let deps = env.pass1_stored(&uri).await;
+            drop(guard);
+            drop(lock);
+            if !env.state.open_uris.contains_key(&uri) {
+                evict_uri_lock(&env.uri_locks, &uri);
+            }
+            env.rerun(deps);
+            env.schedule_relink();
+        });
+    }
+
+    /// Forget `uri` unless the editor has it open; the caller holds the URI's lock. Returns the
+    /// files that depended on the aliases it defined (to re-run), or `None` when it is open.
+    fn forget_if_closed(&self, uri: &Uri) -> Option<Vec<Uri>> {
+        // Only the removal runs inside the open-state critical section; the scan over every
+        // stored text for dependents happens after it.
+        let names = if_closed(&self.state, uri, || {
+            let names: Vec<String> = self
+                .state
+                .file_aliases
+                .get(uri)
+                .map(|a| a.keys().cloned().collect())
+                .unwrap_or_default();
+            self.state.remove_file(uri);
+            self.stale.remove(uri);
+            names
+        })?;
+        Some(alias_dependents(&self.state, uri, &names))
     }
 
     /// `workspace/codeLens/refresh` after a relink, so lens counts re-resolve (REQ-ARCH-13).
@@ -504,20 +637,7 @@ impl Env {
             if env.generation.load(Ordering::SeqCst) != target {
                 return;
             }
-            let roots = lock(&env.roots).clone();
-            run_pass2(
-                &env.state,
-                &Pass2Ctx {
-                    client: &env.client,
-                    roots: &roots,
-                    inlay_refresh: env.inlay_refresh,
-                    diag_refresh: env.diag_refresh,
-                    encoding: &env.encoding,
-                    generation: &env.generation,
-                    expected: target,
-                },
-            )
-            .await;
+            env.pass2(target).await;
             env.refresh_code_lenses().await;
         });
         let old = guard.replace(handle);
@@ -525,6 +645,26 @@ impl Env {
         if let Some(h) = old {
             h.abort();
         }
+    }
+
+    /// One serialized Pass 2 run for the generation `expected`.
+    async fn pass2(&self, expected: u64) {
+        let roots = lock(&self.roots).clone();
+        run_pass2(
+            &self.state,
+            &Pass2Ctx {
+                client: &self.client,
+                roots: &roots,
+                inlay_refresh: self.inlay_refresh,
+                diag_refresh: self.diag_refresh,
+                encoding: &self.encoding,
+                generation: &self.generation,
+                expected,
+                lock: &self.pass2_lock,
+                stale: &self.stale,
+            },
+        )
+        .await;
     }
 }
 
@@ -555,6 +695,16 @@ pub struct Backend {
     uri_locks: Arc<DashMap<Uri, Arc<tokio::sync::Mutex<()>>>>,
     /// Workspace folders: from `initialize`, kept current by `didChangeWorkspaceFolders`.
     roots: Arc<Mutex<Vec<Uri>>>,
+    /// Serializes Pass 2 link runs (REQ-ARCH-04).
+    pass2_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Files re-extracted by Pass 1 whose findings Pass 2 must republish.
+    stale: Arc<DashMap<Uri, ()>>,
+    /// Files whose Pass 1 must re-run because an alias they use changed; drained once per
+    /// debounce window.
+    pending_rerun: Arc<Mutex<HashSet<Uri>>>,
+    rerun_scheduled: Arc<AtomicBool>,
+    /// True when the client advertised `window.showDocument.support`.
+    supports_show_document: Arc<AtomicBool>,
 }
 
 impl Backend {
@@ -573,6 +723,11 @@ impl Backend {
             native_watch: Arc::new(Mutex::new(None)),
             uri_locks: Arc::new(DashMap::new()),
             roots: Arc::new(Mutex::new(Vec::new())),
+            pass2_lock: Arc::new(tokio::sync::Mutex::new(())),
+            stale: Arc::new(DashMap::new()),
+            pending_rerun: Arc::new(Mutex::new(HashSet::new())),
+            rerun_scheduled: Arc::new(AtomicBool::new(false)),
+            supports_show_document: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -597,6 +752,10 @@ impl Backend {
             roots: Arc::clone(&self.roots),
             uri_locks: Arc::clone(&self.uri_locks),
             progress_supported: self.supports_progress.load(Ordering::Relaxed),
+            pass2_lock: Arc::clone(&self.pass2_lock),
+            stale: Arc::clone(&self.stale),
+            pending_rerun: Arc::clone(&self.pending_rerun),
+            rerun_scheduled: Arc::clone(&self.rerun_scheduled),
         }
     }
 
@@ -604,54 +763,51 @@ impl Backend {
         lock(&self.roots).clone()
     }
 
-    /// Return (or lazily create) the per-URI mutex that serializes Pass 1 runs.
-    fn uri_lock(&self, uri: &Uri) -> Arc<tokio::sync::Mutex<()>> {
-        let entry = self
-            .uri_locks
-            .entry(uri.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())));
-        Arc::clone(&*entry)
-    }
-
-    /// Spawn Pass 1 for `uri` over its *latest* stored text, then schedule the relink.
-    ///
-    /// The text edit itself was already applied to `file_sources` synchronously in the
-    /// notification handler (handlers start in arrival order, so edits land in order).
-    /// This task only re-reads the newest text under the per-URI lock; a stale task
-    /// recomputing the latest text is harmless, and the last task to run always sees
-    /// every edit applied before it started.
     fn spawn_pass1(&self, uri: Uri) {
-        let env = self.env();
-        let lock = self.uri_lock(&uri);
-        tokio::spawn(async move {
-            let _guard = lock.lock().await;
-            let Some(text) = env.state.file_sources.get(&uri).map(|s| s.clone()) else {
-                return;
-            };
-            env.pass1(uri, text).await;
-            env.schedule_relink();
-        });
+        self.env().spawn_pass1(uri);
     }
 }
 
 /// Drop every indexed file under `root` (except open buffers and files still covered
 /// by `keep_roots`) and publish empty diagnostics for each.
-async fn purge_under(env: &Env, root: &Uri, keep_roots: &[Uri]) {
+async fn purge_under(
+    env: &Env,
+    root: &Uri,
+    keep_roots: &[Uri],
+    indexed: &mut HashSet<Uri>,
+) -> bool {
     let base = root.path().as_str().trim_end_matches('/').to_string();
     let prefix = format!("{base}/");
-    let victims: Vec<Uri> = indexed_uris(&env.state)
-        .into_iter()
+    let victims: Vec<Uri> = indexed
+        .iter()
         .filter(|u| {
             let p = u.path().as_str();
             (p == base || p.starts_with(&prefix))
-                && !env.state.open_uris.contains_key(u)
+                && !env.state.open_uris.contains_key(*u)
                 && !in_scan_scope(keep_roots, u)
         })
+        .cloned()
         .collect();
+    let purged = !victims.is_empty();
     for uri in victims {
-        env.state.remove_file(&uri);
+        indexed.remove(&uri);
+        forget_locked(env, uri).await;
+    }
+    purged
+}
+
+/// Under `uri`'s lock, forget it unless it is open (re-checked atomically), publish empty
+/// diagnostics, evict the lock and re-run the files that depended on its aliases.
+async fn forget_locked(env: &Env, uri: Uri) {
+    let lock = env.uri_lock(&uri);
+    let guard = lock.lock().await;
+    let deps = env.forget_if_closed(&uri);
+    drop(guard);
+    drop(lock);
+    if let Some(deps) = deps {
         evict_uri_lock(&env.uri_locks, &uri);
         env.client.publish_diagnostics(uri, vec![], None).await;
+        env.rerun(deps);
     }
 }
 
@@ -728,6 +884,15 @@ impl LanguageServer for Backend {
                 .as_ref()
                 .and_then(|w| w.work_done_progress)
                 .unwrap_or(false),
+            Ordering::Relaxed,
+        );
+        self.supports_show_document.store(
+            params
+                .capabilities
+                .window
+                .as_ref()
+                .and_then(|w| w.show_document.as_ref())
+                .is_some_and(|s| s.support),
             Ordering::Relaxed,
         );
 
@@ -868,6 +1033,12 @@ impl LanguageServer for Backend {
                         glob_pattern: GlobPattern::String("**/alembic.ini".to_string()),
                         kind: None,
                     },
+                    // Directory deletes: a deleted directory never matches the file globs, and
+                    // purging everything indexed beneath it needs the event (REQ-ARCH-14).
+                    FileSystemWatcher {
+                        glob_pattern: GlobPattern::String("**/*".to_string()),
+                        kind: Some(WatchKind::Delete),
+                    },
                 ],
             })
             .ok();
@@ -948,7 +1119,8 @@ impl LanguageServer for Backend {
             }
         }
         for f in &event.removed {
-            purge_under(&self.env(), &f.uri, &remaining).await;
+            let mut indexed = indexed_uris(&self.state);
+            purge_under(&self.env(), &f.uri, &remaining, &mut indexed).await;
         }
         // Config comes from the first folder; follow it when it changes.
         if old_first != new_first {
@@ -1040,7 +1212,7 @@ impl LanguageServer for Backend {
         self.state.parse_trees.remove(&uri);
         let env = self.env();
         let roots = self.roots();
-        let uri_lock = self.uri_lock(&uri);
+        let uri_lock = env.uri_lock(&uri);
         tokio::spawn(async move {
             let guard = uri_lock.lock().await;
             // Re-opened meanwhile: the editor buffer owns the file again.
@@ -1055,25 +1227,30 @@ impl LanguageServer for Backend {
                 _ => None,
             };
             let filter = scope_filter(&env.state).await;
-            let mut removed = false;
-            match disk {
+            // Each write below re-checks the open state atomically, so a `didOpen` that
+            // slipped in during the awaits above keeps its buffer.
+            let deps = match disk {
                 Some((path, text)) if admits_file(&filter, &roots, &path, &text) => {
-                    env.state.file_sources.insert(uri.clone(), text.clone());
-                    env.pass1(uri.clone(), text).await;
+                    if !insert_disk_source(&env.state, &uri, text) {
+                        return;
+                    }
+                    env.pass1_stored(&uri).await
                 }
                 _ => {
-                    env.state.remove_file(&uri);
+                    let Some(deps) = env.forget_if_closed(&uri) else {
+                        return;
+                    };
                     env.client
                         .publish_diagnostics(uri.clone(), vec![], None)
                         .await;
-                    removed = true;
+                    deps
                 }
-            }
+            };
             drop(guard);
             drop(uri_lock);
-            if removed {
-                evict_uri_lock(&env.uri_locks, &uri);
-            }
+            // Evict whether the file stays indexed or not: the lock is recreated on demand.
+            evict_uri_lock(&env.uri_locks, &uri);
+            env.rerun(deps);
             env.schedule_relink();
         });
     }
@@ -1328,9 +1505,11 @@ impl LanguageServer for Backend {
         for d in &mut params.context.diagnostics {
             d.range = conv.in_range(&uri, d.range);
         }
-        let mut actions = guarded("code_action", || {
-            code_action::provide_code_actions(&params, &self.state)
+        let action_state = Arc::clone(&self.state);
+        let mut actions = blocking("code_action", move || {
+            code_action::provide_code_actions(&params, &action_state)
         })
+        .await
         .unwrap_or_default();
         for a in &mut actions {
             if let CodeActionOrCommand::CodeAction(ca) = a {
@@ -1348,9 +1527,12 @@ impl LanguageServer for Backend {
 
     async fn code_action_resolve(&self, action: CodeAction) -> Result<CodeAction> {
         let fallback = action.clone();
-        let Some(mut resolved) = guarded("code_action_resolve", || {
-            code_action::resolve_code_action(action, &self.state)
-        }) else {
+        let resolve_state = Arc::clone(&self.state);
+        let Some(mut resolved) = blocking("code_action_resolve", move || {
+            code_action::resolve_code_action(action, &resolve_state)
+        })
+        .await
+        else {
             return Ok(fallback);
         };
         let enc = self.encoding();
@@ -1459,11 +1641,21 @@ impl LanguageServer for Backend {
         &self,
         params: ExecuteCommandParams,
     ) -> tower_lsp_server::jsonrpc::Result<Option<tower_lsp_server::ls_types::LSPAny>> {
-        let rendered = match params.command.as_str() {
+        let show = wants_show(&params.arguments);
+        let (rendered, file_name) = match params.command.as_str() {
             "sqlalchemy.showSchema" => {
                 let request =
                     parse_schema_args(&params.arguments).map_err(RpcError::invalid_params)?;
-                guarded("execute_command", || match request {
+                let name = match &request {
+                    SchemaRequest::Full { format } | SchemaRequest::Scoped { format, .. } => {
+                        match format.as_str() {
+                            "graphviz" => "sqlalchemy-schema.dot",
+                            "ascii" => "sqlalchemy-schema.txt",
+                            _ => "sqlalchemy-schema.mmd",
+                        }
+                    }
+                };
+                let rendered = guarded("execute_command", || match request {
                     SchemaRequest::Full { format } => {
                         Ok(schema::render_schema(&self.state, &format))
                     }
@@ -1474,13 +1666,26 @@ impl LanguageServer for Backend {
                     } => schema::render_schema_scoped(&self.state, &format, &model, hops),
                 })
                 .transpose()
-                .map_err(RpcError::invalid_params)?
+                .map_err(RpcError::invalid_params)?;
+                (rendered, name)
             }
-            "sqlalchemy.showMigrationGraph" => guarded("execute_command", || {
-                schema::render_migration_graph(&self.state)
-            }),
+            "sqlalchemy.showMigrationGraph" => (
+                guarded("execute_command", || {
+                    schema::render_migration_graph(&self.state)
+                }),
+                "sqlalchemy-migrations.mmd",
+            ),
             _ => return Ok(None),
         };
+        // `"show": true` (code actions set it) opens the output in the editor; the string is
+        // still returned for clients that render it themselves.
+        if let (true, true, Some(text)) = (
+            show,
+            self.supports_show_document.load(Ordering::Relaxed),
+            rendered.as_deref(),
+        ) {
+            self.show_rendered(file_name, text).await;
+        }
         Ok(rendered.map(serde_json::Value::String))
     }
 
@@ -1543,15 +1748,50 @@ impl LanguageServer for Backend {
             enc: &enc,
         };
         let pos = conv.in_pos(&uri, params.text_document_position.position);
-        let mut edit = guarded("rename", || {
-            rename::compute_rename(&uri, pos, &params.new_name, &self.state)
+        let edit_state = Arc::clone(&self.state);
+        let edit_uri = uri.clone();
+        let new_name = params.new_name;
+        let mut edit = blocking("rename", move || {
+            rename::compute_rename(&edit_uri, pos, &new_name, &edit_state)
         })
+        .await
         .flatten();
         if let Some(e) = edit.as_mut() {
             conv.out_edit(e);
         }
         Ok(edit)
     }
+}
+
+impl Backend {
+    /// Write `text` to `name` under the system temp dir and ask the client to open it.
+    async fn show_rendered(&self, name: &str, text: &str) {
+        let path = std::env::temp_dir().join(name);
+        if let Err(e) = tokio::fs::write(&path, text).await {
+            tracing::warn!(path = %path.display(), "cannot write rendered output: {e}");
+            return;
+        }
+        let Some(uri) = Uri::from_file_path(&path) else {
+            return;
+        };
+        let params = tower_lsp_server::ls_types::ShowDocumentParams {
+            uri,
+            external: None,
+            take_focus: Some(true),
+            selection: None,
+        };
+        if let Err(e) = self.client.show_document(params).await {
+            tracing::warn!("window/showDocument failed: {e}");
+        }
+    }
+}
+
+/// True when the first command argument is an object with `"show": true`.
+fn wants_show(args: &[serde_json::Value]) -> bool {
+    args.first()
+        .and_then(|a| a.get("show"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 // ── File events (client watcher or native fallback) ──────────────────────────
@@ -1580,6 +1820,10 @@ async fn handle_file_events(env: &Env, changes: Vec<FileEvent>) {
     }
 
     let filter = scope_filter(&env.state).await;
+    // `indexed_uris` clones several maps: built at most once per batch, kept current as
+    // files are forgotten.
+    let mut indexed: Option<HashSet<Uri>> = None;
+    let mut changed = false;
     for event in file_events {
         let uri = event.uri;
         // Open-buffer overlay: ignore watcher events for files open in the editor.
@@ -1587,8 +1831,15 @@ async fn handle_file_events(env: &Env, changes: Vec<FileEvent>) {
             continue;
         }
         if event.typ == FileChangeType::DELETED {
-            // The URI may name a directory: purge it and everything indexed beneath it.
-            purge_under(env, &uri, &[]).await;
+            // The `**/*` delete watcher reports everything: nothing below a hidden/cache
+            // directory is ever indexed.
+            if under_skipped_dir(&roots, &uri) {
+                continue;
+            }
+            // The URI may name a directory: purge it and everything indexed beneath it
+            // (each file under its own lock, re-checking the open state).
+            let idx = indexed.get_or_insert_with(|| indexed_uris(&env.state));
+            changed |= purge_under(env, &uri, &[], idx).await;
         } else if (event.typ == FileChangeType::CREATED || event.typ == FileChangeType::CHANGED)
             && uri.path().as_str().ends_with(".py")
         {
@@ -1603,13 +1854,29 @@ async fn handle_file_events(env: &Env, changes: Vec<FileEvent>) {
                 continue;
             };
             if admits_file(&filter, &roots, path.as_ref(), &source) {
-                env.state.file_sources.insert(uri.clone(), source.clone());
-                env.pass1(uri, source).await;
-            } else if indexed_uris(&env.state).contains(&uri) {
-                // No longer in scope / not SQLAlchemy or Alembic code: forget it.
-                env.state.remove_file(&uri);
+                let lock = env.uri_lock(&uri);
+                let guard = lock.lock().await;
+                // A buffer opened since the check above wins over the disk text.
+                let deps = if insert_disk_source(&env.state, &uri, source) {
+                    changed = true;
+                    env.pass1_stored(&uri).await
+                } else {
+                    Vec::new()
+                };
+                drop(guard);
+                drop(lock);
                 evict_uri_lock(&env.uri_locks, &uri);
-                env.client.publish_diagnostics(uri, vec![], None).await;
+                env.rerun(deps);
+                if let Some(idx) = indexed.as_mut() {
+                    idx.insert(uri);
+                }
+            } else {
+                let idx = indexed.get_or_insert_with(|| indexed_uris(&env.state));
+                if idx.remove(&uri) {
+                    // No longer in scope / not SQLAlchemy or Alembic code: forget it.
+                    forget_locked(env, uri).await;
+                    changed = true;
+                }
             }
         }
     }
@@ -1622,7 +1889,7 @@ async fn handle_file_events(env: &Env, changes: Vec<FileEvent>) {
         tokio::spawn(async move {
             scan_workspace(env, roots, false).await;
         });
-    } else {
+    } else if changed {
         env.schedule_relink();
     }
 }
@@ -1641,9 +1908,7 @@ async fn prune_unadmitted(env: &Env, roots: &[Uri]) {
         })
         .collect();
     for uri in victims {
-        env.state.remove_file(&uri);
-        evict_uri_lock(&env.uri_locks, &uri);
-        env.client.publish_diagnostics(uri, vec![], None).await;
+        forget_locked(env, uri).await;
     }
 }
 
@@ -2014,8 +2279,8 @@ async fn scan_workspace(env: Env, roots: Vec<Uri>, load_cfg: bool) {
             reload_config(&env.state, first).await;
         }
     }
-    let filter = scope_filter(&env.state).await;
     let all_roots = lock(&env.roots).clone();
+    let filter = scope_filter(&env.state).await;
 
     let mut py_files: Vec<PathBuf> = Vec::new();
     for root_uri in &roots {
@@ -2042,13 +2307,11 @@ async fn scan_workspace(env: Env, roots: Vec<Uri>, load_cfg: bool) {
     } else {
         None
     };
-    let total = py_files.len();
-    let mut indexed = 0usize;
-    // Read and filter files, then run Pass 1 on each matching one.
-    for (i, path) in py_files.iter().enumerate() {
-        if let Some(p) = progress.as_mut() {
-            p.report(i, total).await;
-        }
+    // Phase A: store every admitted file's text and collect all annotated aliases before any
+    // class is extracted, so a model never misses an alias defined in a file scanned later
+    // (REQ-EXTRACT-08a; the `check` CLI does the same).
+    let mut staged: Vec<Uri> = Vec::new();
+    for path in &py_files {
         let Ok(source) = std::fs::read_to_string(path) else {
             continue;
         };
@@ -2058,34 +2321,51 @@ async fn scan_workspace(env: Env, roots: Vec<Uri>, load_cfg: bool) {
         let Some(uri) = Uri::from_file_path(path) else {
             continue;
         };
-        // Skip files already open in the editor (editor buffer takes precedence).
-        if env.state.open_uris.contains_key(&uri) {
-            continue;
+        let lock = env.uri_lock(&uri);
+        let guard = lock.lock().await;
+        // An open buffer takes precedence; the check is atomic with the write.
+        let stored = insert_disk_source(&env.state, &uri, source.clone());
+        if stored {
+            run_alias_pass(&uri, source, &env.state).await;
         }
-        env.state.file_sources.insert(uri.clone(), source.clone());
-        env.pass1(uri, source).await;
-        indexed += 1;
+        drop(guard);
+        drop(lock);
+        evict_uri_lock(&env.uri_locks, &uri);
+        if stored {
+            staged.push(uri);
+        }
+    }
+
+    // Phase B: Pass 1 on each staged file (aliases are already complete).
+    let total = staged.len();
+    let mut indexed = 0usize;
+    for (i, uri) in staged.iter().enumerate() {
+        if let Some(p) = progress.as_mut() {
+            p.report(i, total).await;
+        }
+        let lock = env.uri_lock(uri);
+        let guard = lock.lock().await;
+        // Opened meanwhile: the buffer's own Pass 1 owns the file now.
+        let deps = if env.state.open_uris.contains_key(uri) {
+            None
+        } else {
+            Some(env.pass1_stored(uri).await)
+        };
+        drop(guard);
+        drop(lock);
+        evict_uri_lock(&env.uri_locks, uri);
+        if let Some(deps) = deps {
+            env.rerun(deps);
+            indexed += 1;
+        }
     }
 
     // Bump generation first so any editor Pass-2 tasks already queued (but scheduled
     // before this scan's Pass-2 ran) are superseded.  Tasks queued *after* this bump
     // have a higher target and will run as normal.
     let expected = env.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    // Single Pass 2 after the full scan.
-    let roots = lock(&env.roots).clone();
-    run_pass2(
-        &env.state,
-        &Pass2Ctx {
-            client: &env.client,
-            roots: &roots,
-            inlay_refresh: env.inlay_refresh,
-            diag_refresh: env.diag_refresh,
-            encoding: &env.encoding,
-            generation: &env.generation,
-            expected,
-        },
-    )
-    .await;
+    // Single Pass 2 after the full scan (serialized with every other Pass 2).
+    env.pass2(expected).await;
     env.refresh_code_lenses().await;
     if let Some(p) = progress {
         p.end(format!("Indexed {indexed} files")).await;
@@ -2442,5 +2722,97 @@ mod tests {
         assert_eq!(find(&gone), Some(FileChangeType::DELETED));
         assert_eq!(find(&sub.join("m.py")), Some(FileChangeType::CHANGED));
         assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn disk_text_never_overwrites_an_open_buffer() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///w/a.py");
+        assert!(insert_disk_source(&state, &u, "disk".to_string()));
+        assert_eq!(*state.file_sources.get(&u).expect("stored"), "disk");
+        state.open_uris.insert(u.clone(), ());
+        state.file_sources.insert(u.clone(), "buffer".to_string());
+        assert!(!insert_disk_source(&state, &u, "disk2".to_string()));
+        assert_eq!(*state.file_sources.get(&u).expect("stored"), "buffer");
+    }
+
+    #[test]
+    fn closed_only_actions_skip_open_files() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///w/a.py");
+        assert_eq!(if_closed(&state, &u, || 7), Some(7));
+        state.open_uris.insert(u.clone(), ());
+        assert_eq!(if_closed(&state, &u, || 7), None);
+    }
+
+    #[test]
+    fn related_information_is_converted_with_its_own_file() {
+        use tower_lsp_server::ls_types::{DiagnosticRelatedInformation, Location};
+        let state = WorkspaceState::new();
+        let a = uri("file:///a.py");
+        let b = uri("file:///b.py");
+        state.file_sources.insert(a.clone(), "ñ = 1\n".to_string());
+        state
+            .file_sources
+            .insert(b.clone(), "x = 1\nññ = 2\n".to_string());
+        let at = |l, c| Position {
+            line: l,
+            character: c,
+        };
+        let mut diags = vec![Diagnostic {
+            range: Range {
+                start: at(0, 3),
+                end: at(0, 4),
+            },
+            related_information: Some(vec![DiagnosticRelatedInformation {
+                location: Location {
+                    uri: b,
+                    range: Range {
+                        start: at(1, 4),
+                        end: at(1, 5),
+                    },
+                },
+                message: String::new(),
+            }]),
+            ..Default::default()
+        }];
+        let enc = PositionEncodingKind::UTF16;
+        Conv {
+            state: &state,
+            enc: &enc,
+        }
+        .out_diagnostics(&a, &mut diags);
+        assert_eq!(diags[0].range.start.character, 2);
+        let rel = diags[0].related_information.as_ref().expect("related")[0]
+            .location
+            .range;
+        assert_eq!((rel.start.character, rel.end.character), (2, 3));
+    }
+
+    #[test]
+    fn show_flag_is_read_from_the_first_object_argument() {
+        use serde_json::json;
+        assert!(wants_show(&[json!({"show": true})]));
+        assert!(!wants_show(&[json!({"show": false})]));
+        assert!(!wants_show(&[json!("ascii")]));
+        assert!(!wants_show(&[]));
+    }
+
+    #[test]
+    fn deletes_below_hidden_dirs_are_recognized_relative_to_the_root() {
+        let roots = [uri("file:///home/u/.cache/proj")];
+        assert!(under_skipped_dir(
+            &roots,
+            &uri("file:///home/u/.cache/proj/.venv/x.py")
+        ));
+        assert!(under_skipped_dir(
+            &roots,
+            &uri("file:///home/u/.cache/proj/node_modules")
+        ));
+        // A hidden directory above the workspace root does not count.
+        assert!(!under_skipped_dir(
+            &roots,
+            &uri("file:///home/u/.cache/proj/app/m.py")
+        ));
     }
 }

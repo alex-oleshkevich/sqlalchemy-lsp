@@ -1,0 +1,38 @@
+---
+source: tests/snapshots.rs
+expression: out
+---
+%%{init: {'theme': 'base', 'themeVariables': {'fontSize': '14px'}}}%%
+erDiagram
+    COMMENT ||--o{ COMMENT : "replies / parent"
+    POST ||--o{ COMMENT : "comments / post"
+    USER ||--o{ POST : "posts / author"
+    POST }o--o{ TAG : "tags / posts"
+    PROFILE ||--|| USER : "user / profile"
+
+    COMMENT {
+        int id PK
+        string body
+        int post_id FK
+        int parent_id FK
+    }
+    POST {
+        int id PK
+        string title
+        string body
+        int author_id FK
+    }
+    PROFILE {
+        int id PK
+        int user_id FK, UK
+        string bio
+    }
+    TAG {
+        int id PK
+        string name UK
+    }
+    USER {
+        int id PK
+        string name
+        string email UK
+    }

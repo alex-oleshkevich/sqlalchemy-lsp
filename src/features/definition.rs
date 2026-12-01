@@ -1,8 +1,8 @@
 use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
 
 use crate::{
-    alembic::{MigrationFile, OpCall},
     model::types::{Column, ForeignKeyRef, Model},
+    query::{content_of, revision_literal, revision_site, with_model, with_table_model},
     state::WorkspaceState,
 };
 
@@ -27,114 +27,6 @@ fn pos_in(pos: Position, r: crate::model::types::Range) -> bool {
         pos.line > r.start_line || (pos.line == r.start_line && pos.character >= r.start_col);
     let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character <= r.end_col);
     after && before
-}
-
-// ── Borrowing lookups (shared with hover / references) ────────────────────────
-
-/// Run `f` on the model named `name` without cloning it. The `model_index` guard is released
-/// before `file_models` is locked; `f` may read other maps (read locks are shared) but must not
-/// write to `file_models`.
-pub(crate) fn with_model<R>(
-    state: &WorkspaceState,
-    name: &str,
-    f: impl FnOnce(&Uri, &Model) -> R,
-) -> Option<R> {
-    let uri = state.model_index.get(name)?.uri.clone();
-    let models = state.file_models.get(&uri)?;
-    let model = models.iter().find(|m| m.name == name)?;
-    Some(f(&uri, model))
-}
-
-/// [`with_model`] for the model owning ORM table `table`.
-pub(crate) fn with_table_model<R>(
-    state: &WorkspaceState,
-    table: &str,
-    f: impl FnOnce(&Uri, &Model) -> R,
-) -> Option<R> {
-    let name = state.table_index.get(table)?.clone();
-    with_model(state, &name, f)
-}
-
-// ── Migration sites (F17) ─────────────────────────────────────────────────────
-
-/// A revision id string under the caret in a migration.
-pub(crate) struct RevisionSite {
-    pub id: String,
-    pub range: crate::model::types::Range,
-    /// The migration's own `revision` literal (the definition) rather than a pointer to one.
-    pub own: bool,
-}
-
-/// `r` narrowed to the string content (no quotes) using `uri`'s source. Extractors differ on
-/// whether a literal's range includes its quotes; a range that is not a plain string literal, or
-/// whose source is not indexed, is returned unchanged.
-pub(crate) fn content_of(
-    state: &WorkspaceState,
-    uri: &Uri,
-    r: crate::model::types::Range,
-) -> crate::model::types::Range {
-    state
-        .file_sources
-        .get(uri)
-        .and_then(|s| crate::parsing::python::content_range(&s, r))
-        .unwrap_or(r)
-}
-
-/// The revision string at `pos`: the migration's own `revision`, a `down_revision` member or a
-/// `depends_on` member. `contains` decides containment (callers differ on the end boundary).
-/// Ranges cover the string content.
-pub(crate) fn revision_site(
-    state: &WorkspaceState,
-    uri: &Uri,
-    mf: &MigrationFile,
-    pos: Position,
-    contains: fn(Position, crate::model::types::Range) -> bool,
-) -> Option<RevisionSite> {
-    if let (Some(id), Some(range)) = (&mf.revision, mf.revision_range) {
-        let range = content_of(state, uri, range);
-        if contains(pos, range) {
-            return Some(RevisionSite {
-                id: id.clone(),
-                range,
-                own: true,
-            });
-        }
-    }
-    mf.down_revision_refs
-        .iter()
-        .chain(&mf.depends_on_refs)
-        .map(|r| (r, content_of(state, uri, r.range)))
-        .find(|(_, range)| contains(pos, *range))
-        .map(|(r, range)| RevisionSite {
-            id: r.id.clone(),
-            range,
-            own: false,
-        })
-}
-
-/// Range of the `revision = "…"` literal's content in migration `uri`.
-pub(crate) fn revision_literal(
-    state: &WorkspaceState,
-    uri: &Uri,
-) -> Option<crate::model::types::Range> {
-    let range = state.migration_files.get(uri)?.revision_range?;
-    Some(content_of(state, uri, range))
-}
-
-/// Every column-name string of an op call: the `Column("x")`/column argument, the
-/// `create_table` / batch `add_column` columns, and `alter_column`'s `new_column_name`.
-pub(crate) fn op_column_mentions(
-    op: &OpCall,
-) -> impl Iterator<Item = (&str, crate::model::types::Range)> + '_ {
-    op.column_name
-        .iter()
-        .map(|c| (c.name.as_str(), c.range))
-        .chain(op.columns.iter().map(|c| (c.name.as_str(), c.range)))
-        .chain(
-            op.new_column_name
-                .iter()
-                .map(|c| (c.name.as_str(), c.range)),
-        )
 }
 
 // ── SA model resolution helpers ───────────────────────────────────────────────
@@ -1000,6 +892,7 @@ mod tests {
                     columns: vec![],
                     opaque_columns: false,
                     new_column_name: None,
+                    referent_table: None,
                 }],
                 down_revision_refs: vec![],
                 depends_on_refs: vec![],
@@ -1221,5 +1114,87 @@ class Post(Base):
         let loc = resolve_definition(&u, &src, at(&src, "secondary=\"posts", 14), &state).unwrap();
         assert_eq!(text_of(&src, loc.range), "Post");
         assert_eq!(loc.range.start.line, 19);
+    }
+
+    // ── F05 REQ-DEF-06/07/09, F13 REQ-ALM-09/10, F17 §11.2 ───────────────────
+
+    const OP_MIG: &str = "from alembic import op\nimport sqlalchemy as sa\nrevision = \"0001\"\ndown_revision = None\n\n\ndef upgrade():\n    op.add_column(\"posts\", sa.Column(\"ñame\", sa.String()))\n    op.add_column(\"posts\", sa.Column(\"ghost\", sa.String()))\n";
+    const POST_PY: &str = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass Post(Base):\n    __tablename__ = \"posts\"\n    ñame: Mapped[str] = mapped_column()\n";
+
+    #[test]
+    fn op_table_string_jumps_to_its_model_class() {
+        let state = WorkspaceState::new();
+        let model_u = index_py(&state, "file:///models/post.py", POST_PY);
+        let mig_u = index_mig(&state, "file:///versions/0001.py", OP_MIG);
+        let loc = resolve_definition(&mig_u, OP_MIG, at(OP_MIG, "\"posts\"", 2), &state)
+            .expect("table string resolves");
+        assert_eq!(loc.uri, model_u);
+        assert_eq!(text_of(POST_PY, loc.range), "Post");
+    }
+
+    #[test]
+    fn op_column_string_jumps_to_multibyte_column_and_unknown_column_is_null() {
+        let state = WorkspaceState::new();
+        let model_u = index_py(&state, "file:///models/post.py", POST_PY);
+        let mig_u = index_mig(&state, "file:///versions/0001.py", OP_MIG);
+        // Caret after the multi-byte `ñ` (2 bytes): byte column math must hold on both ends.
+        let loc = resolve_definition(&mig_u, OP_MIG, at(OP_MIG, "\"ñame\"", 4), &state)
+            .expect("column string resolves");
+        assert_eq!(loc.uri, model_u);
+        assert_eq!(text_of(POST_PY, loc.range), "ñame");
+        // A column no model declares: silent.
+        assert!(resolve_definition(&mig_u, OP_MIG, at(OP_MIG, "\"ghost\"", 2), &state).is_none());
+    }
+
+    #[test]
+    fn unknown_relationship_target_and_unpaired_back_populates_are_null() {
+        let state = WorkspaceState::new();
+        let hdr = "from sqlalchemy.orm import Mapped, mapped_column, relationship\n\n\n";
+        let user_src = format!(
+            "{hdr}class User(Base):\n    __tablename__ = \"users\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    ghosts: Mapped[list[\"Nope\"]] = relationship(\"Nope\")\n    posts: Mapped[list[\"Post\"]] = relationship(\"Post\", back_populates=\"owner\")\n"
+        );
+        let post_src = format!(
+            "{hdr}class Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+        );
+        let user_u = index_py(&state, "file:///user.py", &user_src);
+        index_py(&state, "file:///post.py", &post_src);
+        state
+            .parse_trees
+            .insert(user_u.clone(), parse_py(&user_src));
+
+        // Target names no indexed model.
+        assert!(
+            resolve_definition(
+                &user_u,
+                &user_src,
+                at(&user_src, "relationship(\"Nope", 15),
+                &state
+            )
+            .is_none()
+        );
+        // The target exists but has no counterpart `owner`.
+        assert!(
+            resolve_definition(
+                &user_u,
+                &user_src,
+                at(&user_src, "back_populates=\"owner", 17),
+                &state
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn multibyte_revision_ids_resolve_with_byte_columns() {
+        let state = WorkspaceState::new();
+        let a_src = "from alembic import op\nrevision = \"ré1\"\ndown_revision = None\n";
+        let b_src = "from alembic import op\nrevision = \"ré2\"\ndown_revision = \"ré1\"\n";
+        let a = index_mig(&state, "file:///v/a.py", a_src);
+        let b = index_mig(&state, "file:///v/b.py", b_src);
+        // Caret after the 2-byte `é` inside the down_revision string.
+        let loc = resolve_definition(&b, b_src, at(b_src, "\"ré1\"", 5), &state).unwrap();
+        assert_eq!(loc.uri, a);
+        assert_eq!(text_of(a_src, loc.range), "ré1");
+        assert_eq!(loc.range.end.character - loc.range.start.character, 4);
     }
 }

@@ -811,4 +811,50 @@ mod tests {
         let help = provide_signature_help(&u, src, pos(0, src.len() as u32), &state).unwrap();
         assert_eq!(help.signatures[0].label, "User(id: int, email: str)");
     }
+
+    #[test]
+    fn sig_07_zero_column_model_has_empty_parameter_list() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///user.py");
+        state.update_file(&u, vec![user_model()]);
+        let src = "u = User(";
+        let help = provide_signature_help(&u, src, pos(0, src.len() as u32), &state).unwrap();
+        assert_eq!(help.signatures[0].label, "User()");
+        assert_eq!(
+            help.signatures[0].parameters.as_ref().map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(help.active_parameter, Some(0));
+    }
+
+    #[test]
+    fn sig_10_unsupported_op_has_no_signature() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///mig.py");
+        let src = "from alembic import op\nop.not_a_real_op(";
+        assert!(provide_signature_help(&u, src, pos(1, 17), &state).is_none());
+        // A supported op in the same file still answers.
+        let src = "from alembic import op\nop.drop_table(";
+        assert!(provide_signature_help(&u, src, pos(1, 14), &state).is_some());
+    }
+
+    #[test]
+    fn sig_12_unknown_typed_column_renders_its_annotation_text() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///user.py");
+        let mut model = user_model();
+        model.columns.insert(
+            "payload".into(),
+            col(
+                "payload",
+                MappedType::Unknown("Decimal".to_string()),
+                false,
+                rng(1, 4, 1, 11),
+            ),
+        );
+        state.update_file(&u, vec![model]);
+        let src = "u = User(";
+        let help = provide_signature_help(&u, src, pos(0, src.len() as u32), &state).unwrap();
+        assert_eq!(help.signatures[0].label, "User(payload: Decimal)");
+    }
 }

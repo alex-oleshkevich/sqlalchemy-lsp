@@ -69,8 +69,9 @@ const fn off(code: &'static str, name: &'static str, severity: char) -> CodeInfo
     }
 }
 
-/// Every code the server can emit (F01, F02, F13, F20, E15), including the F02
-/// codes whose detection is not implemented yet.
+/// Every code the server can emit (F01, F02, F13, F20, E15). A `FixKind` is not
+/// stored here: the quick-fix catalog in `features::code_action` owns which codes
+/// have a fix and how safe it is (E15 REQ-CFG-14 amended, see the changelog).
 pub const REGISTRY: &[CodeInfo] = &[
     // F01 — structure & constraints (1xx)
     on("SQLA-W101", "missing-tablename", 'W'),

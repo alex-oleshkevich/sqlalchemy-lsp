@@ -129,27 +129,28 @@ fn migration_table_hints(
     // `batch_op.*` calls repeat their `batch_alter_table` reference; hint each string once.
     let mut seen: Vec<(u32, u32)> = Vec::new();
     for op in &mf.op_calls {
-        let Some(tref) = &op.table_name else { continue };
-        let r = tref.range;
-        if !in_range(range, r.start_line) || seen.contains(&(r.end_line, r.end_col)) {
-            continue;
+        for tref in [&op.table_name, &op.referent_table].into_iter().flatten() {
+            let r = tref.range;
+            if !in_range(range, r.start_line) || seen.contains(&(r.end_line, r.end_col)) {
+                continue;
+            }
+            let Some((model_uri, model)) = state.model_for_table(&tref.name) else {
+                continue;
+            };
+            seen.push((r.end_line, r.end_col));
+            let file = model_uri
+                .path()
+                .as_str()
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            hints.push(hint(
+                // `range` is the whole string literal, quotes included: the hint follows it.
+                lsp_pos(r.end_line, r.end_col),
+                format!("→ {}", model.name),
+                format!("Table `{}` → model `{}` ({file})", tref.name, model.name),
+            ));
         }
-        let Some((model_uri, model)) = state.model_for_table(&tref.name) else {
-            continue;
-        };
-        seen.push((r.end_line, r.end_col));
-        let file = model_uri
-            .path()
-            .as_str()
-            .rsplit('/')
-            .next()
-            .unwrap_or_default();
-        hints.push(hint(
-            // `range` covers the string content; the closing quote is one byte further.
-            lsp_pos(r.end_line, r.end_col + 1),
-            format!("→ {}", model.name),
-            format!("Table `{}` → model `{}` ({file})", tref.name, model.name),
-        ));
     }
 }
 
@@ -734,6 +735,7 @@ mod db_and_migration_hint_tests {
                         name: (*t).to_string(),
                         range: *r,
                     }),
+                    referent_table: None,
                     column_name: None,
                     null_constraint_name_range: None,
                     columns: vec![],
@@ -746,6 +748,15 @@ mod db_and_migration_hint_tests {
         }
     }
 
+    fn real_migration(src: &str) -> MigrationFile {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        crate::alembic::extractor::extract_migration(src, &tree, Some("0001_x")).unwrap()
+    }
+
     #[test]
     fn req_hint_07_op_table_model_hint() {
         let state = WorkspaceState::new();
@@ -754,14 +765,15 @@ mod db_and_migration_hint_tests {
             vec![model("Post", "posts", vec![])],
         );
         let mu: Uri = "file:///versions/0001.py".parse().unwrap();
-        // Content range of `"posts"` at columns 15..20; the closing quote is at col 20.
-        state.update_migration(&mu, migration(&[("posts", rng(5, 15, 5, 20))]));
+        let src = "from alembic import op\nrevision = \"0001\"\ndown_revision = None\n\ndef upgrade():\n    op.add_column(\"posts\", None)\n";
+        state.update_migration(&mu, real_migration(src));
         let hints = provide_inlay_hints(&mu, &all_lines(), &state);
         assert_eq!(hints.len(), 1);
         assert_eq!(label(&hints[0]), "→ Post");
+        // `    op.add_column("posts"` — the literal ends at column 25; the hint sits right after it.
         assert_eq!(
             (hints[0].position.line, hints[0].position.character),
-            (5, 21)
+            (5, 25)
         );
         match &hints[0].tooltip {
             Some(InlayHintTooltip::String(t)) => {
@@ -775,6 +787,29 @@ mod db_and_migration_hint_tests {
             end: lsp_pos(4, 0),
         };
         assert!(provide_inlay_hints(&mu, &narrow, &state).is_empty());
+    }
+
+    #[test]
+    fn req_hint_07_create_foreign_key_hints_both_tables() {
+        let state = WorkspaceState::new();
+        state.update_file(
+            &"file:///models/post.py".parse().unwrap(),
+            vec![model("Post", "posts", vec![])],
+        );
+        state.update_file(
+            &"file:///models/user.py".parse().unwrap(),
+            vec![model("User", "users", vec![])],
+        );
+        let mu: Uri = "file:///versions/0001.py".parse().unwrap();
+        let src = "from alembic import op\nrevision = \"0001\"\ndown_revision = None\n\ndef upgrade():\n    op.create_foreign_key(\"fk\", \"posts\", \"users\", [\"a\"], [\"id\"])\n";
+        state.update_migration(&mu, real_migration(src));
+        let hints = provide_inlay_hints(&mu, &all_lines(), &state);
+        let got: Vec<(&str, u32)> = hints
+            .iter()
+            .map(|h| (label(h), h.position.character))
+            .collect();
+        // `    op.create_foreign_key("fk", "posts", "users"` — literals end at 39 and 48.
+        assert_eq!(got, vec![("→ Post", 39), ("→ User", 48)]);
     }
 
     #[test]

@@ -56,6 +56,12 @@ pip install sqlalchemy-lsp
 
 Or download a pre-built binary from the [releases page](https://github.com/alex-oleshkevich/sqlalchemy-lsp/releases).
 
+macOS binaries are unsigned. After downloading, clear the Gatekeeper quarantine flag once:
+
+```bash
+xattr -d com.apple.quarantine sqlalchemy-lsp-macos-aarch64
+```
+
 ## Configuration
 
 Zero config for standard projects. Place a `sqlalchemy-lsp.toml` or `[tool.sqlalchemy-lsp]` section in `pyproject.toml` at the project root.

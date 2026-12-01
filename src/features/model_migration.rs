@@ -550,6 +550,7 @@ pub fn check_file_with(uri: &Uri, state: &WorkspaceState, ledger: &Ledger) -> Ve
             ));
         }
     }
+    crate::util::findings::sort_findings(&mut out);
     out
 }
 

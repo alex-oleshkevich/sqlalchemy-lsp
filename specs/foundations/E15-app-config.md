@@ -75,7 +75,7 @@ The server finds your migration history the same way you would — by looking fo
 
 **REQ-CFG-03 — Find the Alembic root automatically when unconfigured.**
 
-When `alembic_path` is unset, the server locates the migration root by looking for an `alembic.ini` at the workspace root, and for a `migrations/versions/` (or `alembic/versions/`) directory holding revision files. When `alembic_path` is set it replaces discovery: files under that path are always indexed (even when `model_paths` would exclude them), and Alembic-only files elsewhere are not treated as migrations. The discovered root feeds the migration index that [F13](../features/F13-alembic-support.md) reads. A project with no Alembic landmarks simply has no migration intelligence; the server stays silent rather than guessing.
+When `alembic_path` is unset, the server treats files with Alembic code under a `versions` directory (`migrations/versions/`, `alembic/versions/`, or a `versions_*` sibling) as migrations; `alembic.ini` is not read. When `alembic_path` is set it replaces discovery: files under that path are always indexed (even when `model_paths` would exclude them), and Alembic-only files elsewhere are not treated as migrations. The discovered root feeds the migration index that [F13](../features/F13-alembic-support.md) reads. A project with no Alembic landmarks simply has no migration intelligence; the server stays silent rather than guessing.
 
 ### 5.4 The key reference
 
@@ -206,7 +206,7 @@ diagnostics.severity = { "SQLA-H205" = "error" }
 
 A file at `migrations/0007_add_post.py` resolves the base config and then drops `SQLA-W104`. A file at `models/post.py` resolves the base config and then bumps `SQLA-H205` to error. A file matched by neither — say `app/main.py` — keeps the base config untouched. The CLI ([F14](../features/F14-cli-linter.md)) applies the identical per-glob layering, so editor and CI agree on which rules fire where.
 
-Implementation note: an override's `select`, when present, replaces the accumulated `select`; its `ignore` accumulates; its `severity` merges. The `includes` globs match the path relative to the workspace root (forward slashes). Today the CLI applies overrides per file; the LSP's `filter_diagnostics(diags, diagnostics_config)` receives no file path and therefore applies only the base `diagnostics` block — `Config::diagnostics_for(rel_path)` is the entry point for callers that know the path.
+Implementation note: an override's `select`, when present, replaces the accumulated `select`; its `ignore` accumulates; its `severity` merges. The `includes` globs match the path relative to the workspace root (forward slashes). Both front-ends resolve overrides per file: pass 2 of the LSP calls `Config::diagnostics_for(rel_path)` for each file's diagnostics, and so does the CLI. `filter_diagnostics(diags, diagnostics_config)` itself receives no path and applies whatever resolved block it is handed.
 
 ### 5.10 The central code registry
 
@@ -214,17 +214,17 @@ Every code the server knows about lives in one place. The catalogs developers re
 
 **REQ-CFG-14 — One authoritative registry is the source of truth.**
 
-There is a single in-code registry of every diagnostic code, and it is the *only* place a code is defined. Each entry carries the code's full metadata: the code itself, its rule name, its default severity, its group (the `CLASS` digit, §5.5), whether it is on or off by default, its `FixKind`, and its tags. The `FixKind` and tag model are owned by [E16](E16-conventions.md) — the registry references that model rather than redefining it.
+There is a single in-code registry of every diagnostic code, and it is the *only* place a code is defined. Each entry carries the code itself, its rule name, its default severity letter, its group (the `CLASS` digit, §5.5), and whether it is on or off by default. `FixKind` is not stored in the registry: it is derived by `code_action::fix_kind_for_code` (owned by [F11](../features/F11-code-actions.md), model in [E16](E16-conventions.md)), and diagnostic tags are set by the rule that emits the finding.
 
-Everything downstream is generated from this registry, never hand-maintained alongside it:
+Everything behavioral is derived from this registry, never hand-maintained alongside it:
 
-- The rule catalogs in [F01](../features/F01-orm-correctness-diagnostics.md), [F02](../features/F02-best-practice-lints.md), and [F13](../features/F13-alembic-support.md) are projections of the registry.
+- The rule catalogs in [F01](../features/F01-orm-correctness-diagnostics.md), [F02](../features/F02-best-practice-lints.md), and [F13](../features/F13-alembic-support.md) are hand-written specs that describe the registry's codes (they are not generated).
 - The class-token and preset expansion of §5.8 reads the registry to know which codes a token covers and which are on by default.
-- The published docs are generated from it too.
+- `--select`/`--ignore` validation and config token validation read it.
 
 This is what keeps the default-on policy honest: the registry is where `SQLA-H414`, `SQLA-H416`, `SQLA-H602`, `SQLA-I207`, `SQLA-I506`, `SQLA-W204`, `SQLA-I705`, and `SQLA-I706` are marked as the eight **off-by-default** rules (REQ-CFG-07), so the `recommended` preset, the catalogs, and the docs all report the same eight without anyone keeping eight lists in sync.
 
-In code the registry is `codes::REGISTRY` (`src/codes.rs`): every code the server can emit — including F02 codes whose detection is not implemented yet and `SQLA-W901` — with its rule name, default severity letter, and default-on flag. The off-by-default set (`codes::default_off_codes`), token validation (`--select`/`--ignore`, config), and class-token validity all derive from it.
+In code the registry is `codes::REGISTRY` (`src/codes.rs`): every code the server can emit, including `SQLA-W901`, with its rule name, default severity letter, and default-on flag. The off-by-default set (`codes::default_off_codes`), token validation (`--select`/`--ignore`, config), and class-token validity all derive from it.
 
 ## 6. Examples & Use Cases
 
@@ -294,7 +294,7 @@ The resolved config the server holds in memory has this shape. It is the single 
 ## 9. Edge Cases & Failure Modes
 
 - No config files and no recognizable model/migration layout → the server runs, indexes nothing it can find, and stays silent. Opening a model file still works once discovery picks it up.
-- Conflicting keys across the two files → the highest-precedence source wins *per key*, so `sqlalchemy-lsp.toml` can override one `pyproject.toml` key while inheriting the rest (§5.1).
+- Conflicting keys across the two files → the highest-precedence source wins *per key*: `pyproject.toml` overrides the same keys in `sqlalchemy-lsp.toml` while the latter's remaining keys still apply (§5.1).
 - An unknown code in `select`/`ignore` → in the **server**, a config warning, never a hard failure; the rest of the config still resolves. In the **CLI**, exit 2 (REQ-CFG-08; [F14](../features/F14-cli-linter.md)).
 - A `# noqa: SQLA-H205` on a line that has no such finding → reported as `SQLA-W901 unused-noqa` (REQ-CFG-10).
 - A bare `# noqa` on a line with no SQLA finding (e.g. silencing ruff's `E501`) → no `SQLA-W901`; bare markers are never judged (REQ-CFG-10).
@@ -322,7 +322,7 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CFG-NN` maps to 
 | `sqlalchemy-lsp.toml` key overridden per-key by `pyproject.toml` | unit | REQ-CFG-01 |
 | `diagnostics.ignore` accumulates across both files; `severity` merges with higher source winning | unit | REQ-CFG-01 |
 | Empty `model_paths` → discovers `models/` and declarative-base files | unit | REQ-CFG-02 |
-| Unset `alembic_path` → discovers `alembic.ini` / `migrations/versions/` | unit | REQ-CFG-03 |
+| Unset `alembic_path` → discovers `versions` directories | unit | REQ-CFG-03 |
 | Each key parses to its resolved type with the documented default | unit | REQ-CFG-04 |
 | `SQLA-<SEV><CLASS><NN>` parses into namespace/severity/class/rule parts | unit | REQ-CFG-05 |
 | Severity override leaves the code unchanged | unit | REQ-CFG-06 |
@@ -362,6 +362,9 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CFG-NN` maps to 
 
 ## 12. Changelog
 
+- **2026-12-01** — REQ-CFG-03: with `alembic_path` unset, a file importing Alembic is a migration only inside a discovered revision directory: any `versions` directory (which covers `migrations/versions`, `alembic/versions` and a `script_location` ending in `versions`) or a `versions_*` sibling. `alembic.ini` (`script_location`, `version_locations`) is not read, so no filesystem access happens during admission. The landmark admits only files with Alembic code and never bypasses `model_paths` for SQLAlchemy-only files; Alembic-only files elsewhere (e.g. `env.py`) are not admitted.
+- **2026-12-01** — REQ-CFG-08: the server's load path (`config::load_config`) drops invalid `select`/`ignore` tokens (base and overrides) after warning, and falls back to `recommended` when `select` becomes empty (an override's emptied `select` inherits); the CLI still exits 2. REQ-CFG-10: `SQLA-W901` ranges are UTF-8 byte columns like every stored diagnostic (converted once at the publish boundary). REQ-CFG-02/03: the CLI scan applies the same `ScopeFilter` as the server.
+- **2026-12-01** — REQ-CFG-14 aligned with the code: the registry holds code/name/severity/default-on only (`FixKind` from `code_action::fix_kind_for_code`, tags set by rules); catalogs and docs are hand-written, not generated. §9 precedence sentence corrected to match §5.1 (`pyproject.toml` wins per key over `sqlalchemy-lsp.toml`). §5.9 note: the LSP resolves overrides through `Config::diagnostics_for` in pass 2.
 - **2026-12-01** — v0.9: a bare `# noqa` is no longer reported as `SQLA-W901`; only `# noqa: SQLA-…` code lists and `# noqa: file` are judged (REQ-CFG-10), because a bare marker is shared with ruff/flake8, whose findings this companion server cannot see. Per [ADR-012](../decisions/ADR-012-default-off-missing-repr.md), `SQLA-I506` (missing-repr) ships **off by default**: the off-by-default set is now eight rules (REQ-CFG-07, §5.8, §5.10).
 - **2026-12-01** — Per [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md), `SQLA-I705` (model-table-never-migrated) and `SQLA-I706` (model-column-never-migrated) ship **off by default** ([F20](../features/F20-model-migration-consistency.md)): the off-by-default set is now seven rules (REQ-CFG-07, REQ-CFG-14 registry, presets).
 - **2026-12-01** — v0.8: `model_paths` restricts and `alembic_path` replaces discovery in the LSP scan and watchers (REQ-CFG-02/03); the `lsp` subcommand applies `log_level`/`log_file` after each config load (§5.4). Bead `sqlalchemy-lsp-ild.10`.

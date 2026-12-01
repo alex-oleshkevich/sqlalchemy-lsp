@@ -1,6 +1,6 @@
 use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
 
-use super::definition::{
+use crate::query::{
     content_of, op_column_mentions, revision_literal, revision_site, with_model, with_table_model,
 };
 use crate::{
@@ -255,6 +255,38 @@ fn collect_relationship_refs(
     out
 }
 
+/// Models and mixins whose `bases` contain `base_name`: the name range of each subclass.
+fn collect_subclass_refs(base_name: &str, state: &WorkspaceState) -> Vec<Location> {
+    let mut out = Vec::new();
+    for entry in state.file_models.iter() {
+        for m in entry.value() {
+            if m.bases.iter().any(|b| b == base_name) {
+                push_unique(
+                    &mut out,
+                    Location {
+                        uri: entry.key().clone(),
+                        range: lsp_range(m.name_range),
+                    },
+                );
+            }
+        }
+    }
+    for entry in state.file_mixins.iter() {
+        for m in entry.value() {
+            if m.bases.iter().any(|b| b == base_name) {
+                push_unique(
+                    &mut out,
+                    Location {
+                        uri: entry.key().clone(),
+                        range: lsp_range(m.name_range),
+                    },
+                );
+            }
+        }
+    }
+    out
+}
+
 /// References to a column declared on a mixin/base: FKs to that column on every model inheriting it.
 fn collect_mixin_column_refs(
     uri: &Uri,
@@ -444,6 +476,18 @@ pub fn provide_references(
             collect_mixin_column_refs(uri, &name, &db_name, range, state),
             range,
         );
+    }
+
+    // REQ-REF-04: the caret on a mixin / abstract base class name: every model and mixin
+    // that lists it among its bases.
+    let mixin_name = state.file_mixins.get(uri).and_then(|mixins| {
+        mixins
+            .iter()
+            .find(|m| pos_in(pos, m.name_range))
+            .map(|m| (m.name.clone(), m.name_range))
+    });
+    if let Some((name, range)) = mixin_name {
+        return with_declaration(collect_subclass_refs(&name, state), range);
     }
 
     let hit = {
@@ -1188,5 +1232,52 @@ def downgrade():
             got,
             vec![loc_at(&ops, OPS, "alter_column(\"posts\", \"id\"", 23, 2)]
         );
+    }
+
+    #[test]
+    fn req_ref_04_caret_on_mixin_name_lists_inheriting_models_and_mixins() {
+        let state = WorkspaceState::new();
+        let mixin_src = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass TimeMixin:\n    created: Mapped[int] = mapped_column()\n\n\nclass AuditMixin(TimeMixin):\n    who: Mapped[str] = mapped_column()\n";
+        let model_src = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass User(TimeMixin, Base):\n    __tablename__ = \"users\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n";
+        let mixin_u = index_py(&state, "file:///mixin.py", mixin_src);
+        let model_u = index_py(&state, "file:///user.py", model_src);
+        state.link_inheritance();
+
+        let refs = provide_references(&mixin_u, at(mixin_src, "TimeMixin", 2), false, &state);
+        assert_eq!(refs.len(), 2, "{refs:?}");
+        assert!(
+            refs.iter()
+                .any(|l| l.uri == model_u && l.range.start.line == 3)
+        );
+        assert!(
+            refs.iter()
+                .any(|l| l.uri == mixin_u && l.range.start.line == 7)
+        );
+    }
+
+    #[test]
+    fn multibyte_revision_and_op_sites_reference_with_byte_ranges() {
+        let state = WorkspaceState::new();
+        let post_src = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass Post(Base):\n    __tablename__ = \"posts\"\n    ñame: Mapped[str] = mapped_column()\n";
+        let post_u = index_py(&state, "file:///post.py", post_src);
+        let a_src = "from alembic import op\nrevision = \"ré1\"\ndown_revision = None\n";
+        let b_src = "from alembic import op\nimport sqlalchemy as sa\nrevision = \"ré2\"\ndown_revision = \"ré1\"\n\n\ndef upgrade():\n    op.add_column(\"posts\", sa.Column(\"ñame\", sa.String()))\n";
+        let a = index_mig(&state, "file:///v/a.py", a_src);
+        let b = index_mig(&state, "file:///v/b.py", b_src);
+        let text = |src: &str, l: &Location| -> String {
+            let line = src.lines().nth(l.range.start.line as usize).unwrap();
+            line[l.range.start.character as usize..l.range.end.character as usize].to_string()
+        };
+
+        // Revision `ré1`, caret after the `é`: the child's down_revision string, content only.
+        let refs = provide_references(&a, at(a_src, "ré1", 3), false, &state);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].uri, b);
+        assert_eq!(text(b_src, &refs[0]), "ré1");
+
+        // Column `ñame` on the model: the migration's column string.
+        let refs = provide_references(&post_u, at(post_src, "ñame", 3), false, &state);
+        let op_ref = refs.iter().find(|l| l.uri == b).expect("op column mention");
+        assert_eq!(text(b_src, op_ref), "ñame");
     }
 }

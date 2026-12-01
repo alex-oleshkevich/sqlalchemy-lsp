@@ -126,7 +126,7 @@ impl Column {
 }
 
 /// Boolean flags and the default expression from `mapped_column(...)`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ColumnArgs {
     pub primary_key: bool,
     pub nullable: bool,
@@ -196,7 +196,7 @@ impl Default for ColumnArgs {
 }
 
 /// A `ForeignKey("table.col")` reference split into its halves.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ForeignKeyRef {
     pub table: String,
     pub column: String,
@@ -297,7 +297,7 @@ pub struct TableArg {
 }
 
 /// The type a `Mapped[...]` annotation resolves to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum MappedType {
     Int,
     Str,

@@ -207,6 +207,7 @@ Target: **100%** — every `REQ-SEK-NN` and every §10 case ([E17](../foundation
 
 ## 16. Changelog
 
+- **2026-12-01** — REQ-SEK-01: the mention tokenizer reads Unicode identifiers (letters, digits, `_`; std Unicode alphabetic/alphanumeric classes approximate XID) with byte-column ranges, and skips quoted strings honouring backslash escapes.
 - **2026-12-01** — Extraction (REQ-SEK-01) implemented: `StringKwarg.mentions` holds every identifier chain the tokenizer finds (head plus first attribute, bare heads included), whether or not the head is a model — the request-time resolution against the model index drops `and_`, `func`, `remote`, … . Content ranges are byte columns between the quotes and track lines in triple-quoted strings. Bead `njq.3` prerequisite.
 
 - **2026-12-01** — Definition (REQ-SEK-04 / F05 REQ-DEF-12) and hover (REQ-SEK-05 / F04 REQ-HOV-13) implemented in `definition.rs` / `hover.rs`. Refinements: a mention's attribute half resolves to a column, else to a relationship of the model (then the class); `secondary="t"` resolves to the owning model, else to the Core `Table("t", …)` name range, and hover renders the model card or `Core table t — columns: a, b (models/post.py)` (last two path segments: the feature layer holds no workspace root); an unresolved head returns `null` at request time. Heads are resolved against the live index per request; models are no longer cloned out of the index. Bead `njq.3`, `95p.14`.

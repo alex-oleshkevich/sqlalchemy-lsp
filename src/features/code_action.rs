@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tower_lsp_server::ls_types::{
-    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, Diagnostic, NumberOrString,
-    Position, Range, TextEdit, Uri, WorkspaceEdit,
+    CodeAction, CodeActionKind, CodeActionOrCommand, CodeActionParams, Command, Diagnostic,
+    NumberOrString, Position, Range, TextEdit, Uri, WorkspaceEdit,
 };
 
 use tree_sitter::{Node, Point, Tree};
@@ -155,7 +155,7 @@ const FIX_ALL_ID: &str = "FIX-ALL";
 const FIX_ALL_KIND: &str = "source.fixAll.sqlalchemy";
 const FIX_ALL_TITLE: &str = "Fix all auto-fixable SQLAlchemy problems";
 
-fn catalog_rank(action_id: &str) -> usize {
+pub fn catalog_rank(action_id: &str) -> usize {
     CATALOG
         .iter()
         .position(|(id, _, _)| *id == action_id)
@@ -224,6 +224,15 @@ pub fn provide_code_actions(
     // Clone out of the DashMap: the offers below call plan_ca_04,
     // which re-locks file_models via get() on the same shard. Holding this Ref across it
     // deadlocks under a concurrent writer (write-preferring RwLock).
+    // F15 §5.2-5.4: the migration graph is offered on a migration file.
+    if state.migration_files.contains_key(uri) && kind_requested(only, &CodeActionKind::REFACTOR) {
+        actions.push(command_action(
+            "Show migration graph",
+            "sqlalchemy.showMigrationGraph",
+            vec![serde_json::json!({ "show": true })],
+        ));
+    }
+
     let file_models = match state.file_models.get(uri).map(|m| m.clone()) {
         Some(m) => m,
         None => return actions,
@@ -280,6 +289,30 @@ pub fn provide_code_actions(
         }
     }
 
+    // F15 §5.2-5.4: editors without a command palette (Zed, Helix, Neovim) trigger the schema
+    // view as a code action on a model: scoped to that model, and the full schema.
+    if kind_requested(only, &CodeActionKind::REFACTOR) {
+        let mut offered_full = false;
+        for model in file_models.iter() {
+            if model.table_name.is_none() || !range_overlaps_lsp(&params.range, model.full_range) {
+                continue;
+            }
+            actions.push(command_action(
+                &format!("Show schema for `{}`", model.name),
+                "sqlalchemy.showSchema",
+                vec![serde_json::json!({ "model": model.name, "show": true })],
+            ));
+            if !offered_full {
+                offered_full = true;
+                actions.push(command_action(
+                    "Show full schema",
+                    "sqlalchemy.showSchema",
+                    vec![serde_json::json!({ "show": true })],
+                ));
+            }
+        }
+    }
+
     // REQ-CA-21: the document-wide fixAll action, only on request and only with a Safe fix.
     let fix_all_kind = CodeActionKind::new(FIX_ALL_KIND);
     if only.is_some() && kind_requested(only, &fix_all_kind) && has_safe_diagnostic(uri, state) {
@@ -293,6 +326,24 @@ pub fn provide_code_actions(
     }
 
     actions
+}
+
+/// A refactor-kind code action that only runs a server command (`workspace/executeCommand`).
+fn command_action(title: &str, command: &str, arguments: Vec<Value>) -> CodeActionOrCommand {
+    CodeActionOrCommand::CodeAction(CodeAction {
+        title: title.to_string(),
+        kind: Some(CodeActionKind::REFACTOR),
+        diagnostics: None,
+        edit: None,
+        command: Some(Command {
+            title: title.to_string(),
+            command: command.to_string(),
+            arguments: Some(arguments),
+        }),
+        is_preferred: None,
+        disabled: None,
+        data: None,
+    })
 }
 
 /// One quick fix to offer for a diagnostic.
@@ -516,12 +567,9 @@ fn offers_for_diag(
         }
     }
 
-    // Legacy ported fixes keep their list-time contract; every other fix is verified now so
-    // the menu never offers an action that resolves to nothing.
-    out.retain(|o| {
-        matches!(o.data.action_id.as_str(), "CA-03" | "CA-04" | "CA-09")
-            || build_edit(&o.data, state).is_some()
-    });
+    // REQ-CA-01: every fix but CA-04 (verified by its plan) is verified now so the menu never
+    // offers an action that resolves to nothing (e.g. a stale squiggle).
+    out.retain(|o| o.data.action_id == "CA-04" || build_edit(&o.data, state).is_some());
     out
 }
 
@@ -715,11 +763,12 @@ fn build_edit(data: &ActionData, state: &WorkspaceState) -> Option<WorkspaceEdit
 
 // ── source.fixAll.sqlalchemy ──────────────────────────────────────────────────
 
-/// One Safe fix collected for fixAll: its catalog rank, the finding it resolves, its edits.
-struct FixGroup {
-    rank: usize,
-    diag: Diagnostic,
-    edits: Vec<TextEdit>,
+/// One Safe fix collected for merging: its catalog rank, a caller payload `T` identifying the
+/// finding it resolves (a `Diagnostic` for fix-all, an entry index for `check --fix`), its edits.
+pub struct FixGroup<T> {
+    pub rank: usize,
+    pub tag: T,
+    pub edits: Vec<TextEdit>,
 }
 
 fn pos_key(p: Position) -> (u32, u32) {
@@ -736,10 +785,10 @@ fn edits_conflict(a: &TextEdit, b: &TextEdit) -> bool {
 /// REQ-CA-23: order fixes by start offset then catalog rank, accept greedily, and skip a
 /// whole fix when any of its edits clashes with an accepted one (exact duplicates are shared).
 /// Returns the diagnostics the accepted fixes resolve and the merged, position-sorted edits.
-fn merge_fixes(mut groups: Vec<FixGroup>) -> (Vec<Diagnostic>, Vec<TextEdit>) {
+pub fn merge_fixes<T>(mut groups: Vec<FixGroup<T>>) -> (Vec<T>, Vec<TextEdit>) {
     groups.sort_by_key(|g| (g.edits.iter().map(|e| pos_key(e.range.start)).min(), g.rank));
     let mut accepted: Vec<TextEdit> = Vec::new();
-    let mut diags: Vec<Diagnostic> = Vec::new();
+    let mut tags: Vec<T> = Vec::new();
     for g in groups {
         let clash = g
             .edits
@@ -753,10 +802,10 @@ fn merge_fixes(mut groups: Vec<FixGroup>) -> (Vec<Diagnostic>, Vec<TextEdit>) {
                 accepted.push(t);
             }
         }
-        diags.push(g.diag);
+        tags.push(g.tag);
     }
     accepted.sort_by_key(|e| (pos_key(e.range.start), pos_key(e.range.end)));
-    (diags, accepted)
+    (tags, accepted)
 }
 
 /// REQ-CA-22: every Safe, single-document fix for the document's live diagnostics, merged.
@@ -773,7 +822,7 @@ fn build_fix_all(uri: &Uri, state: &WorkspaceState) -> (Vec<Diagnostic>, Vec<Tex
         .unwrap_or_default();
     let facts = state.file_facts.get(uri).map(|f| f.clone());
 
-    let mut groups: Vec<FixGroup> = Vec::new();
+    let mut groups: Vec<FixGroup<Diagnostic>> = Vec::new();
     for diag in &diags {
         for offer in offers_for_diag(uri, diag, &models, facts.as_ref(), state) {
             if !offer.data.safe {
@@ -794,7 +843,7 @@ fn build_fix_all(uri: &Uri, state: &WorkspaceState) -> (Vec<Diagnostic>, Vec<Tex
             }
             groups.push(FixGroup {
                 rank: catalog_rank(&offer.data.action_id),
-                diag: diag.clone(),
+                tag: diag.clone(),
                 edits,
             });
         }
@@ -808,12 +857,15 @@ fn build_fix_all(uri: &Uri, state: &WorkspaceState) -> (Vec<Diagnostic>, Vec<Tex
 /// (after the docstring when present), using the body's own indentation.
 fn build_ca_03_edit(uri: &Uri, model_name: &str, state: &WorkspaceState) -> Option<WorkspaceEdit> {
     let source = state.file_sources.get(uri)?.clone();
-    let name_range = state
-        .file_models
-        .get(uri)?
-        .iter()
-        .find(|m| m.name == model_name)?
-        .name_range;
+    let name_range = {
+        let models = state.file_models.get(uri)?;
+        let model = models.iter().find(|m| m.name == model_name)?;
+        // A model that already has `__tablename__` has nothing to generate (stale squiggle).
+        if model.table_name.is_some() {
+            return None;
+        }
+        model.name_range
+    };
 
     let tree = parse_python(&source)?;
     let class = find_class_node(&tree, name_range)?;
@@ -1993,6 +2045,20 @@ mod tests {
     use std::collections::HashMap;
     use tower_lsp_server::ls_types::{CodeActionContext, NumberOrString, Position, Range, Uri};
 
+    /// Quick fixes and refactors only: the schema `Command` offers have their own tests.
+    fn provide_code_actions(
+        params: &CodeActionParams,
+        state: &WorkspaceState,
+    ) -> Vec<CodeActionOrCommand> {
+        super::provide_code_actions(params, state)
+            .into_iter()
+            .filter(|a| {
+                !matches!(a, CodeActionOrCommand::CodeAction(c)
+                    if c.command.is_some())
+            })
+            .collect()
+    }
+
     fn uri(s: &str) -> Uri {
         s.parse().unwrap()
     }
@@ -2110,14 +2176,15 @@ mod tests {
     fn req_ca_03_offered_for_w101() {
         let state = WorkspaceState::new();
         let u = uri("file:///user.py");
-        let model = base_model("User", "users", 5);
+        let mut model = base_model("User", "users", 0);
+        model.table_name = None;
         state.update_file(&u, vec![model]);
         state
             .file_sources
             .insert(u.clone(), "class User(Base):\n    pass\n".to_string());
 
-        let diag = dummy_diag("SQLA-W101", lsp_rng(5, 6, 5, 10));
-        let params = mk_params(u, vec![diag], lsp_rng(5, 6, 5, 10));
+        let diag = dummy_diag("SQLA-W101", lsp_rng(0, 6, 0, 10));
+        let params = mk_params(u, vec![diag], lsp_rng(0, 6, 0, 10));
         let actions = provide_code_actions(&params, &state);
         assert_eq!(actions.len(), 1);
         if let CodeActionOrCommand::CodeAction(a) = &actions[0] {
@@ -2133,7 +2200,8 @@ mod tests {
     fn req_ca_03_resolve_inserts_tablename() {
         let state = WorkspaceState::new();
         let u = uri("file:///user.py");
-        let model = base_model("User", "users", 0);
+        let mut model = base_model("User", "users", 0);
+        model.table_name = None;
         state.update_file(&u, vec![model]);
         let src = "class User(Base):\n    id = None\n".to_string();
         state.file_sources.insert(u.clone(), src);
@@ -2209,6 +2277,7 @@ mod tests {
         let state = WorkspaceState::new();
         let u = uri("file:///a.py");
         let mut m = base_model(name, "t", class_line);
+        m.table_name = None;
         m.name_range = rng(class_line, 6, class_line, 6 + name.len() as u32);
         state.update_file(&u, vec![m]);
         state.file_sources.insert(u.clone(), src.to_string());
@@ -2475,6 +2544,11 @@ mod tests {
             ),
         );
         state.update_file(&u, vec![post]);
+        state.file_sources.insert(
+            u.clone(),
+            "class Post(Base):\n    pass\n    pass\n    comments = relationship(\"delete-orphan\")\n"
+                .to_string(),
+        );
 
         let diag = dummy_diag("SQLA-W409", lsp_rng(3, 28, 3, 44));
         let params = mk_params(u, vec![diag], lsp_rng(3, 0, 3, 60));
@@ -3086,12 +3160,12 @@ mod tests {
         let (state, u) = index_src(&before);
         let col = col_range(&state, &u, "A", "user_id");
         let name = model_of(&state, &u, "A").name_range;
-        // Diagnostic order is the reverse of catalog order (CA-07 before CA-03).
+        // Diagnostic order is the reverse of catalog order (CA-07 before CA-08).
         let params = mk_params(
             u.clone(),
             vec![
+                dummy_diag("SQLA-H407", lsp_range(col)),
                 dummy_diag("SQLA-W201", lsp_range(col)),
-                dummy_diag("SQLA-W101", lsp_range(name)),
             ],
             lsp_range(name),
         );
@@ -3103,17 +3177,17 @@ mod tests {
             })
             .collect();
         assert_eq!(actions.len(), 2);
-        assert!(actions[0].title.contains("__tablename__"), "{actions:?}");
-        assert!(actions[1].title.contains("Optional"), "{actions:?}");
+        assert!(actions[0].title.contains("Optional"), "{actions:?}");
+        assert!(actions[1].title.contains("unique"), "{actions:?}");
 
         let data = |a: &CodeAction| -> ActionData {
             serde_json::from_value(a.data.clone().unwrap()).unwrap()
         };
-        // Unsafe (CA-03): no preferred flag; Safe (CA-07): preferred.
-        assert!(!data(&actions[0]).safe);
-        assert_eq!(actions[0].is_preferred, None);
-        assert!(data(&actions[1]).safe);
-        assert_eq!(actions[1].is_preferred, Some(true));
+        // Unsafe (CA-08): no preferred flag; Safe (CA-07): preferred.
+        assert!(data(&actions[0]).safe);
+        assert_eq!(actions[0].is_preferred, Some(true));
+        assert!(!data(&actions[1]).safe);
+        assert_eq!(actions[1].is_preferred, None);
 
         assert_eq!(fix_kind_for_code("SQLA-W101"), FixKind::Unsafe);
         assert_eq!(fix_kind_for_code("SQLA-I505"), FixKind::Safe);
@@ -3131,7 +3205,7 @@ mod tests {
     fn merge_drops_overlapping_fixes_atomically_and_deterministically() {
         let group = |rank: usize, code: &str, edits: Vec<TextEdit>| FixGroup {
             rank,
-            diag: dummy_diag(code, lsp_rng(0, 0, 0, 0)),
+            tag: dummy_diag(code, lsp_rng(0, 0, 0, 0)),
             edits,
         };
         let groups = vec![
@@ -3253,5 +3327,93 @@ mod tests {
         );
         let resolved = resolve_code_action(stale, &state);
         assert!(resolved.edit.unwrap().changes.unwrap().is_empty());
+    }
+
+    // ── REQ-CA-01: list-time verification, F15 command offers ─────────────────
+
+    #[test]
+    fn stale_w101_on_model_with_tablename_is_not_offered() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///user.py");
+        state.update_file(&u, vec![base_model("User", "users", 0)]);
+        state.file_sources.insert(
+            u.clone(),
+            "class User(Base):\n    __tablename__ = \"users\"\n".to_string(),
+        );
+        let diag = dummy_diag("SQLA-W101", lsp_rng(0, 6, 0, 10));
+        let params = mk_params(u, vec![diag], lsp_rng(0, 6, 0, 10));
+        assert!(provide_code_actions(&params, &state).is_empty());
+    }
+
+    #[test]
+    fn schema_commands_are_offered_as_refactor_code_actions() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///user.py");
+        state.update_file(&u, vec![base_model("User", "users", 0)]);
+        let mut params = mk_params(u, vec![], lsp_rng(0, 6, 0, 10));
+        let commands = |params: &CodeActionParams| -> Vec<(String, Option<Vec<Value>>)> {
+            super::provide_code_actions(params, &state)
+                .into_iter()
+                .filter_map(|a| match a {
+                    CodeActionOrCommand::CodeAction(c) => {
+                        c.command.map(|c| (c.command, c.arguments))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let got = commands(&params);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0].0, "sqlalchemy.showSchema");
+        assert_eq!(
+            got[0].1,
+            Some(vec![serde_json::json!({ "model": "User", "show": true })])
+        );
+        assert_eq!(
+            got[1],
+            (
+                "sqlalchemy.showSchema".to_string(),
+                Some(vec![serde_json::json!({ "show": true })])
+            )
+        );
+
+        // Not requested when the client filters on another kind.
+        params.context.only = Some(vec![CodeActionKind::QUICKFIX]);
+        assert!(commands(&params).is_empty());
+
+        // A model without a resolved table gets no schema offer.
+        let u2 = uri("file:///abstract.py");
+        let mut m = base_model("Abs", "x", 0);
+        m.table_name = None;
+        state.update_file(&u2, vec![m]);
+        let params = mk_params(u2, vec![], lsp_rng(0, 6, 0, 10));
+        assert!(commands(&params).is_empty());
+    }
+
+    #[test]
+    fn migration_graph_command_is_offered_on_a_migration_file_even_with_a_model_entry() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///versions/0001.py");
+        let src = "from alembic import op\nrevision = \"0001\"\ndown_revision = None\n";
+        let tree = parse_python(src).unwrap();
+        let mf = crate::alembic::extractor::extract_migration(src, &tree, None).unwrap();
+        state.update_migration(&u, mf);
+        // Pass 1 inserts an (empty) model entry for every indexed file.
+        state.update_file(&u, vec![]);
+
+        let params = mk_params(u, vec![], lsp_rng(0, 0, 0, 0));
+        let commands: Vec<_> = super::provide_code_actions(&params, &state)
+            .into_iter()
+            .filter_map(|a| match a {
+                CodeActionOrCommand::CodeAction(c) => c.command,
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].command, "sqlalchemy.showMigrationGraph");
+        assert_eq!(
+            commands[0].arguments,
+            Some(vec![serde_json::json!({ "show": true })])
+        );
     }
 }

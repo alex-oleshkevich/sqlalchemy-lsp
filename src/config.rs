@@ -79,6 +79,22 @@ impl DiagnosticsConfig {
             .collect()
     }
 
+    /// LSP load path (REQ-CFG-08): drop `select`/`ignore` tokens that are not valid, so
+    /// a typo cannot silence every code. A `select` emptied by this falls back to
+    /// `recommended` (base layer) or inherits (override layer).
+    pub fn drop_unknown_tokens(&mut self, is_override: bool) {
+        let before = self.select.len();
+        self.select.retain(|t| codes::is_valid_token(t));
+        self.ignore.retain(|t| codes::is_valid_token(t));
+        if self.select.is_empty() && before > 0 {
+            if is_override {
+                self.select_set = false;
+            } else {
+                self.select = default_select();
+            }
+        }
+    }
+
     fn problems(&self, scope: &str, out: &mut Vec<String>) {
         for t in self.unknown_tokens() {
             out.push(format!("{scope}unknown diagnostic code or token `{t}`"));
@@ -326,9 +342,13 @@ impl NoqaMarker {
 /// Missing files are silently skipped; parse errors and unknown codes are
 /// logged (once) and skipped.
 pub fn load_config(workspace_root: &Path) -> Config {
-    let (config, errors) = load_layers(workspace_root);
+    let (mut config, errors) = load_layers(workspace_root);
     for e in &errors {
         tracing::warn!("{e}");
+    }
+    config.diagnostics.drop_unknown_tokens(false);
+    for o in &mut config.overrides {
+        o.diagnostics.drop_unknown_tokens(true);
     }
     config
 }
@@ -485,20 +505,18 @@ pub fn filter_diagnostics(
 
 // ── # noqa suppression (LSP and CLI) ─────────────────────────────────────────
 
-fn utf16_col(line: &str, byte: usize) -> u32 {
-    line[..byte].encode_utf16().count() as u32
-}
-
-fn unused_noqa(line_idx: usize, line: &str, start: usize, end: usize, detail: &str) -> Diagnostic {
+/// A `SQLA-W901` finding over `start..end`, in UTF-8 byte columns like every other
+/// stored diagnostic (the publish boundary converts to the client encoding).
+fn unused_noqa(line_idx: usize, start: usize, end: usize, detail: &str) -> Diagnostic {
     Diagnostic {
         range: Range {
             start: Position {
                 line: line_idx as u32,
-                character: utf16_col(line, start),
+                character: start as u32,
             },
             end: Position {
                 line: line_idx as u32,
-                character: utf16_col(line, end),
+                character: end as u32,
             },
         },
         severity: Some(DiagnosticSeverity::WARNING),
@@ -563,7 +581,7 @@ pub fn apply_noqa_with_config(
         // Foreign-namespace findings are never suppressed, so only the SQLA ones count.
         let suppressed_any = out.len() < before;
         if !suppressed_any {
-            let w = unused_noqa(*i, lines[*i], *s, *e, " (no SQLA findings in this file)");
+            let w = unused_noqa(*i, *s, *e, " (no SQLA findings in this file)");
             out.extend(filter_diagnostics(vec![w], diag_config));
         }
         return out;
@@ -609,7 +627,7 @@ pub fn apply_noqa_with_config(
             continue;
         }
         let detail = format!(" (unused: {})", dead.join(", "));
-        unused.push(unused_noqa(*line_idx, lines[*line_idx], *s, *e, &detail));
+        unused.push(unused_noqa(*line_idx, *s, *e, &detail));
     }
     out.extend(filter_diagnostics(unused, diag_config));
     out
@@ -1073,6 +1091,35 @@ mod tests {
         assert_eq!(codes_of(&out), ["SQLA-W901"]);
         assert_eq!(out[0].range.start.character, 7);
         assert_eq!(out[0].range.end.character, 24);
+    }
+
+    #[test]
+    fn unused_noqa_w901_range_is_utf8_bytes() {
+        // `é` is 2 bytes but 1 UTF-16 unit; the range must be byte columns.
+        let src = "é = 1  # noqa: SQLA-W303\n";
+        let out = apply_noqa_to_diagnostics(vec![], src);
+        assert_eq!(codes_of(&out), ["SQLA-W901"]);
+        let start = src.find('#').unwrap() as u32;
+        assert_eq!(out[0].range.start.character, start);
+        assert_eq!(out[0].range.end.character, src.trim_end().len() as u32);
+    }
+
+    #[test]
+    fn drop_unknown_tokens_keeps_valid_and_falls_back_to_recommended() {
+        let mut d = DiagnosticsConfig {
+            select: s(&["SQLA-W30"]),
+            ignore: s(&["SQLA-W303", "bogus"]),
+            ..Default::default()
+        };
+        d.drop_unknown_tokens(false);
+        assert_eq!(d.select, default_select());
+        assert_eq!(d.ignore, s(&["SQLA-W303"]));
+        let mut d = DiagnosticsConfig {
+            select: s(&["SQLA-W303", "nope"]),
+            ..Default::default()
+        };
+        d.drop_unknown_tokens(false);
+        assert_eq!(d.select, s(&["SQLA-W303"]));
     }
 
     #[test]

@@ -33,7 +33,7 @@ impl Binding {
 
 /// What an `X = Annotated[T, mapped_column(...)]` type alias contributes to a column typed
 /// with it: the `mapped_column` arguments, its `ForeignKey`, and the base type `T`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AliasDef {
     pub args: ColumnArgs,
     pub foreign_key: Option<ForeignKeyRef>,
@@ -803,7 +803,7 @@ fn try_extract_model(
     Some(Model {
         name,
         table_name: members.table_name,
-        bases: bases_list,
+        bases: link_base_names(&bases_list, local, sym),
         inherited: Default::default(),
         columns: members.columns,
         relationships: members.relationships,
@@ -935,7 +935,7 @@ fn try_extract_mixin(
     }
     Some(Mixin {
         name,
-        bases,
+        bases: link_base_names(&bases, local, sym),
         attributes: Attributes {
             columns: members.columns,
             relationships: members.relationships,
@@ -1049,6 +1049,13 @@ fn extract_members(body: &Node, source: &[u8], sym: &SymbolTable) -> Members {
                     sym,
                     &mut m,
                 );
+                if let Some(doc) = trailing_comment_doc(&outer, source) {
+                    if let Some(col) = m.columns.get_mut(lhs) {
+                        if col.doc.is_none() && col.name_range == ts_range(left) {
+                            col.doc = Some(doc);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1114,7 +1121,14 @@ fn extract_decorated(outer: &Node, source: &[u8], sym: &SymbolTable, m: &mut Mem
         .named_children(&mut cursor)
         .filter(|n| n.kind() == "decorator")
         .map(|n| {
-            node_text(n, source)
+            // The decorator's expression child: the node itself can span a trailing
+            // `# comment` (`@validates("tags")  # note`).
+            let mut c = n.walk();
+            let expr = n
+                .named_children(&mut c)
+                .find(|ch| ch.kind() != "comment")
+                .unwrap_or(n);
+            node_text(expr, source)
                 .trim_start_matches('@')
                 .trim()
                 .to_string()
@@ -1336,6 +1350,25 @@ fn inherit_members(
         }
         inherit_members(&inherited.bases, local, source, sym, into, seen, cache);
     }
+}
+
+/// The base names pass 2 links by (REQ-EXTRACT-07d/09): a base imported under an alias
+/// (`from .mixins import IdMixin as IdM`) is replaced by its imported original name, so the
+/// workspace lookup by class name finds it. Same-file classes, dotted paths, subscripts and
+/// keyword arguments keep their spelling.
+fn link_base_names(bases: &[String], local: &LocalClasses, sym: &SymbolTable) -> Vec<String> {
+    bases
+        .iter()
+        .map(|b| {
+            if local.contains_key(b) || sym.local_defs.contains(b) {
+                return b.clone();
+            }
+            match sym.bindings.get(b) {
+                Some(binding) => binding.name.clone(),
+                None => b.clone(),
+            }
+        })
+        .collect()
 }
 
 fn extract_base_names(class_node: &Node, source: &[u8]) -> Vec<String> {
@@ -1961,44 +1994,57 @@ fn tokenize_mentions(text: &str, origin: (u32, u32)) -> Vec<Mention> {
             end_col,
         }
     };
-    let is_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
-    let is_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // Unicode identifiers (`Post.prénom`): letters and `_` start, letters/digits/`_` continue.
+    let char_at = |i: usize| text.get(i..).and_then(|t| t.chars().next());
+    let is_start = |c: char| c == '_' || c.is_alphabetic();
+    let is_cont = |c: char| c == '_' || c.is_alphanumeric();
+    let ident_end = |mut i: usize| {
+        while let Some(c) = char_at(i) {
+            if !is_cont(c) {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        i
+    };
 
     let mut out = Vec::new();
     let mut i = 0;
     while i < b.len() {
-        let c = b[i];
-        if c == b'"' || c == b'\'' {
+        let Some(c) = char_at(i) else {
             i += 1;
-            while i < b.len() && b[i] != c {
-                i += 1;
+            continue;
+        };
+        if c == '"' || c == '\'' {
+            // Skip the string, honouring backslash escapes.
+            i += 1;
+            while i < b.len() && b[i] != c as u8 {
+                i += if b[i] == b'\\' { 2 } else { 1 };
             }
             i += 1;
             continue;
         }
         if c.is_ascii_digit() {
-            while i < b.len() && (is_cont(b[i]) || b[i] == b'.') {
-                i += 1;
+            while let Some(d) = char_at(i) {
+                if !(is_cont(d) || d == '.') {
+                    break;
+                }
+                i += d.len_utf8();
             }
             continue;
         }
         if !is_start(c) {
-            i += 1;
+            i += c.len_utf8();
             continue;
         }
         let head = i;
         let after_dot = head > 0 && b[head - 1] == b'.';
-        while i < b.len() && is_cont(b[i]) {
-            i += 1;
-        }
+        i = ident_end(i);
         let head_end = i;
         let mut attr: Option<(usize, usize)> = None;
-        while i + 1 < b.len() && b[i] == b'.' && is_start(b[i + 1]) {
+        while i + 1 < b.len() && b[i] == b'.' && char_at(i + 1).is_some_and(is_start) {
             let s = i + 1;
-            i = s;
-            while i < b.len() && is_cont(b[i]) {
-                i += 1;
-            }
+            i = ident_end(s);
             if attr.is_none() {
                 attr = Some((s, i));
             }
@@ -2151,6 +2197,28 @@ fn insert_member(
     }
 }
 
+/// The text of a `# comment` that trails the statement on its own line, the column's doc when
+/// no `doc=` is given (REQ-HOV-02). Tool pragmas (`noqa`, `type:`) are not documentation.
+fn trailing_comment_doc(stmt: &Node, source: &[u8]) -> Option<String> {
+    let next = stmt.next_sibling().filter(|n| n.kind() == "comment")?;
+    if next.start_position().row != stmt.end_position().row {
+        return None;
+    }
+    let text = node_text(next, source).trim_start_matches('#').trim();
+    let lower = text.to_ascii_lowercase();
+    if text.is_empty() || lower.starts_with("noqa") || lower.starts_with("type:") {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+/// An alias-supplied `ForeignKeyRef` carries the range of the alias definition (maybe in
+/// another file); findings on the column that uses it point at the column's name instead.
+fn at_range(mut fk: ForeignKeyRef, range: Range) -> ForeignKeyRef {
+    fk.range = range;
+    fk
+}
+
 fn build_column(
     name: &str,
     name_range: Range,
@@ -2200,7 +2268,7 @@ fn build_column(
             if let Some(a) = alias {
                 p.args = p.args.over(&a.args);
                 if p.foreign_key.is_none() {
-                    p.foreign_key = a.foreign_key.clone();
+                    p.foreign_key = a.foreign_key.clone().map(|f| at_range(f, name_range));
                 }
             }
             p
@@ -2218,7 +2286,9 @@ fn build_column(
                         && is_imported_alias_candidate(alias_key.unwrap_or(""), sym);
                     ColumnCall {
                         args,
-                        foreign_key: alias.and_then(|a| a.foreign_key.clone()),
+                        foreign_key: alias
+                            .and_then(|a| a.foreign_key.clone())
+                            .map(|f| at_range(f, name_range)),
                         ..ColumnCall::default()
                     }
                 }
@@ -3853,7 +3923,7 @@ class U(Base):
     @full.expression
     def full(cls):
         return 2
-    @validates("id", include_removes=True)
+    @validates("id", include_removes=True)  # keep removals
     def v(self, k, v):
         return v
 "#,
@@ -4496,5 +4566,159 @@ class A(Base):
         let r = m.model_range;
         let line = src.lines().nth(r.start_line as usize).expect("line");
         assert_eq!(&line[r.start_col as usize..r.end_col as usize], "B");
+    }
+
+    // ── Alias matrix (E30 §11.2/11.3): plain vs aliased spellings give equal facts ──
+
+    fn alias_matrix(
+        imports: &str,
+        mapped_column: &str,
+        relationship: &str,
+        fk: &str,
+    ) -> Vec<Model> {
+        let src = format!(
+            "{imports}\nclass Base(DeclarativeBase):\n    pass\n\
+             class User(Base):\n    __tablename__ = 'users'\n\
+             \x20   id: Mapped[int] = {mapped_column}(primary_key=True)\n\
+             \x20   posts: Mapped[list['Post']] = {relationship}(back_populates='author')\n\
+             class Post(Base):\n    __tablename__ = 'posts'\n\
+             \x20   id: Mapped[int] = {mapped_column}(primary_key=True)\n\
+             \x20   author_id: Mapped[int] = {mapped_column}({fk}('users.id'))\n\
+             \x20   author: Mapped['User'] = {relationship}(back_populates='posts')\n"
+        );
+        let tree = parse(&src);
+        let mut models = extract(&src, &tree);
+        models.sort_by(|a, b| a.name.cmp(&b.name));
+        models
+    }
+
+    #[test]
+    fn alias_matrix_spellings_yield_the_same_models() {
+        let plain = alias_matrix(
+            "from sqlalchemy import ForeignKey\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship",
+            "mapped_column",
+            "relationship",
+            "ForeignKey",
+        );
+        let variants = [
+            // row 2: `import sqlalchemy.orm as orm`
+            alias_matrix(
+                "import sqlalchemy.orm as orm\nfrom sqlalchemy import ForeignKey\nfrom sqlalchemy.orm import DeclarativeBase, Mapped",
+                "orm.mapped_column",
+                "orm.relationship",
+                "ForeignKey",
+            ),
+            // row 4: `sa.orm.relationship`
+            alias_matrix(
+                "import sqlalchemy as sa\nfrom sqlalchemy import ForeignKey\nfrom sqlalchemy.orm import DeclarativeBase, Mapped",
+                "sa.orm.mapped_column",
+                "sa.orm.relationship",
+                "sa.ForeignKey",
+            ),
+            // aliased from-imports, both directions of the bidirectional pair
+            alias_matrix(
+                "from sqlalchemy import ForeignKey as FK\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column as mc, relationship as rel",
+                "mc",
+                "rel",
+                "FK",
+            ),
+        ];
+        for (i, models) in variants.iter().enumerate() {
+            assert_eq!(models.len(), 2, "variant {i}");
+            for (p, m) in plain.iter().zip(models) {
+                assert_eq!(p.name, m.name, "variant {i}");
+                assert_eq!(p.table_name, m.table_name, "variant {i}");
+                assert!(
+                    m.columns.get("id").is_some_and(|c| c.args.primary_key),
+                    "variant {i}: {} id is a primary key",
+                    m.name
+                );
+                let (pr, mr): (Vec<_>, Vec<_>) = (
+                    p.relationships.values().collect(),
+                    m.relationships.values().collect(),
+                );
+                assert_eq!(pr.len(), 1);
+                assert_eq!(mr.len(), 1, "variant {i}: {} relationship", m.name);
+                assert_eq!(pr[0].target_model, mr[0].target_model, "variant {i}");
+                assert_eq!(pr[0].back_populates, mr[0].back_populates, "variant {i}");
+                assert!(mr[0].back_populates.is_some());
+            }
+        }
+        // The aliased FK on Post still resolves to the users table.
+        let post = variants[2].iter().find(|m| m.name == "Post").expect("Post");
+        assert!(
+            post.columns
+                .get("author_id")
+                .is_some_and(|c| c.foreign_key.as_ref().is_some_and(|f| f.table == "users"))
+        );
+    }
+
+    #[test]
+    fn bases_imported_under_an_alias_are_stored_by_original_name() {
+        let src = "from sqlalchemy.orm import Mapped, mapped_column\n\
+            from .mixins import IdMixin as IdM\nfrom .models import Base as SuperBase\n\
+            class Local:\n    x: Mapped[int] = mapped_column()\n\
+            class User(IdM, Local, SuperBase):\n    __tablename__ = 'users'\n\
+            class Child(IdM):\n    y: Mapped[int] = mapped_column()\n";
+        let tree = parse(src);
+        let (models, mixins) = extract_classes(src, &tree, &DashMap::new());
+        let user = models.iter().find(|m| m.name == "User").expect("User");
+        assert_eq!(user.bases, ["IdMixin", "Local", "Base"]);
+        let child = mixins.iter().find(|m| m.name == "Child").expect("Child");
+        assert_eq!(child.bases, ["IdMixin"]);
+    }
+
+    #[test]
+    fn string_expression_tokenizer_reads_unicode_identifiers_and_escaped_strings() {
+        let ms = tokenize_mentions("Post.prénom == 'a\\'b' and Ünï.x_1", (0, 0));
+        let heads: Vec<(&str, Option<&str>)> = ms
+            .iter()
+            .map(|m| (m.model.as_str(), m.attr.as_deref()))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                ("Post", Some("prénom")),
+                ("and", None),
+                ("Ünï", Some("x_1"))
+            ]
+        );
+        // Byte columns: `prénom` spans 7 bytes, starting after `Post.`.
+        let r = ms[0].attr_range.expect("attr range");
+        assert_eq!((r.start_col, r.end_col), (5, 12));
+    }
+
+    #[test]
+    fn trailing_comment_becomes_column_doc_unless_doc_is_given() {
+        let body = "\nclass A(Base):\n    __tablename__ = \"a\"\n\
+            \x20   id: Mapped[int] = mapped_column(primary_key=True)  # the primary key\n\
+            \x20   name: Mapped[str] = mapped_column(doc=\"explicit\")  # ignored\n\
+            \x20   tag: Mapped[str] = mapped_column()  # noqa: E501\n\
+            \x20   # standalone\n\
+            \x20   other: Mapped[str] = mapped_column()\n";
+        let src = format!("{HDR}{body}");
+        let tree = parse(&src);
+        let models = extract(&src, &tree);
+        let a = &models[0];
+        assert_eq!(a.columns["id"].doc.as_deref(), Some("the primary key"));
+        assert_eq!(a.columns["name"].doc.as_deref(), Some("explicit"));
+        assert_eq!(a.columns["tag"].doc, None);
+        assert_eq!(a.columns["other"].doc, None);
+    }
+
+    #[test]
+    fn cross_file_alias_foreign_key_range_points_at_the_column() {
+        let alias_src = "from typing import Annotated\nfrom sqlalchemy import ForeignKey\nfrom sqlalchemy.orm import mapped_column\n\n\n\nGhostFk = Annotated[int, mapped_column(ForeignKey(\"ghosts.id\"))]\n";
+        let globals: DashMap<String, AliasDef> = DashMap::new();
+        for (k, v) in extract_annotated_aliases(alias_src, &parse(alias_src)) {
+            globals.insert(k, v);
+        }
+        let src = "from sqlalchemy.orm import DeclarativeBase, Mapped\nfrom aliases import GhostFk\nclass Base(DeclarativeBase):\n    pass\nclass Post(Base):\n    __tablename__ = \"posts\"\n    ghost_ref: Mapped[GhostFk]\n";
+        let models = extract_with(src, &globals);
+        let col = &models[0].columns["ghost_ref"];
+        let fk = col.foreign_key.as_ref().expect("fk from alias");
+        assert_eq!(fk.table, "ghosts");
+        assert_eq!(fk.range.start_line, 6, "alias file's line 6 must not leak");
+        assert_eq!(fk.range, col.name_range);
     }
 }

@@ -7,6 +7,7 @@ use std::{
     },
 };
 
+use dashmap::DashMap;
 use tokio::task;
 use tower_lsp_server::{
     Client,
@@ -27,13 +28,14 @@ use crate::{
 };
 
 type AliasMap = HashMap<String, AliasDef>;
-type Pass1Result = Option<(
+type Pass1Done = (
     tree_sitter::Tree,
     (Vec<Model>, Vec<Mixin>),
     Option<MigrationFile>,
     AliasMap,
     FileFacts,
-)>;
+);
+type Pass1Result = Option<Pass1Done>;
 
 /// File name without extension of a `file:` URI (`abc123_add_users` for `.../abc123_add_users.py`).
 fn uri_file_stem(uri: &Uri) -> Option<String> {
@@ -56,6 +58,11 @@ pub fn build_workspace_index(root: &Path) -> Arc<WorkspaceState> {
 pub fn build_workspace_index_with(root: &Path, config: &Config) -> Arc<WorkspaceState> {
     let state = Arc::new(WorkspaceState::new());
     let py_files = collect_py_files(root);
+    // The same scope the server applies (`model_paths`, `alembic_path`, Alembic
+    // landmarks), with paths taken relative to the workspace root.
+    let scope = crate::state::ScopeFilter::new(config);
+    let admitted =
+        |path: &Path, source: &str| scope.admits(path.strip_prefix(root).unwrap_or(path), source);
 
     let mut parser = tree_sitter::Parser::new();
     parser
@@ -69,7 +76,7 @@ pub fn build_workspace_index_with(root: &Path, config: &Config) -> Arc<Workspace
         let Ok(source) = std::fs::read_to_string(path) else {
             continue;
         };
-        if !has_sqlalchemy_indicators(&source) {
+        if !has_sqlalchemy_indicators(&source) || !admitted(path, &source) {
             continue;
         }
         let Some(tree) = parser.parse(&source, None) else {
@@ -86,7 +93,7 @@ pub fn build_workspace_index_with(root: &Path, config: &Config) -> Arc<Workspace
         let Ok(source) = std::fs::read_to_string(path) else {
             continue;
         };
-        if !has_sqlalchemy_indicators(&source) && !has_alembic_indicators(&source) {
+        if !admitted(path, &source) {
             continue;
         }
         let Some(uri) = Uri::from_file_path(path) else {
@@ -170,75 +177,218 @@ pub fn collect_py_files(root: &Path) -> Vec<PathBuf> {
 /// The source must already be stored in `state.file_sources` by the caller
 /// before invoking this function (so concurrent reads see the latest text).
 /// CPU-bound work runs in a blocking thread via `spawn_blocking`.
-pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, client: &Client) {
-    let src = source;
+///
+/// `force` skips the cheap SQLAlchemy/Alembic text indicators (REQ-ARCH-06): open and edited
+/// buffers are always extracted, since a model may import its base and columns through
+/// re-exports no indicator mentions.
+///
+/// Returns the other indexed files that reference an annotated alias this file added, changed
+/// or dropped; the caller re-runs Pass 1 on them (REQ-EXTRACT-08a).
+pub async fn run_pass1(
+    uri: Uri,
+    source: String,
+    state: &Arc<WorkspaceState>,
+    client: &Client,
+    force: bool,
+) -> Vec<Uri> {
     let state_for_task = Arc::clone(state);
-
     let stem = uri_file_stem(&uri);
-    let result = task::spawn_blocking(move || -> Pass1Result {
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_python::LANGUAGE.into())
-            .ok()?;
-        let tree = parser.parse(src.as_str(), None)?;
-
-        let local_aliases: AliasMap = if has_sqlalchemy_indicators(&src) {
-            extract_annotated_aliases(&src, &tree)
-        } else {
-            AliasMap::new()
-        };
-
-        // `extract_classes` reads the global alias index in place and collects this file's own
-        // aliases itself, so nothing is copied here.
-        let classes = if has_sqlalchemy_indicators(&src) {
-            extract_classes(&src, &tree, &state_for_task.annotated_alias_index)
-        } else {
-            (vec![], vec![])
-        };
-
-        let migration = if has_alembic_indicators(&src) {
-            extract_migration(&src, &tree, stem.as_deref())
-        } else {
-            None
-        };
-        let facts = extract_file_facts(&src, &tree);
-
-        Some((tree, classes, migration, local_aliases, facts))
+    let result = task::spawn_blocking(move || {
+        compute_pass1(&source, stem.as_deref(), &state_for_task, force)
     })
     .await;
 
     match result {
-        Ok(Some((tree, (models, mixins), migration, local_aliases, facts))) => {
+        Ok(Some(done)) => {
             tracing::debug!(
                 uri = uri.as_str(),
-                models = models.len(),
-                migration = migration.is_some(),
+                models = done.1.0.len(),
+                migration = done.2.is_some(),
                 "pass1 complete"
             );
-            // Replace this file's aliases in the global index (pruning ones it dropped).
-            state.update_aliases(&uri, local_aliases);
-            state.parse_trees.insert(uri.clone(), tree);
-            state.update_file(&uri, models);
-            state.update_mixins(&uri, mixins);
-            state.update_facts(&uri, facts);
-            if let Some(mf) = migration {
-                state.update_migration(&uri, mf);
-            }
-            // The stored diagnostics carry ranges of the previous text: forget them rather than
-            // republish them. Pass 2 recomputes and publishes this file (always, as its entry is gone).
-            state.diagnostics.remove(&uri);
+            apply_pass1(state, &uri, done)
         }
         Ok(None) | Err(_) => {
             tracing::debug!(uri = uri.as_str(), "pass1 parse error");
             // Parse failed — push empty diagnostics so stale squiggles disappear.
             state.diagnostics.insert(uri.clone(), vec![]);
             client.publish_diagnostics(uri, vec![], None).await;
+            Vec::new()
         }
     }
 }
 
+/// The CPU-bound half of Pass 1: parse and extract, touching no shared state.
+fn compute_pass1(
+    src: &str,
+    stem: Option<&str>,
+    state: &WorkspaceState,
+    force: bool,
+) -> Pass1Result {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(src, None)?;
+
+    let sa = force || has_sqlalchemy_indicators(src);
+    let local_aliases: AliasMap = if sa {
+        extract_annotated_aliases(src, &tree)
+    } else {
+        AliasMap::new()
+    };
+
+    // `extract_classes` reads the global alias index in place and collects this file's own
+    // aliases itself, so nothing is copied here.
+    let classes = if sa {
+        extract_classes(src, &tree, &state.annotated_alias_index)
+    } else {
+        (vec![], vec![])
+    };
+
+    let migration = if force || has_alembic_indicators(src) {
+        extract_migration(src, &tree, stem)
+    } else {
+        None
+    };
+    let facts = extract_file_facts(src, &tree);
+
+    Some((tree, classes, migration, local_aliases, facts))
+}
+
+/// The state-mutating half of Pass 1. A file whose extraction yields no migration loses the
+/// migration facts it had (REQ-DATA-11); Pass 2 recomputes its diagnostics, while the last
+/// settled ones stay available to pull clients until then (REQ-ARCH-17).
+fn apply_pass1(
+    state: &WorkspaceState,
+    uri: &Uri,
+    (tree, (models, mixins), migration, local_aliases, facts): Pass1Done,
+) -> Vec<Uri> {
+    let changed = changed_alias_names(state, uri, &local_aliases);
+    // Replace this file's aliases in the global index (pruning ones it dropped).
+    state.update_aliases(uri, local_aliases);
+    state.parse_trees.insert(uri.clone(), tree);
+    state.update_file(uri, models);
+    state.update_mixins(uri, mixins);
+    state.update_facts(uri, facts);
+    match migration {
+        Some(mf) => state.update_migration(uri, mf),
+        None => state.remove_migration(uri),
+    }
+    alias_dependents(state, uri, &changed)
+}
+
+/// Same alias contribution, ignoring where in the file the foreign key is written.
+fn alias_same(a: &AliasDef, b: &AliasDef) -> bool {
+    a.args == b.args
+        && a.mapped_type == b.mapped_type
+        && match (&a.foreign_key, &b.foreign_key) {
+            (None, None) => true,
+            (Some(x), Some(y)) => x.table == y.table && x.column == y.column,
+            _ => false,
+        }
+}
+
+/// Names of the annotated aliases whose definition in `uri` differs between the indexed set
+/// and `new` (added, dropped or changed; a pure move within the file is not a change).
+pub fn changed_alias_names(state: &WorkspaceState, uri: &Uri, new: &AliasMap) -> Vec<String> {
+    let old = state.file_aliases.get(uri);
+    let mut out: Vec<String> = new
+        .iter()
+        .filter(|(name, def)| {
+            !old.as_ref()
+                .and_then(|o| o.get(*name))
+                .is_some_and(|prev| alias_same(prev, def))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    if let Some(old) = old.as_ref() {
+        out.extend(old.keys().filter(|n| !new.contains_key(*n)).cloned());
+    }
+    out
+}
+
+/// `text` contains `name` as a whole identifier (not as part of a longer one).
+fn mentions_ident(text: &str, name: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, m)| {
+        !text[..i].chars().next_back().is_some_and(is_ident)
+            && !text[i + m.len()..].chars().next().is_some_and(is_ident)
+    })
+}
+
+/// Files other than `uri` whose stored text mentions one of the alias `names` as an
+/// identifier (a cheap text check): their extraction may depend on it. `file_sources` holds
+/// exactly the indexed and open files, and no other map is touched while its shards are locked.
+pub fn alias_dependents(state: &WorkspaceState, uri: &Uri, names: &[String]) -> Vec<Uri> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    state
+        .file_sources
+        .iter()
+        .filter(|e| e.key() != uri && names.iter().any(|n| mentions_ident(e.value(), n)))
+        .map(|e| e.key().clone())
+        .collect()
+}
+
+/// Alias-only pass of the startup scan (REQ-EXTRACT-08a): record the annotated aliases `uri`
+/// defines before any file's classes are extracted, so import order cannot hide them.
+pub async fn run_alias_pass(uri: &Uri, source: String, state: &Arc<WorkspaceState>) {
+    // Only `Annotated[...]` assignments define aliases: skip the parse for every other file.
+    if !has_sqlalchemy_indicators(&source) || !source.contains("Annotated") {
+        return;
+    }
+    let aliases = task::spawn_blocking(move || {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .ok()?;
+        let tree = parser.parse(source.as_str(), None)?;
+        Some(extract_annotated_aliases(&source, &tree))
+    })
+    .await;
+    if let Ok(Some(aliases)) = aliases {
+        state.update_aliases(uri, aliases);
+    }
+}
+
+/// Convert `diags` of `uri` (stored with UTF-8 byte columns) to the client `encoding` in
+/// place. The diagnostic's own range uses `uri`'s text; each `relatedInformation` location
+/// uses the text of the file it points into (REQ-ARCH-10). Identity for UTF-8.
+pub fn diagnostics_to_client(
+    state: &WorkspaceState,
+    uri: &Uri,
+    diags: &mut [Diagnostic],
+    encoding: &PositionEncodingKind,
+) {
+    use crate::util::positions::{diagnostics_from_utf8, range_from_utf8};
+    if *encoding == PositionEncodingKind::UTF8 {
+        return;
+    }
+    if !diags.iter().any(|d| d.related_information.is_some()) {
+        if let Some(source) = state.file_sources.get(uri) {
+            diagnostics_from_utf8(&source, diags, encoding, &|_, r| r);
+        }
+        return;
+    }
+    // Copied so no shard guard is held while the related files' text is looked up.
+    let Some(source) = state.file_sources.get(uri).map(|s| s.clone()) else {
+        return;
+    };
+    diagnostics_from_utf8(&source, diags, encoding, &|u, r| {
+        if u == uri {
+            return range_from_utf8(&source, r, encoding);
+        }
+        match state.file_sources.get(u) {
+            Some(s) => range_from_utf8(&s, r, encoding),
+            None => r,
+        }
+    });
+}
+
 /// Publish `diags` (stored with UTF-8 byte columns) to the client in the negotiated
-/// position encoding, using the text of the file they belong to.
+/// position encoding.
 async fn publish(
     state: &WorkspaceState,
     client: &Client,
@@ -246,9 +396,7 @@ async fn publish(
     mut diags: Vec<Diagnostic>,
     encoding: &PositionEncodingKind,
 ) {
-    if let Some(source) = state.file_sources.get(&uri) {
-        crate::util::positions::diagnostics_from_utf8(&source, &mut diags, encoding);
-    }
+    diagnostics_to_client(state, &uri, &mut diags, encoding);
     client.publish_diagnostics(uri, diags, None).await;
 }
 
@@ -265,6 +413,12 @@ pub struct Pass2Ctx<'a> {
     /// The server's generation counter and the value this run was scheduled for.
     pub generation: &'a Arc<AtomicU64>,
     pub expected: u64,
+    /// Serializes link runs: held by the blocking job itself, so aborting the awaiting task
+    /// cannot let a second run start while the first still mutates the link state.
+    pub lock: &'a Arc<tokio::sync::Mutex<()>>,
+    /// Files Pass 1 re-extracted since their diagnostics were last published; Pass 2
+    /// republishes these even when the findings are unchanged (their ranges moved).
+    pub stale: &'a DashMap<Uri, ()>,
 }
 
 /// Link every indexed file's class hierarchy, recompute diagnostics (model + Alembic, merged
@@ -284,7 +438,14 @@ pub async fn run_pass2(state: &Arc<WorkspaceState>, ctx: &Pass2Ctx<'_>) {
         encoding,
         generation,
         expected,
+        lock,
+        stale,
     } = *ctx;
+    let guard = Arc::clone(lock).lock_owned().await;
+    // Superseded while queued behind another run.
+    if generation.load(Ordering::SeqCst) != expected {
+        return;
+    }
     // Snapshot the config once so the whole pass is consistent.
     let config = state.config.read().await.clone();
     let root_paths: Vec<PathBuf> = roots
@@ -295,6 +456,8 @@ pub async fn run_pass2(state: &Arc<WorkspaceState>, ctx: &Pass2Ctx<'_>) {
         let state = Arc::clone(state);
         let generation = Arc::clone(generation);
         task::spawn_blocking(move || {
+            // Released only when the job ends, not when the awaiting task is aborted.
+            let _guard = guard;
             compute_pass2(&state, &config, &root_paths, &|| {
                 generation.load(Ordering::SeqCst) != expected
             })
@@ -315,12 +478,14 @@ pub async fn run_pass2(state: &Arc<WorkspaceState>, ctx: &Pass2Ctx<'_>) {
         if generation.load(Ordering::SeqCst) != expected {
             return;
         }
-        if state.diagnostics.get(&uri).is_some_and(|old| *old == diags) {
+        let was_stale = stale.remove(&uri).is_some();
+        if !was_stale && state.diagnostics.get(&uri).is_some_and(|old| *old == diags) {
             continue;
         }
         state.diagnostics.insert(uri.clone(), diags.clone());
         publish(state, client, uri, diags, encoding).await;
     }
+    stale.retain(|u, _| state.file_models.contains_key(u) || state.migration_files.contains_key(u));
 
     if supports_inlay_hint_refresh {
         let _ = client.inlay_hint_refresh().await;
@@ -538,5 +703,73 @@ from base import Base
         let roots = [PathBuf::from("/other"), PathBuf::from("/w")];
         assert_eq!(relative_path(&uri, &roots), "app/models.py");
         assert_eq!(relative_path(&uri, &[]), "/w/app/models.py");
+    }
+}
+
+#[cfg(test)]
+mod pass1_tests {
+    use super::*;
+
+    fn uri(p: &str) -> Uri {
+        p.parse().expect("uri")
+    }
+
+    fn run(state: &WorkspaceState, u: &Uri, src: &str, force: bool) -> Vec<Uri> {
+        state.file_sources.insert(u.clone(), src.to_string());
+        let done = compute_pass1(src, uri_file_stem(u).as_deref(), state, force)
+            .expect("python source parses");
+        apply_pass1(state, u, done)
+    }
+
+    #[test]
+    fn force_extracts_files_without_indicators() {
+        // No `alembic` or `sqlalchemy` text: only a forced (open/edited) buffer is extracted.
+        let src = "revision = 'abc'\ndown_revision = None\n";
+        let state = WorkspaceState::new();
+        let u = uri("file:///p/abc_x.py");
+        run(&state, &u, src, false);
+        assert!(!state.migration_files.contains_key(&u));
+        run(&state, &u, src, true);
+        assert!(state.migration_files.contains_key(&u));
+        assert!(state.revision_index.contains_key("abc"));
+    }
+
+    #[test]
+    fn migration_facts_are_dropped_when_extraction_returns_none() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///p/abc_x.py");
+        run(&state, &u, "revision = 'abc'\n", true);
+        assert!(state.revision_index.contains_key("abc"));
+        run(&state, &u, "x = 1\n", true);
+        assert!(!state.migration_files.contains_key(&u));
+        assert!(!state.revision_index.contains_key("abc"));
+    }
+
+    #[test]
+    fn alias_change_reports_files_that_mention_the_alias() {
+        let state = WorkspaceState::new();
+        let user = uri("file:///p/models.py");
+        let defs = uri("file:///p/common.py");
+        let other = uri("file:///p/unrelated.py");
+        run(
+            &state,
+            &user,
+            "from common import IntPk\nfrom sqlalchemy.orm import Mapped\nclass U:\n    id: Mapped[IntPk]\n",
+            false,
+        );
+        run(
+            &state,
+            &other,
+            "from sqlalchemy.orm import Mapped\nx = 1\n",
+            false,
+        );
+        let alias_src = "from typing import Annotated\nfrom sqlalchemy.orm import mapped_column\nIntPk = Annotated[int, mapped_column(primary_key=True)]\n";
+        let deps = run(&state, &defs, alias_src, false);
+        assert_eq!(deps, vec![user.clone()]);
+        // Unchanged alias set: nothing to re-run.
+        assert!(run(&state, &defs, alias_src, false).is_empty());
+        // Dropping the alias is a change too.
+        let deps = run(&state, &defs, "from sqlalchemy.orm import Mapped\n", false);
+        assert_eq!(deps, vec![user]);
     }
 }

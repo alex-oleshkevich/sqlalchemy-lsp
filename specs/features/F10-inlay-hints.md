@@ -342,6 +342,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-01** — REQ-HINT-07: the extractor records the referent table of `op.create_foreign_key` (`referent_table`: third positional, second in a batch call, or `referent_table=`) in `OpCall.referent_table`, so both table strings can resolve to a `→ Model` hint.
 - **2026-12-01** — v0.2: added the database-column-name hint `→ db: <name>` (REQ-HINT-06) and the `→ Model` hint after table strings of `op.*` calls in migrations (REQ-HINT-07). Bead `sqlalchemy-lsp-njq.9`.
 
 - **2026-12-01** — Inlay review fixes: FK targets resolve via `resolve_fk_target` (attribute-form FKs now get hints, REQ-HINT-02); a hint is shown only when the target column exists (REQ-HINT-01); hints are sorted by position.

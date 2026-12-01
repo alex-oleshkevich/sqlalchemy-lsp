@@ -322,6 +322,12 @@ fn try_parse_op_call(
     let (table_name, column_name, null_constraint_name_range) =
         extract_op_args(&operation, &args_node, source, full_range, batch_table);
 
+    let referent_table = if operation == "create_foreign_key" {
+        referent_table_of(&args_node, source, batch_table.is_some())
+    } else {
+        None
+    };
+
     let mut columns = Vec::new();
     let mut opaque_columns = false;
     let mut new_column_name = None;
@@ -350,6 +356,7 @@ fn try_parse_op_call(
         operation,
         full_range,
         table_name,
+        referent_table,
         column_name,
         null_constraint_name_range,
         columns,
@@ -654,6 +661,23 @@ fn extract_op_args(
     (table, column, null_constraint_name_range)
 }
 
+/// The referent table string of `create_foreign_key(name, source, referent, ...)`; a batch call
+/// has no source argument, so it is the second positional there.
+fn referent_table_of(args: &Node, source: &[u8], batch: bool) -> Option<TableRef> {
+    let idx = if batch { 1 } else { 2 };
+    let node = positional_args(args)
+        .get(idx)
+        .copied()
+        .or_else(|| keyword_arg(args, source, "referent_table"))?;
+    if node.kind() != "string" {
+        return None;
+    }
+    Some(TableRef {
+        name: strip_string_quotes(node_text(node, source)).to_string(),
+        range: ts_range(node),
+    })
+}
+
 /// `sa.Column("name", ...)` / `Column("name", ...)` → the name string and its range.
 fn column_from_column_call(call: &Node, source: &[u8]) -> Option<ColumnRef> {
     let func = call.child_by_field_name("function")?;
@@ -922,6 +946,39 @@ def downgrade() -> None:
         let dc = find(&mf, "drop_constraint");
         assert_eq!(table_of(dc), Some("users"));
         assert!(dc.null_constraint_name_range.is_some());
+    }
+
+    #[test]
+    fn create_foreign_key_records_the_referent_table() {
+        let mf = ext("def upgrade():\n\
+             \x20   op.create_foreign_key(\"fk\", \"posts\", \"users\", [\"author_id\"], [\"id\"])\n\
+             \x20   op.create_foreign_key(\"fk2\", source_table=\"a\", referent_table=\"b\", local_cols=[], remote_cols=[])\n\
+             \x20   with op.batch_alter_table(\"c\") as batch_op:\n\
+             \x20       batch_op.create_foreign_key(\"fk3\", \"d\", [\"x\"], [\"id\"])\n\
+             \x20   op.drop_constraint(\"fk\", \"posts\")\n");
+        let fks: Vec<&OpCall> = mf
+            .op_calls
+            .iter()
+            .filter(|o| o.operation == "create_foreign_key")
+            .collect();
+        let pairs: Vec<(Option<&str>, Option<&str>)> = fks
+            .iter()
+            .map(|o| {
+                (
+                    o.table_name.as_ref().map(|t| t.name.as_str()),
+                    o.referent_table.as_ref().map(|t| t.name.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (Some("posts"), Some("users")),
+                (Some("a"), Some("b")),
+                (Some("c"), Some("d"))
+            ]
+        );
+        assert!(find(&mf, "drop_constraint").referent_table.is_none());
     }
 
     #[test]

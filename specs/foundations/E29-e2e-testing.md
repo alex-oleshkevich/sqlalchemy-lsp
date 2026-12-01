@@ -44,7 +44,7 @@ The standard E2E toolchain; versions are pinned in [E03-tech-stack](E03-tech-sta
 
 - **Driver:** `pytest-lsp` with `lsprotocol` — a real LSP client speaking JSON-RPC over stdio to the built `sqlalchemy-lsp lsp` binary. This is the exact path an editor takes, so it catches integration bugs unit tests can't: wrong capability flags, off-by-encoding ranges, out-of-order notifications, a publish that never arrives.
 - **Runner & reporting:** `pytest`, with the server's stderr `tracing` log captured on failure.
-- **Where E2E runs:** locally via `pytest tests/e2e`, and in `qa.yml` ([F16](../features/F16-release-ci.md)) against the release build.
+- **Where E2E runs:** locally via `pytest tests/e2e`, and in `qa.yml` ([F16](../features/F16-release-ci.md)) against the debug build (`target/debug/sqlalchemy-lsp`, the path `tests/e2e/conftest.py` launches). Decision: the e2e job exercises the same binary as local runs; the release profile is exercised by the release workflow's own builds and the unit/integration suites, and a release-profile-only behavior difference would be a compiler bug, not a product one.
 
 > **Note:** This `pytest-lsp` + `lsprotocol` harness **replaces the legacy server's hand-rolled `LspClient`**. The hand-rolled client framed JSON-RPC by hand and was easy to desync; `pytest-lsp` gives us a typed, spec-conformant client and request/notification correlation for free, so scenarios read as editor interactions rather than byte plumbing.
 
@@ -87,7 +87,7 @@ Features reference these rather than re-testing them. A feature's §12 lists onl
 
 ## 7. Running E2E & CI
 
-`pytest tests/e2e` runs the journeys locally against the built binary. `qa.yml` ([F16](../features/F16-release-ci.md)) runs them on every push and PR; a failing journey blocks merge, and the server `tracing` log plus the failing exchange are attached as artifacts so a failure is debuggable from CI alone.
+`pytest tests/e2e` runs the journeys locally against the built binary. `qa.yml` ([F16](../features/F16-release-ci.md)) runs them on every push and PR; a failing journey blocks merge, and the job runs with `RUST_LOG=sqlalchemy_lsp=debug` and uploads the JUnit report plus the pytest log (which includes the server's captured stderr `tracing` output and the failing exchange) as the `e2e-logs` artifact on failure, so a failure is debuggable from CI alone.
 
 ## 8. Cross-References
 
@@ -96,6 +96,7 @@ Features reference these rather than re-testing them. A feature's §12 lists onl
 
 ## 9. Changelog
 
+- **2026-12-01** — v0.3: `qa.yml` runs e2e against the debug build (decision recorded in §3-4 above) and uploads `e2e-report.xml` + `e2e.log` as an artifact when the job fails.
 - **2026-12-01** — v0.2: added the workspace-pull conformance journey (REQ-ARCH-17: full → unchanged → changed → deleted → partial).
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft: the E2E coverage policy (happy + every error path), the `pytest-lsp` + `lsprotocol` stdio harness against the built binary (replacing the legacy hand-rolled `LspClient`), per-scenario fixture isolation and teardown, the wait-on-state and dual-encoding patterns, and the shared protocol-conformance journey set (REQ-E2E-03).

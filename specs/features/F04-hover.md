@@ -470,6 +470,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-01** — REQ-HOV-02: a column without `doc=` takes the `# comment` trailing its statement as its doc row (`# noqa` and `# type:` pragmas excluded).
 - **2026-12-01** — v0.3: added §5.10 — revision-id card (REQ-HOV-11), `op.*` table/column hover (REQ-HOV-12), and `Model.col` mention hover in string-evaluated relationship kwargs (REQ-HOV-13); normative rules in [F17](F17-alembic-navigation.md) and [F21](F21-relationship-string-expressions.md). Beads `njq.1`, `njq.3`, `njq.4`.
 
 - **2026-12-01** — Hover review fixes: alias/`comment`/`server_default` rows on the column card (REQ-HOV-02); FK targets resolved via `resolve_fk_target` including `ForeignKey(Model.col)` and attribute-expression hover `User.id` (REQ-HOV-02/03/04); `used by` includes self-references with no duplicate lines; FK card typo fixed (REQ-HOV-04); `uselist` row (REQ-HOV-05); `back_populates` counterpart is inheritance-aware and shows `secondary` (REQ-HOV-07); the identifier fallback ignores comments and non-forward-ref strings (REQ-HOV-09); the model card shows real bases, inherited columns/relations and a deterministic six-column preview (REQ-HOV-10).

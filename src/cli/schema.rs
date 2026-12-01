@@ -2,8 +2,10 @@ use std::path::PathBuf;
 
 use crate::{
     features::schema::{render_schema, render_schema_scoped},
-    pipeline::build_workspace_index,
+    pipeline::build_workspace_index_with,
 };
+
+use super::check::{in_targets, resolve};
 
 #[derive(Debug, clap::Args)]
 pub struct SchemaArgs {
@@ -29,17 +31,20 @@ pub struct SchemaArgs {
 }
 
 pub fn run_schema(args: SchemaArgs) -> i32 {
-    let root = if let Some(p) = args.paths.first() {
-        if p.is_absolute() {
-            p.clone()
-        } else {
-            std::env::current_dir().unwrap_or_default().join(p)
+    // Same root, config and scope as `check` (REQ-CLI-12); the diagram covers the
+    // models of the given files/directories.
+    let resolved = match resolve(&args.paths, &[], &[]) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 2;
         }
-    } else {
-        std::env::current_dir().unwrap_or_default()
     };
-
-    let state = build_workspace_index(&root);
+    let state = build_workspace_index_with(&resolved.root, &resolved.config);
+    state.file_models.retain(|uri, _| {
+        uri.to_file_path()
+            .is_some_and(|p| in_targets(&p, &resolved.targets))
+    });
     let rendered = match &args.model {
         Some(model) => render_schema_scoped(&state, &args.format, model, args.hops.unwrap_or(1)),
         None => Ok(render_schema(&state, &args.format)),

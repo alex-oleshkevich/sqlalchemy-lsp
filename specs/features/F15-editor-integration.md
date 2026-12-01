@@ -97,7 +97,7 @@ authors = ["Alex Oleshkevich <alex.oleshkevich@gmail.com>"]
 description = "Language server for SQLAlchemy and Alembic: diagnostics, completion, hover, navigation"
 repository = "https://github.com/alex-oleshkevich/sqlalchemy-lsp"
 
-[language_servers.sqlalchemy_lsp]
+[language_servers.sqlalchemy-lsp]
 languages = ["Python"]
 ```
 
@@ -126,8 +126,8 @@ fn language_server_command(
 
 The extension carries no features beyond two essentials, each a fix for a real failure mode:
 
-1. **It registers the server for the built-in `Python` language** in `extension.toml`. Python is built-in, so the extension defines no new language — it only declares the `language_servers.sqlalchemy_lsp` entry that binds our server to Python buffers.
-2. **It locates the binary with `worktree.which`** rather than a bare command name, and ignores the `language_server_id` so the `sqlalchemy_lsp`/`sqlalchemy-lsp` underscore-vs-hyphen mismatch between the manifest and the binary name can never trip it up. It passes the worktree's shell environment through so the spawned server inherits the user's `PATH` and project virtualenv.
+1. **It registers the server for the built-in `Python` language** in `extension.toml`. Python is built-in, so the extension defines no new language — it only declares the `language_servers.sqlalchemy-lsp` entry that binds our server to Python buffers.
+2. **It locates the binary with `worktree.which`** rather than a bare command name, and ignores the `language_server_id` so a manifest-key/binary-name mismatch can never trip it up. It passes the worktree's shell environment through so the spawned server inherits the user's `PATH` and project virtualenv.
 
 > **Note:** the `zed_extension_api` crate version (and the Wasm target, `wasip1` vs `wasip2`) must track the user's Zed version — Zed's extension API moves, and a mismatch fails to load. Pin it in `editors/zed/Cargo.toml` and bump it on Zed API releases.
 
@@ -137,14 +137,14 @@ Declaring a server in a Zed extension does not make Zed run it beside the defaul
 // ~/.config/zed/settings.json
 {
   "languages": {
-    "Python": { "language_servers": ["sqlalchemy_lsp", "..."] }
+    "Python": { "language_servers": ["sqlalchemy-lsp", "..."] }
   }
 }
 ```
 
 Without this snippet the extension installs but the server never starts. The README shows it next to the install steps, flagged as the most common Zed mistake.
 
-Zed has no command palette entry for arbitrary LSP commands, so the schema-view command of [F12](F12-schema-visualization.md) surfaces in Zed as a **code action** on the relevant range — the only LSP trigger Zed exposes for it.
+Zed has no command palette entry for arbitrary LSP commands, so the schema-view command of [F12](F12-schema-visualization.md) surfaces in Zed as a **code action** on the relevant range — the only LSP trigger Zed exposes for it. Concretely, `textDocument/codeAction` returns `refactor`-kind actions whose `command` is `sqlalchemy.showSchema` (scoped to the model under the range, plus the full schema) and, on a migration file, `sqlalchemy.showMigrationGraph`; they are omitted when the request's `only` filter excludes `refactor`.
 
 #### Local install and packaging scripts
 
@@ -385,6 +385,9 @@ The trust boundary here is narrow: the extensions and configs only spawn a local
 
 ## 16. Changelog
 
+- **2026-12-01** — The schema / migration-graph code actions (§5.2–5.4) pass `"show": true` so editors without a command palette see the result: the server opens it through `window/showDocument` (see [F12](F12-schema-visualization.md) changelog) when the client supports it.
+- **2026-12-01** — v0.4: the Zed server is named `sqlalchemy-lsp` (hyphen), matching `editors/zed/extension.toml` and the README settings snippet (REQ-EDIT-05); the Neovim config name stays `sqlalchemy_lsp` (a Lua identifier).
+- **2026-12-01** — Code-action offers for `sqlalchemy.showSchema` / `showMigrationGraph` implemented (§5.2–5.4).
 - **2026-12-01** — v0.3: advertised set extended to `F21`: workspace pull diagnostics, `source.fixAll.sqlalchemy`, code lens (+ `workspace/codeLens/refresh`), document links, and the `sqlalchemy.showMigrationGraph` command; documented that lenses rely on the client's `editor.action.showReferences` for click-through. Beads `njq.2`, `njq.6`, `njq.7`, `njq.8`, `njq.10`.
 - **2026-12-01** — Advertised set now includes `save` sync, workspace-folder change notifications, and signature-help `)` retrigger; `workspace/diagnostic/refresh` documented for pull clients.
 - **2026-06-18** — Approved.

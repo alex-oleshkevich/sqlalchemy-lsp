@@ -1,0 +1,65 @@
+---
+source: tests/snapshots.rs
+expression: out
+---
+┌─────────────────────────┐
+│   Comment (comments)    │
+├─────────────────────────┤
+│ id: int [PK,NN]         │
+│ body: str [NN]          │
+│ post_id: int [FK,NN]    │
+│ parent_id: int [FK]     │
+├─────────────────────────┤
+│ parent → Comment        │
+│ post → Post             │
+│ replies → list[Comment] │
+└─────────────────────────┘
+
+┌──────────────────────────┐
+│       Post (posts)       │
+├──────────────────────────┤
+│ id: int [PK,NN]          │
+│ title: str [NN]          │
+│ body: str                │
+│ author_id: int [FK,NN]   │
+├──────────────────────────┤
+│ author → User            │
+│ comments → list[Comment] │
+│ tags → list[Tag] (m2m)   │
+└──────────────────────────┘
+
+┌─────────────────────────┐
+│   Profile (profiles)    │
+├─────────────────────────┤
+│ id: int [PK,NN]         │
+│ user_id: int [FK,UQ,NN] │
+│ bio: str                │
+├─────────────────────────┤
+│ user → User             │
+└─────────────────────────┘
+
+┌──────────────────────────┐
+│        Tag (tags)        │
+├──────────────────────────┤
+│ id: int [PK,NN]          │
+│ name: str [UQ,NN]        │
+├──────────────────────────┤
+│ posts → list[Post] (m2m) │
+└──────────────────────────┘
+
+┌────────────────────┐
+│    User (users)    │
+├────────────────────┤
+│ id: int [PK,NN]    │
+│ name: str [NN]     │
+│ email: str [UQ,NN] │
+├────────────────────┤
+│ posts → list[Post] │
+│ profile → Profile  │
+└────────────────────┘
+
+Foreign Keys:
+  Comment.post_id → posts.id
+  Comment.parent_id → comments.id
+  Post.author_id → users.id
+  Profile.user_id → users.id

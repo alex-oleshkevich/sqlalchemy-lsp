@@ -159,6 +159,7 @@ pub fn check_file(
     // W502 / I503 / W504 / I505 / I506
     out.extend(f02_modern::check_file(uri, state));
 
+    crate::util::findings::sort_findings(&mut out);
     out
 }
 
@@ -357,8 +358,11 @@ fn h206_unbounded_string(model_name: &str, col: &Column, dialect: &str, out: &mu
     if !(short.eq_ignore_ascii_case("string") || short.eq_ignore_ascii_case("varchar")) {
         return;
     }
-    // Keyword-only args (`collation=...`) carry no length.
-    if args.iter().any(|a| !a.contains('=')) {
+    // Keyword-only args (`collation=...`) carry no length; `length=` and positional args do.
+    if args
+        .iter()
+        .any(|a| !a.contains('=') || a.trim_start().starts_with("length="))
+    {
         return;
     }
     out.push(diag(
@@ -388,9 +392,15 @@ fn i207_missing_column_comment(col: &Column, out: &mut Vec<Diagnostic>) {
 
 // ── 3xx — Foreign keys ────────────────────────────────────────────────────────
 
-/// True when `fk` references the relationship's target (by class name or table name).
-fn fk_points_at(fk: &ForeignKeyRef, target_model: &str, target_table: Option<&str>) -> bool {
-    fk.table == target_model || target_table.is_some_and(|t| t == fk.table)
+/// True when `fk` references `table` or class `class_name` (schema prefix tolerated).
+fn fk_points_at(fk: &ForeignKeyRef, class_name: &str, table: Option<&str>) -> bool {
+    let fk_table = referred_table_of(&fk.table);
+    fk_table == class_name || table.is_some_and(|t| t == fk_table || t == fk.table)
+}
+
+/// Table part of a `[schema.]table` string.
+fn referred_table_of(table: &str) -> &str {
+    table.rsplit('.').next().unwrap_or(table)
 }
 
 fn w304_ambiguous_foreign_keys(
@@ -406,7 +416,7 @@ fn w304_ambiguous_foreign_keys(
         return;
     }
     let target_table = target.and_then(|m| m.table_name.as_deref());
-    let fk_count = model
+    let forward = model
         .all_columns()
         .filter(|col| {
             col.foreign_key
@@ -414,6 +424,20 @@ fn w304_ambiguous_foreign_keys(
                 .is_some_and(|fk| fk_points_at(fk, &rel.target_model, target_table))
         })
         .count();
+    // FKs on the target pointing back at this model also join the two models; a
+    // self-referential relationship has only the one set.
+    let backward = match target {
+        Some(t) if t.name != model.name => t
+            .all_columns()
+            .filter(|col| {
+                col.foreign_key
+                    .as_ref()
+                    .is_some_and(|fk| fk_points_at(fk, &model.name, model.table_name.as_deref()))
+            })
+            .count(),
+        _ => 0,
+    };
+    let fk_count = forward + backward;
 
     if fk_count >= 2 {
         out.push(diag(
@@ -1678,5 +1702,83 @@ mod tests {
         let h603: Vec<_> = diags.iter().filter(|d| code(d) == "SQLA-H603").collect();
         assert_eq!(h603.len(), 1);
         assert!(h603[0].message.contains("`tags`"));
+    }
+
+    #[test]
+    fn lint_09_length_keyword_counts_as_a_length() {
+        let state = WorkspaceState::new();
+        let mk = |args: &[&str]| {
+            let mut m = model_with_pk("Post", "posts");
+            let mut c = plain_col("title");
+            c.sql_type = sql_type("String", args);
+            m.columns.insert("title".to_string(), c);
+            m
+        };
+        let fires = |args: &[&str]| has(&run(&[mk(args)], &state, Some("mysql")), "SQLA-H206");
+        assert!(!fires(&["length=255"]));
+        assert!(!fires(&["255"]));
+        assert!(fires(&["collation=\"utf8\""]));
+        assert!(fires(&[]));
+    }
+
+    #[test]
+    fn lint_11_counts_fks_in_both_directions_and_strips_schema() {
+        let state = WorkspaceState::new();
+        let mut post = model_with_pk("Post", "posts");
+        for n in ["author_id", "editor_id"] {
+            post.columns
+                .insert(n.to_string(), fk_col(n, "public.users"));
+        }
+        state.update_file(&uri("file:///post.py"), vec![post]);
+
+        // Collection side: User.posts, the FKs live on Post.
+        let mut user = model_with_pk("User", "users");
+        let mut r = rel("posts", "Post", true);
+        r.name_range = Range {
+            start_line: 4,
+            start_col: 4,
+            end_line: 4,
+            end_col: 9,
+        };
+        user.relationships.insert("posts".to_string(), r);
+        let diags = run(&[user.clone()], &state, None);
+        let w304: Vec<&Diagnostic> = diags.iter().filter(|d| code(d) == "SQLA-W304").collect();
+        assert_eq!(w304.len(), 1, "{diags:?}");
+        assert_eq!(w304[0].range.start.line, 4);
+        assert_eq!(w304[0].range.start.character, 4);
+        assert_eq!(w304[0].range.end.character, 9);
+        assert!(w304[0].message.contains("has 2 FKs"), "{}", w304[0].message);
+
+        // Explicit foreign_keys= still silences it.
+        if let Some(r) = user.relationships.get_mut("posts") {
+            r.has_foreign_keys = true;
+        }
+        assert!(!has(&run(&[user], &state, None), "SQLA-W304"));
+    }
+
+    #[test]
+    fn lint_15_w413_and_w404_never_double_report() {
+        let state = WorkspaceState::new();
+        let mut user = model_with_pk("User", "users");
+        let mut posts = rel("posts", "Post", true);
+        posts.secondary = Some("user_posts".to_string());
+        user.relationships.insert("posts".to_string(), posts);
+        state.update_file(&uri("file:///user.py"), vec![user]);
+
+        let mk = |uselist: Option<bool>| {
+            let mut post = model_with_pk("Post", "posts");
+            let mut r = rel("authors", "User", false);
+            r.back_populates = Some("posts".to_string());
+            r.uselist = uselist;
+            post.relationships.insert("authors".to_string(), r);
+            post
+        };
+        // No explicit uselist: W413 owns the contradiction.
+        let diags = run(&[mk(None)], &state, None);
+        let w413: Vec<&Diagnostic> = diags.iter().filter(|d| code(d) == "SQLA-W413").collect();
+        assert_eq!(w413.len(), 1, "{diags:?}");
+        assert_eq!(w413[0].range.end.character, 10);
+        // Explicit uselist=: F01's W404 owns it, so W413 stays silent.
+        assert!(!has(&run(&[mk(Some(false))], &state, None), "SQLA-W413"));
     }
 }

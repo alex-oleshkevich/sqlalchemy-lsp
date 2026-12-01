@@ -141,7 +141,7 @@ down_revision = "0002_add_posts"
 
 An `op.*` call that names a table no indexed model owns is *probably* a typo — but only probably, so this is a hint. It points at the table string, never the whole call.
 
-- **Triggers when** an `OpCall` has a `table_name` whose `name` is absent from `table_index`. The `create_table` operation is skipped — it's *creating* the table, so the absence is expected.
+- **Triggers when** an `OpCall` has a `table_name` whose `name` is absent from `table_index`. The `create_table` operation is skipped — it's *creating* the table, so the absence is expected. For the same reason, every other op in a migration that also calls `create_table` for that table name (e.g. `op.create_index` on the new table) is silent too.
 - **Message:** `` Table `{table}` not found in indexed models ``
 - **Range:** the table-string reference (`TableRef.range`).
 - **Example:** the [unknown-migration-table](../foundations/E17-testing.md#unknown-migration-table) fixture — `op.add_column("postz", …)` against a `posts` table.
@@ -448,6 +448,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 ## 17. Changelog
 
 - **2026-12-01** — REQ-ALM-12 implemented: `create_table` columns, `opaque_columns`, `new_column_name`, batch `add_column` column, and `RevisionRef`s for `down_revision` / `depends_on` (string, tuple, list, annotated). Bead `njq.1`.
+- **2026-12-01** — v0.6: Documented in REQ-ALM-05 that `SQLA-H703` also stays silent for a table created by a `create_table` elsewhere in the same migration (decision: that table is new in this migration and cannot be indexed yet; no code change).
 - **2026-12-01** — v0.5: added §5.6 — `create_table` column / `new_column_name` / `RevisionRef` extraction (REQ-ALM-12), the opt-in `SQLA-I705`/`SQLA-I706` catalog rows (default off, [F20](F20-model-migration-consistency.md), [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md)) (REQ-ALM-13), and pointers to the new Alembic navigation specs (REQ-ALM-14). Beads `njq.1`, `njq.11`.
 - **2026-12-01** — v0.4: extraction collects `op.*` calls in assignments, nested blocks, and `batch_alter_table` bodies; reads keyword arguments, list `down_revision`, `branch_labels`/`depends_on`, and `add_column`'s `Column("name")`; `create_primary_key`/`create_exclude_constraint` join the constraint ops; `SQLA-W704` on `constraint_name=None` ranges over the `None` literal (REQ-ALM-01, -02, -11).
 - **2026-12-01** — v0.3: `SQLA-W702` groups heads by the directory of the base revision they descend from, so separate Alembic environments with one head each no longer fire (REQ-ALM-04).

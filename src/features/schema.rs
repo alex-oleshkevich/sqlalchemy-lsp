@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{
     alembic::DownRevision,
-    features::alembic_diag::compute_head_set,
     model::types::{Column, ForeignKeyRef, MappedType, Model, Relationship},
+    query::compute_head_set,
     state::WorkspaceState,
 };
 
@@ -28,10 +28,20 @@ pub fn render_schema_scoped(
     model: &str,
     hops: usize,
 ) -> Result<String, String> {
-    let models = collect_sorted_models(state);
-    if !models.iter().any(|m| m.name == model) {
-        return Err(format!("unknown model `{model}`"));
+    let mut has_table: Option<bool> = None;
+    for entry in state.file_models.iter() {
+        for m in entry.value() {
+            if m.name == model {
+                has_table = Some(has_table.unwrap_or(false) || m.table_name.is_some());
+            }
+        }
     }
+    match has_table {
+        None => return Err(format!("model `{model}` not found")),
+        Some(false) => return Err(format!("model `{model}` has no resolved table")),
+        Some(true) => {}
+    }
+    let models = collect_sorted_models(state);
 
     let mut adjacency: HashMap<String, HashSet<String>> = HashMap::new();
     for m in &models {
@@ -1232,7 +1242,18 @@ mod tests {
         let state = chain_state();
         assert_eq!(
             render_schema_scoped(&state, "mermaid", "Nope", 1),
-            Err("unknown model `Nope`".to_string())
+            Err("model `Nope` not found".to_string())
+        );
+    }
+
+    #[test]
+    fn scoped_model_without_table_is_reported() {
+        let mut m = mk_model("Abstract", "x", vec![], vec![]);
+        m.table_name = None;
+        let state = build_state(vec![(m, "file:///abs.py")]);
+        assert_eq!(
+            render_schema_scoped(&state, "mermaid", "Abstract", 1),
+            Err("model `Abstract` has no resolved table".to_string())
         );
     }
 

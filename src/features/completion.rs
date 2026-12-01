@@ -3,8 +3,7 @@
 /// Fires only inside recognized SA/Alembic call sites (the companion gate, REQ-CMP-15).
 /// Uses tree-sitter to classify the cursor's context and then returns the matching item set.
 use tower_lsp_server::ls_types::{
-    CompletionItem, CompletionItemKind, Documentation, InsertTextFormat, MarkupContent, MarkupKind,
-    Position, Uri,
+    CompletionItem, CompletionItemKind, InsertTextFormat, Position, Uri,
 };
 
 use crate::{
@@ -287,10 +286,7 @@ fn op_items() -> Vec<CompletionItem> {
         .map(|op| CompletionItem {
             label: op.name.to_string(),
             kind: Some(CompletionItemKind::FUNCTION),
-            documentation: Some(Documentation::MarkupContent(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: op.doc.to_string(),
-            })),
+            detail: Some(op.doc.to_string()),
             insert_text: Some(op.snippet.to_string()),
             insert_text_format: Some(InsertTextFormat::SNIPPET),
             ..Default::default()
@@ -300,9 +296,16 @@ fn op_items() -> Vec<CompletionItem> {
 
 // ── Item constructors ─────────────────────────────────────────────────────────
 
+/// A kwarg item: labelled `key=` when the snippet inserts `key=…`, filtered on the bare key.
 fn kwarg_item(label: &str, snippet: &str, detail: &str) -> CompletionItem {
+    let is_kwarg = snippet.starts_with(&format!("{label}="));
     CompletionItem {
-        label: label.to_string(),
+        label: if is_kwarg {
+            format!("{label}=")
+        } else {
+            label.to_string()
+        },
+        filter_text: is_kwarg.then(|| label.to_string()),
         kind: Some(CompletionItemKind::PROPERTY),
         detail: Some(detail.to_string()),
         insert_text: Some(snippet.to_string()),
@@ -786,12 +789,18 @@ fn complete_lazy_values(prefix: &str) -> Option<Vec<CompletionItem>> {
 }
 
 fn complete_cascade_values(text_in_string: &str) -> Option<Vec<CompletionItem>> {
-    // Filter by the token after the last comma.
+    // Filter by the token after the last comma. Single tokens sort before combinations.
     let prefix = text_in_string.rsplit(',').next().unwrap_or("").trim();
     let items: Vec<CompletionItem> = CASCADE_TOKENS
         .iter()
-        .filter(|(t, _)| t.starts_with(prefix))
-        .map(|(t, d)| value_item(t, d))
+        .enumerate()
+        .filter(|(_, (t, _))| t.starts_with(prefix))
+        .map(|(i, (t, d))| {
+            let mut item = value_item(t, d);
+            let group = if t.contains(',') { '1' } else { '0' };
+            item.sort_text = Some(format!("{group}{i:02}"));
+            item
+        })
         .collect();
     if items.is_empty() { None } else { Some(items) }
 }
@@ -1226,9 +1235,7 @@ fn op_slot(batch: bool, op_name: &str, kwarg: Option<&str>, arg_idx: usize) -> O
     };
     if let Some(k) = kwarg {
         return match k {
-            "table_name" | "source_table" | "referent_table" if !table_args.is_empty() => {
-                Some(OpSlot::Table)
-            }
+            "table_name" | "source_table" | "referent_table" if !batch => Some(OpSlot::Table),
             "column_name" if column_arg.is_some() => Some(OpSlot::Column),
             _ => None,
         };
@@ -1935,10 +1942,78 @@ mod tests {
         };
         let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
         assert!(
-            items.iter().any(|i| i.label == "back_populates"),
+            items.iter().any(|i| i.label == "back_populates="),
             "{items:?}"
         );
-        assert!(items.iter().any(|i| i.label == "lazy"), "{items:?}");
+        assert!(items.iter().any(|i| i.label == "lazy="), "{items:?}");
+    }
+
+    #[test]
+    fn req_cmp_06_kwarg_items_filter_on_the_bare_key() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///post.py");
+        let items = complete_at("author = relationship(back¦)", &u, &state).unwrap();
+        let bp = items
+            .iter()
+            .find(|i| i.label == "back_populates=")
+            .expect("back_populates= offered");
+        assert_eq!(bp.filter_text.as_deref(), Some("back_populates"));
+        assert_eq!(bp.insert_text.as_deref(), Some("back_populates=\"$1\""));
+    }
+
+    #[test]
+    fn req_cmp_08_cascade_singles_sort_before_combinations() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///post.py");
+        let items = complete_at("author = relationship(cascade=\"¦\")", &u, &state).unwrap();
+        let got: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            got,
+            vec![
+                "save-update",
+                "merge",
+                "expunge",
+                "delete",
+                "delete-orphan",
+                "refresh-expire",
+                "all",
+                "all, delete-orphan",
+                "save-update, merge",
+            ]
+        );
+    }
+
+    #[test]
+    fn req_cmp_03_op_items_carry_one_line_detail() {
+        let (state, u) = migration_with_users();
+        let items = complete_at("def upgrade():\n    op.¦", &u, &state).unwrap();
+        let add = items.iter().find(|i| i.label == "add_column").unwrap();
+        assert!(
+            add.detail
+                .as_deref()
+                .is_some_and(|d| !d.is_empty() && !d.contains('\n'))
+        );
+    }
+
+    #[test]
+    fn req_cmp_04_table_keyword_selects_table_slot_for_any_op() {
+        let (state, u) = migration_with_users();
+        for call in [
+            "op.drop_index(\"ix\", table_name=\"¦\")",
+            "op.drop_constraint(\"c\", table_name=\"¦\")",
+            "op.create_foreign_key(\"fk\", source_table=\"¦\", referent_table=\"users\", local_cols=[\"a\"], remote_cols=[\"id\"])",
+            "op.create_foreign_key(\"fk\", \"users\", referent_table=\"¦\", local_cols=[\"a\"], remote_cols=[\"id\"])",
+        ] {
+            let src = format!("def upgrade():\n    {call}");
+            assert_eq!(
+                labels(&complete_at(&src, &u, &state)),
+                vec!["users"],
+                "{call}"
+            );
+        }
+        // Batch ops never complete a table.
+        let src = "def upgrade():\n    with op.batch_alter_table(\"users\") as batch_op:\n        batch_op.drop_index(\"ix\", table_name=\"¦\")";
+        assert!(complete_at(src, &u, &state).is_none());
     }
 
     // ── REQ-CMP-07: lazy= values ──────────────────────────────────────────────
@@ -2017,8 +2092,8 @@ mod tests {
             character: src.lines().nth(1).unwrap().len() as u32,
         };
         let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
-        assert!(items.iter().any(|i| i.label == "primary_key"), "{items:?}");
-        assert!(items.iter().any(|i| i.label == "nullable"), "{items:?}");
+        assert!(items.iter().any(|i| i.label == "primary_key="), "{items:?}");
+        assert!(items.iter().any(|i| i.label == "nullable="), "{items:?}");
     }
 
     // ── REQ-CMP-14: snippets ──────────────────────────────────────────────────
@@ -2076,7 +2151,7 @@ mod tests {
         };
         let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
         assert!(
-            items.iter().any(|i| i.label == "primary_key"),
+            items.iter().any(|i| i.label == "primary_key="),
             "multi-line mapped_column should offer kwargs; got {items:?}"
         );
     }
@@ -2220,7 +2295,7 @@ mod tests {
         assert!(complete_at("id = mapped_column(default=¦)", &u, &state).is_none());
         // Key position still completes kwargs.
         let items = complete_at("id = mapped_column(primary_key=True, ¦)", &u, &state);
-        assert!(labels(&items).contains(&"nullable".to_string()));
+        assert!(labels(&items).contains(&"nullable=".to_string()));
     }
 
     // ── 95p.2: __table_args__ columns ─────────────────────────────────────────
@@ -2336,7 +2411,7 @@ mod tests {
         make_user_with_inherited(&state, &uri("file:///user.py"));
         let u = uri("file:///use.py");
         let items = complete_at("u = User(¦)", &u, &state);
-        assert_eq!(labels(&items), vec!["email", "id", "audit", "posts"]);
+        assert_eq!(labels(&items), vec!["email=", "id=", "audit=", "posts="]);
     }
 
     // ── Non-char-boundary column safety ──────────────────────────────────────

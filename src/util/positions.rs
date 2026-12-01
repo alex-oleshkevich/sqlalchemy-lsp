@@ -1,4 +1,4 @@
-use tower_lsp_server::ls_types::{Position, PositionEncodingKind, Range};
+use tower_lsp_server::ls_types::{Position, PositionEncodingKind, Range, Uri};
 
 // ── Byte offset → LSP position ────────────────────────────────────────────────
 
@@ -70,7 +70,7 @@ pub fn safe_byte_col(line: &str, col: usize) -> usize {
 
 fn character_to_byte(line: &str, character: u32, encoding: &PositionEncodingKind) -> usize {
     if *encoding == PositionEncodingKind::UTF8 {
-        (character as usize).min(line.len())
+        safe_byte_col(line, character as usize)
     } else {
         // UTF-16 code-unit count
         let mut units = 0u32;
@@ -202,11 +202,14 @@ impl<'a> LineIndex<'a> {
     }
 }
 
-/// Convert the ranges of `diags` (byte columns) to the client encoding in place.
+/// Convert the ranges of `diags` (byte columns) to the client encoding in place. The
+/// diagnostic's own range uses `source`; each `relatedInformation` location points into
+/// another file, so `related` converts it with that file's own text (REQ-ARCH-10).
 pub fn diagnostics_from_utf8(
     source: &str,
     diags: &mut [tower_lsp_server::ls_types::Diagnostic],
     encoding: &PositionEncodingKind,
+    related: &dyn Fn(&Uri, Range) -> Range,
 ) {
     if *encoding == PositionEncodingKind::UTF8 || diags.is_empty() {
         return;
@@ -214,6 +217,9 @@ pub fn diagnostics_from_utf8(
     let idx = LineIndex::new(source);
     for d in diags {
         d.range = idx.range_to_client(d.range, encoding);
+        for info in d.related_information.iter_mut().flatten() {
+            info.location.range = related(&info.location.uri, info.location.range);
+        }
     }
 }
 
@@ -382,6 +388,15 @@ mod tests {
         assert_eq!(safe_byte_col(line, 1000), line.len()); // clamps past end
     }
 
+    #[test]
+    fn utf8_column_inside_a_character_snaps_back_to_its_start() {
+        // `х` occupies bytes 2..4; a stale or mid-char column 3 must not split it.
+        let src = "x х y\n";
+        let off = position_to_offset(src, pos(0, 3), &UTF8);
+        assert_eq!(off, 2);
+        assert!(src.is_char_boundary(off));
+    }
+
     fn pos(line: u32, character: u32) -> Position {
         Position { line, character }
     }
@@ -411,5 +426,36 @@ mod tests {
         assert_eq!(idx.to_client(pos(1, 9), &UTF16), pos(1, 6));
         assert_eq!(idx.to_utf8(pos(1, 6), &UTF16), pos(1, 9));
         assert_eq!(idx.to_client(pos(1, 9), &UTF8), pos(1, 9));
+    }
+
+    #[test]
+    fn related_information_uses_the_related_files_own_text() {
+        use tower_lsp_server::ls_types::{Diagnostic, DiagnosticRelatedInformation, Location};
+        let other: Uri = "file:///other.py".parse().expect("uri");
+        let other_src = "ñññ = 1\n";
+        let mut diags = vec![Diagnostic {
+            range: Range {
+                start: pos(0, 0),
+                end: pos(0, 1),
+            },
+            related_information: Some(vec![DiagnosticRelatedInformation {
+                location: Location {
+                    uri: other.clone(),
+                    range: Range {
+                        start: pos(0, 6),
+                        end: pos(0, 7),
+                    },
+                },
+                message: String::new(),
+            }]),
+            ..Default::default()
+        }];
+        let conv = |_: &Uri, r: Range| range_from_utf8(other_src, r, &UTF16);
+        diagnostics_from_utf8("abc\n", &mut diags, &UTF16, &conv);
+        let r = diags[0].related_information.as_ref().expect("related")[0]
+            .location
+            .range;
+        // Byte column 6 is after three 2-byte `ñ`: UTF-16 column 3.
+        assert_eq!((r.start.character, r.end.character), (3, 4));
     }
 }

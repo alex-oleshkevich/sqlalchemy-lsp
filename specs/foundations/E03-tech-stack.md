@@ -76,7 +76,6 @@ license = "MIT"
 [dependencies]
 tower-lsp-server = "0.23"
 tokio = { version = "1", features = ["full"] }
-ropey = "1"
 dashmap = "6"
 tree-sitter = "0.25"
 tree-sitter-python = "0.25"
@@ -86,7 +85,6 @@ serde_json = "1"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-appender = "0.2"
 notify = "6"
 globset = "0.4"
 ```
@@ -97,13 +95,12 @@ And the role each one plays:
 |---|---|---|---|
 | `tower-lsp-server` | 0.23 | LSP framing, JSON-RPC, the `LanguageServer` trait | The maintained community fork of `tower-lsp`: LSP 3.17, `ls-types` URIs, no `async_trait` macro. See [ADR-002](../decisions/ADR-002-tower-lsp-server-fork.md). |
 | `tokio` | 1 (`full`) | Async runtime | What `tower-lsp-server` runs on; `spawn_blocking` carries parse and index work off the protocol thread ([E01](E01-architecture.md)). |
-| `ropey` | 1 | Rope-backed document text | Cheap incremental edits and clean UTF-8/UTF-16 offset math for position encoding ([E01](E01-architecture.md)). |
 | `dashmap` | 6 | Concurrent maps | Lock-free per-entry reads for the document store and the workspace indexes ([E07](E07-data-model.md)). |
 | `tree-sitter` | 0.25 | Source parsing | Error-tolerant parse trees, so a half-typed file still yields facts (P3). |
 | `tree-sitter-python` | 0.25 | Python grammar | Resolves models, columns, relationships, and `op.*` calls precisely — aliases and attribute access included. |
 | `clap` | 4 (`derive`) | CLI parsing | The `lsp` / `check` / `schema` / `stats` subcommands ([F14](../features/F14-cli-linter.md)). |
 | `serde` / `serde_json` / `toml` | 1 / 1 / 0.8 | Config + JSON-RPC payloads | Config deserialization and LSP message shapes ([E15](E15-app-config.md)). |
-| `tracing` (+ `-subscriber`, `-appender`) | 0.1 / 0.3 / 0.2 | Structured logging | Logs to stderr or a `log_file`, never to stdout, which carries JSON-RPC ([E16](E16-conventions.md)). |
+| `tracing` (+ `-subscriber`) | 0.1 / 0.3 | Structured logging | Logs to stderr or a `log_file` (a swappable writer owned by `server.rs`), never to stdout, which carries JSON-RPC ([E16](E16-conventions.md)). |
 | `notify` | 6 | Native file watching | The fallback when the client can't register `didChangeWatchedFiles` ([E01](E01-architecture.md)). |
 | `globset` | 0.4 | Discovery + watched-file matching | Glob matching for model/Alembic auto-discovery and the watched-file set ([E15](E15-app-config.md)). |
 
@@ -152,7 +149,7 @@ Rendered output that's tedious to assert by hand — hover cards, the schema dia
 ## 6. Open Questions & Decisions
 
 - **Decision (records [ADR-002](../decisions/ADR-002-tower-lsp-server-fork.md))** — We use `tower-lsp-server` 0.23, the maintained community fork, over the original `tower-lsp`. The original stalled on LSP 3.17 support and still leans on the `async_trait` macro; the fork tracks current protocol features and the `ls-types` `Uri`, which the rest of this spec assumes.
-- **Decision** — `ropey` over plain `String` documents (which the legacy server used): incremental sync and UTF-8/UTF-16 offset math are far cleaner on a rope, and we want them right from the start ([E01](E01-architecture.md)).
+- **Decision (amended 2026-12-01)** — plain `String` documents, not `ropey`: files are small, incremental edits are applied to the `String` in `state.rs`, and the UTF-8/UTF-16 offset math lives in `util/positions.rs` over line text, so a rope bought nothing. `ropey` and `tracing-appender` were declared but never used and are removed.
 - **Decision** — The stack mirrors babel-lsp deliberately ([ADR-001](../decisions/ADR-001-adopt-babel-lsp-architecture.md)); divergence has to justify itself against the value of one shared, proven shape across the LSP family.
 
 ## 7. Cross-References
@@ -170,5 +167,6 @@ Rendered output that's tedious to assert by hand — hover cards, the schema dia
 
 ## 8. Changelog
 
+- **2026-12-01** — §5.3/§6 amended: `ropey` (documents are `String`s) and `tracing-appender` (the `log_file` sink is a hand-written swappable writer in `server.rs`) dropped from the dependency list and `Cargo.toml`.
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft: edition 2024 / MSRV 1.85, MIT license + root `LICENSE`, the `tower-lsp-server` 0.23 + `tokio` + `ropey` + `dashmap` + `tree-sitter-python` stack, the `UriExt` rule, tree-sitter and async-runtime usage, the `build.rs` `BUILD_TIMESTAMP` stamp, and the `insta`/`cargo llvm-cov` dev tooling. Records the `tower-lsp-server` choice against ADR-002.

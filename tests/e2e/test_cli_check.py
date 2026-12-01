@@ -390,3 +390,93 @@ def test_noqa_unused_sqla_code_reported(tmp_path):
         text=True,
     )
     assert codes(json.loads(result.stdout)) == ["SQLA-W901"]
+
+
+# ── REQ-TST-04: one broken fixture per remaining code ─────────────────────────
+
+
+def check_only(fixture_dir: str, code: str) -> list[dict]:
+    """Run `check` with exactly ``code`` selected (works for default-off codes).
+
+    Unlike :func:`check` this does not ignore SQLA-H107, so H107 itself can be
+    asserted.
+    """
+    result = subprocess.run(
+        [
+            str(_SERVER_BIN),
+            "check",
+            str(_DIAG_DIR / fixture_dir),
+            "--reporter",
+            "json",
+            "--select",
+            code,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(result.stdout)
+
+
+_BROKEN_FIXTURES = [
+    ("h107", "SQLA-H107"),
+    ("h206", "SQLA-H206"),
+    ("i207", "SQLA-I207"),
+    ("w305", "SQLA-W305"),
+    ("w408", "SQLA-W408"),
+    ("w409", "SQLA-W409"),
+    ("h412", "SQLA-H412"),
+    ("h416", "SQLA-H416"),
+    ("w502", "SQLA-W502"),
+    ("i503", "SQLA-I503"),
+    ("w504", "SQLA-W504"),
+    ("i505", "SQLA-I505"),
+    ("i506", "SQLA-I506"),
+    ("h601", "SQLA-H601"),
+    ("h602", "SQLA-H602"),
+    ("h603", "SQLA-H603"),
+    ("i705", "SQLA-I705"),
+    ("i706", "SQLA-I706"),
+]
+
+
+@pytest.mark.parametrize("fixture,code", _BROKEN_FIXTURES, ids=[f for f, _ in _BROKEN_FIXTURES])
+def test_req_tst_04_broken_fixture_triggers_its_code(fixture: str, code: str):
+    """Each broken fixture triggers its code exactly where the fixture says
+    (default-off codes are selected explicitly)."""
+    findings = check_only(fixture, code)
+    assert findings, f"{fixture} produced no {code}"
+    assert {f["code"] for f in findings} == {code}
+
+
+def test_h206_silent_without_a_length_requiring_dialect():
+    """SQLA-H206 is gated on `target_dialect`: the same model with no dialect
+    configured is clean (the fixture's pyproject sets mysql)."""
+    import shutil
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dst = pathlib.Path(tmp) / "h206"
+        shutil.copytree(_DIAG_DIR / "h206", dst)
+        (dst / "pyproject.toml").write_text('[project]\nname = "h206-nodialect"\n')
+        result = subprocess.run(
+            [str(_SERVER_BIN), "check", str(dst), "--reporter", "json", "--select", "SQLA-H206"],
+            capture_output=True,
+            text=True,
+        )
+    assert json.loads(result.stdout) == []
+
+
+@pytest.mark.parametrize(
+    "fixture,code",
+    [
+        ("i207", "SQLA-I207"),
+        ("w204", "SQLA-W204"),
+        ("i506", "SQLA-I506"),
+        ("h416", "SQLA-H416"),
+        ("i705", "SQLA-I705"),
+        ("i706", "SQLA-I706"),
+    ],
+)
+def test_default_off_codes_stay_silent_by_default(fixture: str, code: str):
+    """Default-off codes (ADR-012) only appear when explicitly selected."""
+    assert code not in codes(check(fixture))

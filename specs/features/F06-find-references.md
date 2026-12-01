@@ -76,7 +76,7 @@ A relationship whose resolved `target_model` equals this model is a reference; i
 
 **REQ-REF-04 — Classes inheriting this model are references.**
 
-When another model's `bases` list contains this model's name, that subclass is a reference and its class-name range is a `Location`. This catches a mixin or a shared base — if `User` were a base for other models, each subclass would be listed.
+When another model's `bases` list contains this model's name, that subclass is a reference and its class-name range is a `Location`. This catches a mixin or a shared base — if `User` were a base for other models, each subclass would be listed. With the caret on a mixin or abstract base class name (a class outside the model list), the result is every model and mixin whose `bases` contains it.
 
 ### 5.3 Column references
 
@@ -254,6 +254,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 - **Related:** [E01-architecture](../foundations/E01-architecture.md) — the no-stale-data guarantee that keeps reference sets current; [F05-go-to-definition](F05-go-to-definition.md) — the forward direction over the same graph; [F07-rename](F07-rename.md) — rewrites the very references this feature lists; [E17-testing](../foundations/E17-testing.md) / [E29-e2e-testing](../foundations/E29-e2e-testing.md) — the fixtures and harness behind the test plans.
 
 ## 17. Changelog
+
+- **2026-12-01** — REQ-REF-04 now also applies with the caret on a mixin / abstract base class name: every model and mixin that lists it in `bases` is returned.
 
 - **2026-12-01** — v0.2: added §5.7 — references on Alembic revision strings (REQ-REF-09) and read-only `op.*` mentions in model/column references (REQ-REF-10). Beads `njq.1`, `njq.5`.
 - **2026-12-01** — REQ-REF-01/-03/-05: caret at the end of a name matches (end-inclusive); FKs on and to inherited columns are references (located in the base file); annotation-only relationships are model references (name range); references on a base/mixin column include FKs to it through every inheriting model; matching goes through the FK resolver (DB column names, attribute FKs).

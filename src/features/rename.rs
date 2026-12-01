@@ -7,7 +7,7 @@ use tower_lsp_server::ls_types::{
 use tree_sitter::{Node, Tree};
 
 use crate::{
-    model::types::{Model, Range as MRange},
+    model::types::{Column, Model, Range as MRange, Relationship},
     state::WorkspaceState,
 };
 
@@ -63,6 +63,56 @@ fn quoted(source: &str, line: u32, col: u32, name: &str) -> String {
 /// guards, one file at a time, so no model is cloned and no guard outlives its file.
 fn file_uris(state: &WorkspaceState) -> Vec<Uri> {
     state.file_models.iter().map(|e| e.key().clone()).collect()
+}
+
+/// Calls `f(file, source, column)` for every column in the workspace — declared, inherited
+/// (reported against the file that declares it, `Column::origin`) and declared on mixins —
+/// so a site is rewritten in the file it is written in. Duplicates (one mixin column seen
+/// through several models) are removed by the final per-file dedupe.
+fn for_each_column(state: &WorkspaceState, f: &mut impl FnMut(&Uri, &str, &Column)) {
+    for entry in state.file_models.iter() {
+        for m in entry.value() {
+            for col in m.all_columns() {
+                let at = col.origin.as_ref().unwrap_or(entry.key());
+                with_source(state, at, |src| f(at, src, col));
+            }
+        }
+    }
+    for entry in state.file_mixins.iter() {
+        for mx in entry.value() {
+            for col in mx.attributes.columns.values() {
+                with_source(state, entry.key(), |src| f(entry.key(), src, col));
+            }
+        }
+    }
+}
+
+/// Like `for_each_column`, for relationships.
+fn for_each_relationship(state: &WorkspaceState, f: &mut impl FnMut(&Uri, &str, &Relationship)) {
+    for entry in state.file_models.iter() {
+        for m in entry.value() {
+            for rel in m
+                .relationships
+                .values()
+                .chain(m.inherited.relationships.values())
+            {
+                let at = rel.origin.as_ref().unwrap_or(entry.key());
+                with_source(state, at, |src| f(at, src, rel));
+            }
+        }
+    }
+    for entry in state.file_mixins.iter() {
+        for mx in entry.value() {
+            for rel in mx.attributes.relationships.values() {
+                with_source(state, entry.key(), |src| f(entry.key(), src, rel));
+            }
+        }
+    }
+}
+
+fn with_source<R>(state: &WorkspaceState, uri: &Uri, f: impl FnOnce(&str) -> R) -> R {
+    let source = state.file_sources.get(uri);
+    f(source.as_ref().map_or("", |s| s.as_str()))
 }
 
 /// Source text of a single-line range, or None when multi-line / out of bounds.
@@ -400,53 +450,48 @@ pub fn compute_rename(
         // annotation strings and `Model.col` mentions in relationship strings.
         // Table-name FK strings and `__tablename__` are never touched.
         Plan::Model { old_name } => {
-            for ref_uri in file_uris(state) {
-                let Some(ref_models) = state.file_models.get(&ref_uri) else {
-                    continue;
+            for_each_column(state, &mut |at, source, col| {
+                let Some(fk) = &col.foreign_key else {
+                    return;
                 };
+                if fk.table == old_name
+                    && text_at(source, fk.range)
+                        .is_some_and(|t| t == format!("{old_name}.{}", fk.column))
+                {
+                    let r = MRange {
+                        end_col: fk.range.start_col + old_name.len() as u32,
+                        end_line: fk.range.start_line,
+                        ..fk.range
+                    };
+                    edit(&mut changes, at.clone(), r, new_name.to_string());
+                }
+            });
+            for_each_relationship(state, &mut |at, source, rel| {
+                let Some(target_range) = rel.target_range else {
+                    return;
+                };
+                let Some(text) = text_at(source, target_range) else {
+                    return;
+                };
+                let new_text = match text.chars().next() {
+                    Some(q @ ('"' | '\'')) if text.len() >= 2 => {
+                        if text[1..text.len() - 1] != *old_name {
+                            return;
+                        }
+                        format!("{q}{new_name}{q}")
+                    }
+                    _ => {
+                        if text != old_name {
+                            return;
+                        }
+                        new_name.to_string()
+                    }
+                };
+                edit(&mut changes, at.clone(), target_range, new_text);
+            });
+            for ref_uri in file_uris(state) {
                 let source = state.file_sources.get(&ref_uri);
                 let source: &str = source.as_ref().map_or("", |s| s.as_str());
-                for m in ref_models.iter() {
-                    for col in m.columns.values() {
-                        if let Some(ref fk) = col.foreign_key {
-                            if fk.table == old_name
-                                && text_at(source, fk.range)
-                                    .is_some_and(|t| t == format!("{old_name}.{}", fk.column))
-                            {
-                                let r = MRange {
-                                    end_col: fk.range.start_col + old_name.len() as u32,
-                                    end_line: fk.range.start_line,
-                                    ..fk.range
-                                };
-                                edit(&mut changes, ref_uri.clone(), r, new_name.to_string());
-                            }
-                        }
-                    }
-                    for rel in m.relationships.values() {
-                        let Some(target_range) = rel.target_range else {
-                            continue;
-                        };
-                        let Some(text) = text_at(source, target_range) else {
-                            continue;
-                        };
-                        let new_text = match text.chars().next() {
-                            Some(q @ ('"' | '\'')) if text.len() >= 2 => {
-                                if text[1..text.len() - 1] != *old_name {
-                                    continue;
-                                }
-                                format!("{q}{new_name}{q}")
-                            }
-                            _ => {
-                                if text != old_name {
-                                    continue;
-                                }
-                                new_name.to_string()
-                            }
-                        };
-                        edit(&mut changes, ref_uri.clone(), target_range, new_text);
-                    }
-                }
-
                 let Some(tree) = parse_python(source) else {
                     continue;
                 };
@@ -476,53 +521,46 @@ pub fn compute_rename(
             model_name,
             implicit_db,
         } => {
-            for ref_uri in file_uris(state) {
-                let Some(ref_models) = state.file_models.get(&ref_uri) else {
-                    continue;
+            for_each_column(state, &mut |at, source, c| {
+                let Some(ref fk) = c.foreign_key else {
+                    return;
                 };
+                if fk.column != old_col_name {
+                    return;
+                }
+                let Some(text) = text_at(source, fk.range) else {
+                    return;
+                };
+                let is_string = text.starts_with(['"', '\'']);
+                let applies = if is_string {
+                    implicit_db
+                        && old_table.as_deref().is_some_and(|t| {
+                            fk.table == t || fk.table.rsplit('.').next().is_some_and(|x| x == t)
+                        })
+                } else {
+                    fk.table == model_name
+                };
+                if !applies {
+                    return;
+                }
+                let Some(dot) = text.rfind('.') else {
+                    return;
+                };
+                if !text[dot + 1..].starts_with(&old_col_name) {
+                    return;
+                }
+                let start = fk.range.start_col + dot as u32 + 1;
+                let r = MRange {
+                    start_line: fk.range.start_line,
+                    start_col: start,
+                    end_line: fk.range.start_line,
+                    end_col: start + old_col_name.len() as u32,
+                };
+                edit(&mut changes, at.clone(), r, new_name.to_string());
+            });
+            for ref_uri in file_uris(state) {
                 let source = state.file_sources.get(&ref_uri);
                 let source: &str = source.as_ref().map_or("", |s| s.as_str());
-                for m in ref_models.iter() {
-                    for c in m.columns.values() {
-                        let Some(ref fk) = c.foreign_key else {
-                            continue;
-                        };
-                        if fk.column != old_col_name {
-                            continue;
-                        }
-                        let Some(text) = text_at(source, fk.range) else {
-                            continue;
-                        };
-                        let is_string = text.starts_with(['"', '\'']);
-                        let applies = if is_string {
-                            implicit_db
-                                && old_table.as_deref().is_some_and(|t| {
-                                    fk.table == t
-                                        || fk.table.rsplit('.').next().is_some_and(|x| x == t)
-                                })
-                        } else {
-                            fk.table == model_name
-                        };
-                        if !applies {
-                            continue;
-                        }
-                        let Some(dot) = text.rfind('.') else {
-                            continue;
-                        };
-                        if !text[dot + 1..].starts_with(&old_col_name) {
-                            continue;
-                        }
-                        let start = fk.range.start_col + dot as u32 + 1;
-                        let r = MRange {
-                            start_line: fk.range.start_line,
-                            start_col: start,
-                            end_line: fk.range.start_line,
-                            end_col: start + old_col_name.len() as u32,
-                        };
-                        edit(&mut changes, ref_uri.clone(), r, new_name.to_string());
-                    }
-                }
-
                 let Some(tree) = parse_python(source) else {
                     continue;
                 };
@@ -543,31 +581,17 @@ pub fn compute_rename(
             old_rel_name,
             owning_model,
         } => {
-            for ref_uri in file_uris(state) {
-                let Some(ref_models) = state.file_models.get(&ref_uri) else {
-                    continue;
-                };
-                let source = state.file_sources.get(&ref_uri);
-                let source: &str = source.as_ref().map_or("", |s| s.as_str());
-
-                for m in ref_models.iter() {
-                    for r in m.relationships.values() {
-                        if r.target_model == owning_model
-                            && r.back_populates.as_deref() == Some(&old_rel_name)
-                        {
-                            if let Some(bp_range) = r.back_populates_range {
-                                let new_text = quoted(
-                                    source,
-                                    bp_range.start_line,
-                                    bp_range.start_col,
-                                    new_name,
-                                );
-                                edit(&mut changes, ref_uri.clone(), bp_range, new_text);
-                            }
-                        }
+            for_each_relationship(state, &mut |at, source, r| {
+                if r.target_model == owning_model
+                    && r.back_populates.as_deref() == Some(&old_rel_name)
+                {
+                    if let Some(bp_range) = r.back_populates_range {
+                        let new_text =
+                            quoted(source, bp_range.start_line, bp_range.start_col, new_name);
+                        edit(&mut changes, at.clone(), bp_range, new_text);
                     }
                 }
-            }
+            });
         }
     }
 
@@ -1174,5 +1198,146 @@ def upgrade():
         let p = at(OPS, "add_column(\"posts\"", 14);
         assert!(prepare_rename(&ops, p, &state).is_none());
         assert!(compute_rename(&ops, p, "x", &state).is_none());
+    }
+
+    // ── REQ-RN-05/06/08/09: exact edits ──────────────────────────────────────
+
+    const FK_SRC: &str = "from sqlalchemy import ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column
+
+
+class User(Base):
+    __tablename__ = \"users\"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    parent_id: Mapped[int] = mapped_column(ForeignKey(\"users.id\"))
+
+
+class Post(Base):
+    __tablename__ = \"posts\"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey(\"users.id\"))
+    prev_id: Mapped[int] = mapped_column(ForeignKey(\"posts.id\"))
+    ghost_id: Mapped[int] = mapped_column(ForeignKey(\"nowhere.id\"))
+";
+
+    #[test]
+    fn req_rn_05_user_id_rename_rewrites_self_ref_and_user_fks_but_not_other_tables() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", FK_SRC);
+        let edit = compute_rename(&u, at(FK_SRC, "id: Mapped", 1), "uid", &state).unwrap();
+        let out = apply(FK_SRC, &edit.changes.unwrap()[&u]);
+        let expected = FK_SRC
+            .replacen("    id: Mapped", "    uid: Mapped", 1)
+            .replace("\"users.id\"", "\"users.uid\"");
+        // `posts.id` (another table's `id`) and the unresolvable `nowhere.id` are untouched.
+        assert_eq!(out, expected);
+        assert!(out.contains("\"posts.id\"") && out.contains("\"nowhere.id\""));
+    }
+
+    const MIXIN_SRC: &str = "from sqlalchemy import ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+
+class OwnerMixin:
+    owner_id: Mapped[int] = mapped_column(ForeignKey(User.id))
+    owner: Mapped[\"User\"] = relationship(\"User\", back_populates=\"items\")
+";
+    const ITEM_SRC: &str = "from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+
+class User(Base):
+    __tablename__ = \"users\"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    items: Mapped[list[\"Item\"]] = relationship(\"Item\", back_populates=\"owner\")
+
+
+class Item(OwnerMixin, Base):
+    __tablename__ = \"items\"
+    id: Mapped[int] = mapped_column(primary_key=True)
+";
+
+    #[test]
+    fn req_rn_03_model_rename_rewrites_sites_inherited_from_a_mixin_in_another_file() {
+        let state = WorkspaceState::new();
+        let mixin_u = index_py(&state, "file:///mixin.py", MIXIN_SRC);
+        let user_u = index_py(&state, "file:///user.py", ITEM_SRC);
+        state.link_inheritance();
+
+        let edit = compute_rename(&user_u, at(ITEM_SRC, "User(Base)", 1), "Account", &state)
+            .unwrap()
+            .changes
+            .unwrap();
+        // Mixin attributes are seen through the inheriting model and via the mixin itself: each
+        // site is rewritten once, in the mixin's file.
+        let out = apply(MIXIN_SRC, &edit[&mixin_u]);
+        assert_eq!(out, MIXIN_SRC.replace("User", "Account"));
+        let own = apply(ITEM_SRC, &edit[&user_u]);
+        assert_eq!(own, ITEM_SRC.replacen("class User", "class Account", 1));
+    }
+
+    #[test]
+    fn req_rn_06_relationship_rename_rewrites_back_populates_inherited_from_mixin() {
+        let state = WorkspaceState::new();
+        let mixin_u = index_py(&state, "file:///mixin.py", MIXIN_SRC);
+        let user_u = index_py(&state, "file:///user.py", ITEM_SRC);
+        state.link_inheritance();
+
+        let edit = compute_rename(&user_u, at(ITEM_SRC, "items:", 1), "things", &state)
+            .unwrap()
+            .changes
+            .unwrap();
+        assert_eq!(
+            apply(MIXIN_SRC, &edit[&mixin_u]),
+            MIXIN_SRC.replace("\"items\"", "\"things\"")
+        );
+        assert_eq!(
+            apply(ITEM_SRC, &edit[&user_u]),
+            ITEM_SRC.replacen("items:", "things:", 1)
+        );
+    }
+
+    #[test]
+    fn req_rn_09_nothing_is_rewritten_when_no_reference_resolves() {
+        let state = WorkspaceState::new();
+        let src = "from sqlalchemy import ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column
+
+
+class Lonely(Base):
+    __tablename__ = \"lonely\"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    other_id: Mapped[int] = mapped_column(ForeignKey(\"nowhere.id\"))
+";
+        let u = index_py(&state, "file:///m.py", src);
+        let edit = compute_rename(&u, at(src, "id: Mapped", 1), "uid", &state)
+            .unwrap()
+            .changes
+            .unwrap();
+        // Only the declaration moves.
+        assert_eq!(
+            apply(src, &edit[&u]),
+            src.replacen("    id: Mapped", "    uid: Mapped", 1)
+        );
+    }
+
+    #[test]
+    fn req_rn_08_index_is_fresh_after_applying_the_rename() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", FK_SRC);
+        let edit = compute_rename(&u, at(FK_SRC, "id: Mapped", 1), "uid", &state).unwrap();
+        let renamed = apply(FK_SRC, &edit.changes.unwrap()[&u]);
+
+        // The editor applied the edit; the file is re-indexed.
+        let u = index_py(&state, "file:///m.py", &renamed);
+
+        let (_, user) = state.find_model("User").expect("User still indexed");
+        assert!(user.columns.contains_key("uid") && !user.columns.contains_key("id"));
+        // The renamed FKs resolve to the new column; nothing resolves to the old one.
+        let (_, post) = state.find_model("Post").expect("Post");
+        let fk = post.columns["author_id"].foreign_key.clone().expect("fk");
+        let (_, _, col) = state.resolve_fk_target(&fk).expect("fk target");
+        assert_eq!(col.map(|c| c.name), Some("uid".to_string()));
+        assert!(compute_rename(&u, at(&renamed, "uid: Mapped", 1), "id", &state).is_some());
+        assert!(!renamed.contains("users.id"));
     }
 }

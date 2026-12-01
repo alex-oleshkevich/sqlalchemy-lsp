@@ -45,6 +45,9 @@ pub struct OpCall {
     pub operation: String,
     pub full_range: Range,
     pub table_name: Option<TableRef>,
+    /// `create_foreign_key`: the referent table string (third positional, second for a batch
+    /// call, or `referent_table=`); `None` for every other operation.
+    pub referent_table: Option<TableRef>,
     pub column_name: Option<ColumnRef>,
     /// Range of the `None` literal when a constraint op's first positional arg is `None`
     /// or the call's full_range when the constraint name is absent entirely.

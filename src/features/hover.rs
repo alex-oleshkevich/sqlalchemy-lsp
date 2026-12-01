@@ -6,9 +6,7 @@ use tower_lsp_server::ls_types::{
     Hover, HoverContents, MarkupContent, MarkupKind, Position, Range, Uri,
 };
 
-use super::definition::{
-    content_of, op_column_mentions, revision_site, with_model, with_table_model,
-};
+use crate::query::{content_of, op_column_mentions, revision_site, with_model, with_table_model};
 use crate::{
     alembic::DownRevision,
     model::types::{Column, ForeignKeyRef, Model, Relationship},
@@ -129,7 +127,10 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
 
     // Type
     let mapped = format!("Mapped[{}]", col.mapped_type);
-    md.push_str(&format!("| type | `{}` |\n", mapped));
+    match &col.sql_type {
+        Some(sql) => md.push_str(&format!("| type | `{mapped}` · `{sql}` |\n")),
+        None => md.push_str(&format!("| type | `{mapped}` |\n")),
+    }
 
     // Flags
     md.push_str(&format!(
@@ -151,10 +152,11 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
     }
 
     // Index/constraint membership from __table_args__
+    let db_col = col.db_name();
     let in_index: Vec<String> = model
         .table_args
         .iter()
-        .filter(|ta| ta.columns.iter().any(|c| c == col_name))
+        .filter(|ta| ta.columns.iter().any(|c| c == db_col))
         .filter_map(|ta| ta.name.clone())
         .collect();
     if !in_index.is_empty() {
@@ -208,7 +210,7 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
 
     // Used-by: FKs from models (including this one) pointing at this column, plus the
     // relationships that target this model. Sorted and de-duplicated.
-    if col.args.primary_key || col.args.unique {
+    {
         let db_name = col.db_name();
         let mut fk_lines: Vec<String> = Vec::new();
         let mut rel_lines: Vec<String> = Vec::new();
@@ -2299,5 +2301,93 @@ class Post(Base):
             "{}",
             md_of(&h)
         );
+    }
+
+    const SA_PREFIXED: &str = "import sqlalchemy as sa\nfrom sqlalchemy.orm import DeclarativeBase, Mapped\n\nclass Base(DeclarativeBase):\n    pass\n\nclass User(Base):\n    __tablename__ = \"users\"\n    id: Mapped[int] = sa.Column(sa.Integer, primary_key=True)\n    name: Mapped[str] = sa.Column(\"full_name\", sa.String(120), unique=True)\n    __table_args__ = (sa.Index(\"ix_users_full_name\", \"full_name\"),)\n";
+
+    #[test]
+    fn req_hov_02_sa_prefixed_column_shows_sql_type_and_index_by_db_name() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SA_PREFIXED);
+        let h = provide_hover(&u, at(SA_PREFIXED, "name: Mapped", 1), &state).unwrap();
+        assert_eq!(hovered(SA_PREFIXED, &h), "name");
+        let md = md_of(&h);
+        assert!(
+            md.contains("| column | `full_name` ← aliased (attr `name`) |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| type | `Mapped[str]` · `String(120)` |"),
+            "{md}"
+        );
+        // Membership is matched on the database name, not the attribute name.
+        assert!(md.contains("| index | `ix_users_full_name` |"), "{md}");
+    }
+
+    #[test]
+    fn req_hov_03_used_by_empty_state_for_any_column() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SA_PREFIXED);
+        let h = provide_hover(&u, at(SA_PREFIXED, "name: Mapped", 1), &state).unwrap();
+        assert!(
+            md_of(&h).contains("| used by | — *(no relationship references this column)* |"),
+            "{}",
+            md_of(&h)
+        );
+    }
+
+    #[test]
+    fn req_hov_03_used_by_caps_at_six_with_more_line() {
+        let mut src = String::from(
+            "import sqlalchemy as sa\nfrom sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase):\n    pass\n\nclass User(Base):\n    __tablename__ = \"users\"\n    id = sa.Column(sa.Integer, primary_key=True)\n",
+        );
+        for i in 0..8 {
+            src.push_str(&format!(
+                "\nclass T{i}(Base):\n    __tablename__ = \"t{i}\"\n    id = sa.Column(sa.Integer, primary_key=True)\n    user_id = sa.Column(sa.Integer, sa.ForeignKey(\"users.id\"))\n"
+            ));
+        }
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", &src);
+        let h = provide_hover(&u, at(&src, "id = sa.Column", 1), &state).unwrap();
+        let md = md_of(&h);
+        assert_eq!(md.matches("FK  `").count(), 6, "{md}");
+        assert!(md.contains("FK  `t0.user_id` → `users.id`"), "{md}");
+        assert!(!md.contains("t6.user_id"), "{md}");
+        assert!(md.contains(" … +2 more |"), "{md}");
+    }
+
+    #[test]
+    fn req_hov_08_range_is_byte_columns_and_converts_to_utf16() {
+        let src = "import sqlalchemy as sa\nfrom sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase):\n    pass\n\nclass User(Base):\n    __tablename__ = \"users\"\n    naïve = sa.Column(sa.Integer)\n";
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", src);
+        let h = provide_hover(&u, at(src, "naïve", 1), &state).unwrap();
+        assert_eq!(hovered(src, &h), "naïve");
+        let r = h.range.unwrap();
+        assert_eq!((r.start.character, r.end.character), (4, 10));
+        let c = crate::util::positions::range_from_utf8(
+            src,
+            r,
+            &tower_lsp_server::ls_types::PositionEncodingKind::UTF16,
+        );
+        assert_eq!((c.start.character, c.end.character), (4, 9));
+    }
+
+    #[test]
+    fn multibyte_revision_and_op_sites_hover_with_byte_ranges() {
+        let state = WorkspaceState::new();
+        let post_src = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass Post(Base):\n    __tablename__ = \"posts\"\n    ñame: Mapped[str] = mapped_column()\n";
+        index_py(&state, "file:///post.py", post_src);
+        let a_src = "from alembic import op\nrevision = \"ré1\"\ndown_revision = None\n";
+        let b_src = "from alembic import op\nimport sqlalchemy as sa\nrevision = \"ré2\"\ndown_revision = \"ré1\"\n\n\ndef upgrade():\n    op.add_column(\"posts\", sa.Column(\"ñame\", sa.String()))\n";
+        index_mig(&state, "file:///v/a.py", a_src);
+        let b = index_mig(&state, "file:///v/b.py", b_src);
+
+        // Caret after the 2-byte `é`: the hover range is the string content in bytes.
+        let h = provide_hover(&b, at(b_src, "\"ré1\"", 4), &state).unwrap();
+        assert_eq!(hovered(b_src, &h), "ré1");
+        let h = provide_hover(&b, at(b_src, "\"ñame\"", 4), &state).unwrap();
+        assert_eq!(hovered(b_src, &h), "ñame");
+        assert!(md_of(&h).contains("ñame"), "{}", md_of(&h));
     }
 }

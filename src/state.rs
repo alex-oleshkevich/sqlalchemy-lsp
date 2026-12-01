@@ -165,15 +165,51 @@ impl WorkspaceState {
 
     /// Replace a file's migration facts atomically, keeping revision_index in sync.
     pub fn update_migration(&self, uri: &Uri, mf: MigrationFile) {
-        if let Some(old) = self.migration_files.get(uri) {
-            if let Some(ref rev) = old.revision {
-                self.revision_index.remove(rev);
+        let old_rev = self
+            .migration_files
+            .get(uri)
+            .and_then(|old| old.revision.clone());
+        if let Some(rev) = old_rev {
+            if mf.revision.as_ref() != Some(&rev) {
+                self.release_revision(&rev, uri);
             }
         }
         if let Some(ref rev) = mf.revision {
-            self.revision_index.insert(rev.clone(), uri.clone());
+            // First definer owns the revision; a second file defining it does not steal it.
+            self.revision_index
+                .entry(rev.clone())
+                .or_insert_with(|| uri.clone());
         }
         self.migration_files.insert(uri.clone(), mf);
+    }
+
+    /// Forget a file's migration facts (the file stopped being a migration, or was deleted).
+    /// Its revision leaves the index only when this file owns it; another file that defines the
+    /// same revision then takes it over.
+    pub fn remove_migration(&self, uri: &Uri) {
+        if let Some((_, mf)) = self.migration_files.remove(uri) {
+            if let Some(ref rev) = mf.revision {
+                self.release_revision(rev, uri);
+            }
+        }
+    }
+
+    /// Drop `uri`'s ownership of `rev` and restore it from another file defining it.
+    fn release_revision(&self, rev: &str, uri: &Uri) {
+        let owned = self.revision_index.get(rev).is_some_and(|o| *o == *uri);
+        if !owned {
+            return;
+        }
+        self.revision_index.remove(rev);
+        let other = self
+            .migration_files
+            .iter()
+            .filter(|e| e.key() != uri && e.value().revision.as_deref() == Some(rev))
+            .map(|e| e.key().clone())
+            .min_by(|a, b| a.as_str().cmp(b.as_str()));
+        if let Some(other) = other {
+            self.revision_index.insert(rev.to_string(), other);
+        }
     }
 
     /// Replace a file's mixins (classes models in other files may inherit from).
@@ -559,11 +595,7 @@ impl WorkspaceState {
         }
         self.file_sources.remove(uri);
         self.parse_trees.remove(uri);
-        if let Some((_, mf)) = self.migration_files.remove(uri) {
-            if let Some(ref rev) = mf.revision {
-                self.revision_index.remove(rev);
-            }
-        }
+        self.remove_migration(uri);
         self.diagnostics.remove(uri);
     }
 }
@@ -748,6 +780,20 @@ impl ScopeFilter {
         }
     }
 
+    /// Is `rel` inside a directory that holds Alembic revision files when no `alembic_path` is
+    /// set: any `versions` directory (covers `migrations/versions`, `alembic/versions` and a
+    /// `script_location` ending in `versions`) or a `versions_*` sibling of a multi-location setup?
+    fn in_alembic_landmark(&self, rel: &std::path::Path) -> bool {
+        let Some(dir) = rel.parent() else {
+            return false;
+        };
+        dir.components().any(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|n| n == "versions" || n.starts_with("versions_"))
+        })
+    }
+
     fn in_model_paths(&self, rel: &std::path::Path) -> bool {
         self.model_paths.iter().any(|mp| {
             rel.starts_with(&mp.dir)
@@ -763,6 +809,8 @@ impl ScopeFilter {
     /// * Neither SQLAlchemy nor Alembic code: never.
     /// * Under `alembic_path`: yes. With `alembic_path` set, Alembic-only files elsewhere
     ///   are not migrations and are skipped.
+    /// * `alembic_path` unset: Alembic code is a migration only inside a discovered
+    ///   revision directory (`in_alembic_landmark`); Alembic-only files elsewhere are skipped.
     /// * Non-empty `model_paths`: a SQLAlchemy file must match one of them (an Alembic file
     ///   found by auto-discovery is still a migration).
     pub fn admits(&self, rel: &std::path::Path, source: &str) -> bool {
@@ -779,8 +827,10 @@ impl ScopeFilter {
             if !sqla {
                 return false;
             }
-        } else if alembic && !sqla {
+        } else if alembic && self.in_alembic_landmark(rel) {
             return true;
+        } else if !sqla {
+            return false;
         }
         self.model_paths.is_empty() || self.in_model_paths(rel)
     }
@@ -935,6 +985,42 @@ mod tests {
         assert!(!state.file_models.contains_key(&uri));
         assert!(!state.model_index.contains_key("User"));
         assert!(!state.table_index.contains_key("users"));
+    }
+
+    #[test]
+    fn revision_owner_survives_removal_of_a_duplicate_definer() {
+        let state = WorkspaceState::new();
+        let a = make_uri("file:///tmp/a.py");
+        let b = make_uri("file:///tmp/b.py");
+        state.update_migration(&a, make_migration("dup", None));
+        state.update_migration(&b, make_migration("dup", None));
+        assert_eq!(state.revision_index.get("dup").as_deref(), Some(&a));
+
+        // The non-owner leaving does not drop the mapping.
+        state.remove_migration(&b);
+        assert_eq!(state.revision_index.get("dup").as_deref(), Some(&a));
+
+        // The owner leaving hands the revision to the remaining definer.
+        state.update_migration(&b, make_migration("dup", None));
+        state.remove_migration(&a);
+        assert_eq!(state.revision_index.get("dup").as_deref(), Some(&b));
+        assert!(!state.migration_files.contains_key(&a));
+
+        state.remove_migration(&b);
+        assert!(!state.revision_index.contains_key("dup"));
+    }
+
+    #[test]
+    fn editing_a_duplicate_definer_keeps_the_other_mapping() {
+        let state = WorkspaceState::new();
+        let a = make_uri("file:///tmp/a.py");
+        let b = make_uri("file:///tmp/b.py");
+        state.update_migration(&a, make_migration("dup", None));
+        state.update_migration(&b, make_migration("dup", None));
+        // `a` (the owner) renames its revision: `b` takes `dup` over.
+        state.update_migration(&a, make_migration("other", None));
+        assert_eq!(state.revision_index.get("dup").as_deref(), Some(&b));
+        assert_eq!(state.revision_index.get("other").as_deref(), Some(&a));
     }
 
     #[test]
@@ -1164,6 +1250,69 @@ mod tests {
         assert_eq!(ms[0].declarative_root.as_deref(), Some("Base"));
     }
 
+    /// REQ-EXTRACT-07d/09, E30 §11.2 rows 6/7: bases and mixins imported under an alias link
+    /// exactly like the plain spelling (columns inherited, root resolved, STI promotion).
+    #[test]
+    fn aliased_bases_and_mixins_link_like_plain_ones() {
+        for (mixin_imp, base_imp, emp_imp, mixin, base, emp) in [
+            (
+                "from mx import IdMixin",
+                "from base import Base",
+                "from emp import Employee",
+                "IdMixin",
+                "Base",
+                "Employee",
+            ),
+            (
+                "from mx import IdMixin as IdM",
+                "from base import Base as SuperBase",
+                "from emp import Employee as Emp",
+                "IdM",
+                "SuperBase",
+                "Emp",
+            ),
+        ] {
+            let state = WorkspaceState::new();
+            index_src(
+                &state,
+                "file:///p/mx.py",
+                "from sqlalchemy.orm import Mapped, mapped_column\nclass IdMixin:\n    id: Mapped[int] = mapped_column(primary_key=True)\n",
+            );
+            index_src(&state, "file:///p/base.py", BASE_PY);
+            index_src(&state, "file:///p/emp.py", EMP_PY);
+            let m = index_src(
+                &state,
+                "file:///p/m.py",
+                &format!(
+                    "from sqlalchemy.orm import Mapped, mapped_column\n{mixin_imp}\n{base_imp}\n\
+                     class User({mixin}, {base}):\n    __tablename__ = 'users'\n"
+                ),
+            );
+            let sti = index_src(
+                &state,
+                "file:///p/sti.py",
+                &format!("{emp_imp}\nclass Manager({emp}):\n    pass\n"),
+            );
+            state.link_inheritance();
+            let ms = state.file_models.get(&m).expect("m");
+            assert!(
+                ms[0].inherited.columns.contains_key("id"),
+                "mixin column inherited for `{mixin}`"
+            );
+            assert_eq!(ms[0].declarative_root.as_deref(), Some("Base"), "{base}");
+            let sti_models = state.file_models.get(&sti).expect("sti");
+            assert_eq!(
+                sti_models
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["Manager"],
+                "`{emp}` subclass promoted"
+            );
+            assert_eq!(sti_models[0].declarative_root.as_deref(), Some("Base"));
+        }
+    }
+
     #[test]
     fn resolve_fk_target_handles_table_schema_class_and_db_names() {
         let state = WorkspaceState::new();
@@ -1237,11 +1386,28 @@ mod tests {
     const MIG_SRC: &str = "from alembic import op\nrevision = 'a'\n";
 
     #[test]
-    fn scope_filter_defaults_admit_models_and_migrations_anywhere() {
+    fn scope_filter_defaults_admit_models_anywhere_and_migrations_in_landmarks() {
         let f = scope(&[], None);
         assert!(f.admits(std::path::Path::new("any/m.py"), MODEL_SRC));
-        assert!(f.admits(std::path::Path::new("any/v.py"), MIG_SRC));
+        assert!(f.admits(std::path::Path::new("migrations/versions/v.py"), MIG_SRC));
+        assert!(f.admits(std::path::Path::new("alembic/versions/v.py"), MIG_SRC));
         assert!(!f.admits(std::path::Path::new("any/x.py"), "x = 1\n"));
+    }
+
+    #[test]
+    fn scope_filter_does_not_admit_alembic_code_outside_revision_dirs() {
+        let f = scope(&[], None);
+        // env.py and helpers import alembic but are not revision files.
+        assert!(!f.admits(std::path::Path::new("any/v.py"), MIG_SRC));
+        assert!(!f.admits(std::path::Path::new("migrations/env.py"), MIG_SRC));
+    }
+
+    #[test]
+    fn scope_filter_landmark_admits_only_alembic_code_and_respects_model_paths() {
+        let f = scope(&["app/models"], None);
+        // SQLAlchemy-only file in a versions dir is not exempt from model_paths.
+        assert!(!f.admits(std::path::Path::new("migrations/versions/m.py"), MODEL_SRC));
+        assert!(f.admits(std::path::Path::new("migrations/versions/1.py"), MIG_SRC));
     }
 
     #[test]

@@ -114,11 +114,14 @@ jobs:
   publish-aur:
     needs: release
     runs-on: ubuntu-latest
+    env:
+      AUR_SSH_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
     steps:
       - uses: actions/checkout@v4
+        if: env.AUR_SSH_KEY != ''
       - name: Publish to AUR
+        if: env.AUR_SSH_KEY != ''
         env:
-          AUR_SSH_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           GH_REPO: ${{ github.repository }}
           GH_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
@@ -163,6 +166,28 @@ jobs:
           git diff --cached --quiet && echo "No changes" && exit 0
           git commit -m "bump to ${VERSION}"
           GIT_SSH_COMMAND="ssh -i ~/.ssh/aur_rsa" git push origin HEAD:master
+
+  publish-homebrew:
+    needs: release
+    runs-on: macos-latest
+    env:
+      HOMEBREW_GITHUB_TOKEN: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
+    steps:
+      - name: Bump Homebrew formula
+        if: env.HOMEBREW_GITHUB_TOKEN != ''
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${GH_TAG#v}"
+          URL="https://github.com/${GH_REPO}/releases/download/${GH_TAG}/sqlalchemy-lsp-macos-aarch64"
+          CHECKSUM=$(curl -sL "$URL" | shasum -a 256 | cut -d' ' -f1)
+          brew tap alex-oleshkevich/tap https://github.com/alex-oleshkevich/homebrew-tap
+          brew bump-formula-pr \
+            --version "${VERSION}" \
+            --url "${URL}" \
+            --sha256 "${CHECKSUM}" --no-audit --no-browse \
+            alex-oleshkevich/tap/sqlalchemy-lsp
 
   build-wheels:
     needs: version-check

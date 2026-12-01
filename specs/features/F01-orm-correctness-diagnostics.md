@@ -94,7 +94,7 @@ class User(Base):
 
 **REQ-DIAG-02 — `SQLA-E102` duplicate-tablename (error).**
 
-Two models cannot own the same table — SQLAlchemy raises at mapper-configuration time. This fires when a model's `__tablename__` is already claimed in `table_index` by a *different* model.
+Two models cannot own the same table — SQLAlchemy raises at mapper-configuration time. This fires, once, on the later-indexed model when its `__tablename__` is already claimed by a *different* model; the earlier owner is not flagged.
 
 - **Triggers when** `model.table_name` is `Some(t)` and another model has the same identity — the same `(declarative root, schema, table)` triple. Models under different declarative roots (separate `MetaData`), or with different `{"schema": ...}` in `__table_args__`, own different tables and never collide.
 - **Message:** `` Duplicate table name `{table}` (also used by `{other_model}`) ``
@@ -427,7 +427,7 @@ All of these findings come out of one engine, and that engine is shared.
 
 **REQ-DIAG-21 — One engine produces the same findings for the server and the CLI.**
 
-The diagnostics engine is a pure function of the workspace index ([E16 REQ-CONV-07](../foundations/E16-conventions.md)): given a file's models and the index, it returns the finding list. The editor server publishes that list; the `check` CLI ([F14](F14-cli-linter.md)) prints it. They cannot disagree, because they call the same function — the CLI/server parity rule ([E17 REQ-TST-05](../foundations/E17-testing.md)). Findings are emitted in a deterministic order (per model in source order, then columns, table-args, and relationships; the circular pass last) so snapshots and parity comparisons are stable.
+The diagnostics engine is a pure function of the workspace index ([E16 REQ-CONV-07](../foundations/E16-conventions.md)): given a file's models and the index, it returns the finding list. The editor server publishes that list; the `check` CLI ([F14](F14-cli-linter.md)) prints it. They cannot disagree, because they call the same function — the CLI/server parity rule ([E17 REQ-TST-05](../foundations/E17-testing.md)). Findings are emitted in **source order**: sorted by range (start, then end), then by code, at the end of each engine entry point, so snapshots, parity comparisons, and the server's "unchanged diagnostics" check are stable regardless of rule or hash-map iteration order.
 
 **REQ-DIAG-22 — A broken or partial file degrades, never crashes.**
 
@@ -516,7 +516,7 @@ You hover the squiggle, read "Foreign key references unknown table `user`", and 
 - **Two-model `back_populates` loop** → `SQLA-H410` does *not* fire; cycles of length ≤ 2 and all `back_populates` pairs are excluded.
 - **Abstract base class (no `__tablename__`, extends `DeclarativeBase`)** → `SQLA-W101` does *not* fire; an abstract base legitimately has no table.
 - **Partial parse (`ERROR` nodes)** → the engine runs on the facts that extracted and emits findings for them; the broken statement contributes nothing and there is no crash ([E16](../foundations/E16-conventions.md)).
-- **Duplicate `__tablename__` across files** → `SQLA-E102` fires on the later-indexed model; editing either file re-runs both.
+- **Duplicate `__tablename__` across files** → one `SQLA-E102`, on the later-indexed model (the earlier owner stays clean); editing either file re-runs both.
 
 ## 11. Testing
 
@@ -675,6 +675,7 @@ Performance budgets, observability, accessibility, permissions, and rollout are 
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.5: Closed the audit gaps. REQ-DIAG-02: exactly one `SQLA-E102`, on the later-indexed owner (the last writer of the table index; the last class in name order when that owner sits under a different root/schema). REQ-DIAG-14/15: `SQLA-H406` is silent when either table name is unknown; `SQLA-H407` requires a resolved target with a table name (no class-name fallback). REQ-DIAG-21: the deterministic order is now **source order** — findings sorted by range (start, then end) and then code, applied at the end of every engine entry point (F01, F02, F13, F20) — replacing the per-rule emission order, which depended on hash-map iteration. Added the missing REQ-DIAG-14/15/19/20/21/22 unit tests.
 - **2026-12-01** — v0.4: Decided that `SQLA-H410` keeps excluding two-model loops and recorded why (REQ-DIAG-18, §15); no behavior change. Suppression text: a bare `# noqa` is no longer reported as `SQLA-W901` ([E15 REQ-CFG-10](../foundations/E15-app-config.md)).
 - **2026-12-01** — v0.3: Aligned the spec with the implementation and fixed false positives. E105/E302 match **database** column names (`name=` override), inherited columns included; E301 accepts Core `Table(...)` targets and schema-qualified FKs; E102 keys on `(declarative root, schema, table)`; W303 compares type *families* (SQL type first, else annotation), silent on unclassified types; W402 stays silent when the counterpart omits `back_populates`; H406 is silent when `primaryjoin` is set; W408 accepts `none`; H410 is deterministic (Tarjan, groups of three or more models) and names the cycle path; message texts and ranges for E302, W303, E401, W402, W403, W404, W405, H406, H407, H410 match §5.
 

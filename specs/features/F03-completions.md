@@ -85,7 +85,7 @@ Inside a `ForeignKey("…")` string, the server completes the `table.column` tar
 
 **REQ-CMP-05 — `ForeignKey("…")` completes `table.column` targets.**
 
-For every indexed model that has a `__tablename__`, the handler offers one item per column — declared **and inherited** from mixins/bases — labelled `table.column` with the column's **database name** (`Column::db_name()`, e.g. `users.id`, `users.email_addr` for `email = mapped_column("email_addr")`), with a detail showing the owning model, the attribute and the column's type (`User.id (int)`). The inserted text is the quoted string. The list is filtered by the prefix already typed inside the quotes and sorted deterministically (`sortText` = label, alphabetical, duplicates dropped). A model without a resolved table name contributes nothing (there is no table to name).
+For every indexed model that has a `__tablename__`, the handler offers one item per column — declared **and inherited** from mixins/bases — labelled `table.column` with the column's **database name** (`Column::db_name()`, e.g. `users.id`, `users.email_addr` for `email = mapped_column("email_addr")`), with a detail showing the owning model, the attribute and the column's type (`User.id (int)`). The inserted text is the bare `table.column` label, not a quoted string: the completion is requested inside an already-open string literal, so adding quotes would double them. The list is filtered by the prefix already typed inside the quotes and sorted deterministically (`sortText` = label, alphabetical, duplicates dropped). A model without a resolved table name contributes nothing (there is no table to name).
 
 ### 5.4 Relationship completions
 
@@ -499,6 +499,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-01** — REQ-CMP-05: FK items insert the bare `table.column` text (the cursor is inside an open quote), matching the code.
 - **2026-12-01** — v0.3: added §5.11 / REQ-CMP-17 — completion inside string-evaluated relationship kwargs (`secondary`, `foreign_keys`, `order_by`, `remote_side`, `primaryjoin`, `secondaryjoin`), normative rules in [F21](F21-relationship-string-expressions.md). Bead `njq.3`.
 - **2026-12-01** — Fixes from review: `op.` requires a word boundary (`loop.` no longer offers ops); op string completion is limited to `op.*`/`batch_op.*` calls at their table/column positions and offers database names incl. inherited columns; after `kw=` the kwarg list is replaced by that kwarg's quoted value vocabulary (or nothing); `Index("ix", "|")`/`UniqueConstraint("|")`/`PrimaryKeyConstraint("|")` complete columns (off-by-one fixed); `back_populates` resolves its target through the tree (multi-line, `List`/`list`/`Optional` wrappers, positional target); snippets only at module/class-body statement level, plus the `sa` and `saorm` snippets; FK/constructor/table-args/op lists use database names or attribute names consistently, include inherited attributes, and are sorted deterministically.
 - **2026-06-18** — Approved.

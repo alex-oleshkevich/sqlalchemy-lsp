@@ -3,9 +3,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{
-    CodeActionContext, CodeActionOrCommand, CodeActionParams, Diagnostic, DiagnosticSeverity,
-    NumberOrString, PartialResultParams, PositionEncodingKind, TextDocumentIdentifier, TextEdit,
-    Uri, WorkDoneProgressParams,
+    CodeAction, CodeActionContext, CodeActionOrCommand, CodeActionParams, Diagnostic,
+    DiagnosticSeverity, NumberOrString, PartialResultParams, PositionEncodingKind,
+    TextDocumentIdentifier, TextEdit, Uri, WorkDoneProgressParams,
 };
 
 use crate::{
@@ -232,11 +232,74 @@ pub fn determine_root(paths: &[PathBuf]) -> PathBuf {
 
 // ── Finding collection ────────────────────────────────────────────────────────
 
-/// A reportable finding plus the diagnostic and file it came from (needed by `--fix`).
+/// A reportable finding plus its quick-fix offer (needed by `--fix`).
 pub(crate) struct Entry {
     pub finding: Finding,
-    pub uri: Uri,
-    pub diag: Diagnostic,
+    /// `None` when no quick-fix is offered for this finding.
+    pub fix: Option<Fix>,
+}
+
+/// A quick-fix offer as listed by `code_action` (edits not yet resolved): safety,
+/// catalog rank and the action to resolve when `--fix` applies it.
+pub(crate) struct Fix {
+    pub safe: bool,
+    pub rank: usize,
+    action: CodeAction,
+}
+
+/// The quick-fix `code_action` offers for `diag` at list time (REQ-CLI-09: "fixable"
+/// means the editor offers a fix for this very diagnostic, not that the code has one).
+/// Edits are resolved later, only for fixes `--fix` will apply.
+fn quickfix_for(uri: &Uri, diag: &Diagnostic, state: &Arc<WorkspaceState>) -> Option<Fix> {
+    let params = CodeActionParams {
+        text_document: TextDocumentIdentifier { uri: uri.clone() },
+        range: diag.range,
+        context: CodeActionContext {
+            diagnostics: vec![diag.clone()],
+            only: None,
+            trigger_kind: None,
+        },
+        work_done_progress_params: WorkDoneProgressParams {
+            work_done_token: None,
+        },
+        partial_result_params: PartialResultParams {
+            partial_result_token: None,
+        },
+    };
+    let action: CodeAction = code_action::provide_code_actions(&params, state)
+        .into_iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(a)
+                if a.kind == Some(tower_lsp_server::ls_types::CodeActionKind::QUICKFIX)
+                    && a.diagnostics.as_ref().is_some_and(|ds| {
+                        ds.iter()
+                            .any(|d| d.code == diag.code && d.range == diag.range)
+                    }) =>
+            {
+                Some(a)
+            }
+            _ => None,
+        })?;
+    let data: Option<code_action::ActionData> = action
+        .data
+        .clone()
+        .and_then(|v| serde_json::from_value(v).ok());
+    let (safe, rank) = data.map_or((false, usize::MAX), |d| {
+        (d.safe, code_action::catalog_rank(&d.action_id))
+    });
+    Some(Fix { safe, rank, action })
+}
+
+/// Resolve a listed offer into its edits; empty when it yields none.
+fn resolve_fix_edits(fix: &Fix, state: &Arc<WorkspaceState>) -> Vec<(Uri, TextEdit)> {
+    let resolved = code_action::resolve_code_action(fix.action.clone(), state);
+    resolved
+        .edit
+        .and_then(|e| e.changes)
+        .into_iter()
+        .flatten()
+        .flat_map(|(u, es)| es.into_iter().map(move |t| (u.clone(), t)))
+        .collect()
 }
 
 pub(crate) fn in_targets(file_path: &Path, targets: &[PathBuf]) -> bool {
@@ -287,6 +350,7 @@ pub(crate) fn collect_entries(state: &Arc<WorkspaceState>, resolved: &Resolved) 
                 .nth(diag.range.start.line as usize)
                 .map(|l| l.to_string());
 
+            let fix = quickfix_for(uri, &diag, state);
             let finding = Finding {
                 rel_path: rel_path.clone(),
                 code: code.clone(),
@@ -296,14 +360,16 @@ pub(crate) fn collect_entries(state: &Arc<WorkspaceState>, resolved: &Resolved) 
                 col: diag.range.start.character + 1,
                 end_line: diag.range.end.line + 1,
                 end_col: diag.range.end.character + 1,
-                fix_kind: code_action::fix_kind_for_code(&code),
+                fix_kind: fix.as_ref().map_or(FixKind::None, |f| {
+                    if f.safe {
+                        FixKind::Safe
+                    } else {
+                        FixKind::Unsafe
+                    }
+                }),
                 source_line,
             };
-            entries.push(Entry {
-                finding,
-                uri: uri.clone(),
-                diag,
-            });
+            entries.push(Entry { finding, fix });
         }
     }
 
@@ -331,6 +397,7 @@ pub fn is_valid_filter_token(token: &str) -> bool {
 /// One finding's fix: every edit of the quick-fix, possibly spanning files.
 struct FixGroup {
     entry_idx: usize,
+    rank: usize,
     edits: Vec<(Uri, TextEdit)>,
 }
 
@@ -346,13 +413,46 @@ fn edits_conflict(a: &TextEdit, b: &TextEdit) -> bool {
     as_ == bs || (as_ < be && bs < ae)
 }
 
-/// Accept fix groups in order, dropping any group with an edit that conflicts
-/// with an already accepted one (exact duplicates are shared). Returns the
-/// accepted edits per file and the accepted group indices.
-fn select_non_overlapping(groups: &[FixGroup]) -> (HashMap<Uri, Vec<TextEdit>>, Vec<usize>) {
+/// Choose the fixes to write (REQ-CA-23): fixes confined to one file go through
+/// the editor's fix-all merge (`code_action::merge_fixes`, start offset then
+/// catalog rank); the rare fix spanning several files is accepted afterwards
+/// only when none of its edits clashes. Returns the accepted edits per file and
+/// the accepted group indices.
+fn select_fixes(groups: &[FixGroup]) -> (HashMap<Uri, Vec<TextEdit>>, Vec<usize>) {
+    let mut per_file: HashMap<Uri, Vec<code_action::FixGroup<usize>>> = HashMap::new();
+    for g in groups {
+        let first = g.edits.first().map(|(u, _)| u);
+        if let Some(u) = first.filter(|u| g.edits.iter().all(|(v, _)| v == *u)) {
+            per_file
+                .entry(u.clone())
+                .or_default()
+                .push(code_action::FixGroup {
+                    rank: g.rank,
+                    // The entry index rides along so accepted fixes map back.
+                    tag: g.entry_idx,
+                    edits: g.edits.iter().map(|(_, t)| t.clone()).collect(),
+                });
+        }
+    }
     let mut accepted: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
-    let mut taken = Vec::new();
+    let mut taken_entries: HashSet<usize> = HashSet::new();
+    for (u, gs) in per_file {
+        let (entries, edits) = code_action::merge_fixes(gs);
+        taken_entries.extend(entries);
+        accepted.insert(u, edits);
+    }
+    let mut taken: Vec<usize> = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
+        let single_file = g
+            .edits
+            .first()
+            .is_some_and(|(u, _)| g.edits.iter().all(|(v, _)| v == u));
+        if single_file {
+            if taken_entries.contains(&g.entry_idx) {
+                taken.push(gi);
+            }
+            continue;
+        }
         let clash = g.edits.iter().any(|(u, t)| {
             accepted
                 .get(u)
@@ -373,12 +473,13 @@ fn select_non_overlapping(groups: &[FixGroup]) -> (HashMap<Uri, Vec<TextEdit>>, 
 }
 
 /// Apply non-conflicting `edits` to `source` in one pass, from the end of the
-/// file backwards so earlier offsets stay valid.
+/// file backwards so earlier offsets stay valid. Edit columns are UTF-8 bytes,
+/// the encoding every feature works in.
 fn apply_edits(source: &str, edits: &[TextEdit]) -> String {
     let mut spans: Vec<(usize, usize, &str)> = edits
         .iter()
         .map(|e| {
-            let (s, en) = range_to_byte_range(source, e.range, &PositionEncodingKind::UTF16);
+            let (s, en) = range_to_byte_range(source, e.range, &PositionEncodingKind::UTF8);
             (s, en, e.new_text.as_str())
         })
         .collect();
@@ -410,58 +511,21 @@ fn apply_fixes(
         if !allowed {
             continue;
         }
-
-        let params = CodeActionParams {
-            text_document: TextDocumentIdentifier {
-                uri: entry.uri.clone(),
-            },
-            range: entry.diag.range,
-            context: CodeActionContext {
-                diagnostics: vec![entry.diag.clone()],
-                only: None,
-                trigger_kind: None,
-            },
-            work_done_progress_params: WorkDoneProgressParams {
-                work_done_token: None,
-            },
-            partial_result_params: PartialResultParams {
-                partial_result_token: None,
-            },
-        };
-
-        let action = code_action::provide_code_actions(&params, state)
-            .into_iter()
-            .find_map(|a| match a {
-                CodeActionOrCommand::CodeAction(a)
-                    if a.kind == Some(tower_lsp_server::ls_types::CodeActionKind::QUICKFIX)
-                        && a.diagnostics.as_ref().is_some_and(|ds| {
-                            ds.iter()
-                                .any(|d| d.code == entry.diag.code && d.range == entry.diag.range)
-                        }) =>
-                {
-                    Some(a)
-                }
-                _ => None,
-            });
-        let Some(action) = action else { continue };
-
-        let resolved = code_action::resolve_code_action(action, state);
-        let Some(changes) = resolved.edit.and_then(|e| e.changes) else {
+        let Some(fix) = &entry.fix else {
             continue;
         };
-        let edits: Vec<(Uri, TextEdit)> = changes
-            .into_iter()
-            .flat_map(|(u, es)| es.into_iter().map(move |t| (u.clone(), t)))
-            .collect();
-        if !edits.is_empty() {
-            groups.push(FixGroup {
-                entry_idx: idx,
-                edits,
-            });
+        let edits = resolve_fix_edits(fix, state);
+        if edits.is_empty() {
+            continue;
         }
+        groups.push(FixGroup {
+            entry_idx: idx,
+            rank: fix.rank,
+            edits,
+        });
     }
 
-    let (accepted, taken) = select_non_overlapping(&groups);
+    let (accepted, taken) = select_fixes(&groups);
 
     // Write each changed file once.
     let mut failed: HashSet<Uri> = HashSet::new();
@@ -498,6 +562,8 @@ fn apply_fixes(
         keep
     });
 
+    // Findings whose fix was dropped (conflict, failed write) stay fixable and are
+    // still counted below.
     let unsafe_fixable = entries
         .iter()
         .filter(|e| matches!(e.finding.fix_kind, FixKind::Unsafe))
@@ -624,6 +690,17 @@ mod tests {
     }
 
     #[test]
+    fn apply_edits_columns_are_utf8_bytes() {
+        // `é` is 2 bytes / 1 UTF-16 unit: the edit after it must land on the
+        // byte column the fix builders emit, not 1 column to the right.
+        let src = "prénom: Mapped[str]\n";
+        let at = src.find("Mapped").unwrap() as u32;
+        let end = src.find("]\n").unwrap() as u32 + 1;
+        let edits = vec![insert(0, at, "Optional["), insert(0, end, "]")];
+        assert_eq!(apply_edits(src, &edits), "prénom: Optional[Mapped[str]]\n");
+    }
+
+    #[test]
     fn apply_edits_same_line_inserts_keep_original_positions() {
         let src = "abcdef\n";
         let edits = vec![insert(0, 1, "X"), insert(0, 4, "Y")];
@@ -649,22 +726,26 @@ mod tests {
         let groups = vec![
             FixGroup {
                 entry_idx: 0,
+                rank: 0,
                 edits: vec![(u.clone(), replace(2, 6, "AAA"))],
             },
             FixGroup {
                 entry_idx: 1,
+                rank: 0,
                 edits: vec![(u.clone(), replace(4, 8, "BBB"))], // overlaps group 0
             },
             FixGroup {
                 entry_idx: 2,
+                rank: 0,
                 edits: vec![(u.clone(), replace(8, 9, "C"))],
             },
             FixGroup {
                 entry_idx: 3,
+                rank: 0,
                 edits: vec![(u.clone(), insert(0, 2, "D"))], // same start as group 0
             },
         ];
-        let (accepted, taken) = select_non_overlapping(&groups);
+        let (accepted, taken) = select_fixes(&groups);
         assert_eq!(taken, [0, 2]);
         assert_eq!(accepted[&u].len(), 2);
         assert_eq!(apply_edits("01234567890\n", &accepted[&u]), "01AAA67C90\n");
@@ -677,16 +758,46 @@ mod tests {
         let groups = vec![
             FixGroup {
                 entry_idx: 0,
+                rank: 0,
                 edits: vec![(u.clone(), e.clone())],
             },
             FixGroup {
                 entry_idx: 1,
+                rank: 0,
                 edits: vec![(u.clone(), e)],
             },
         ];
-        let (accepted, taken) = select_non_overlapping(&groups);
+        let (accepted, taken) = select_fixes(&groups);
         assert_eq!(taken, [0, 1]);
         assert_eq!(accepted[&u].len(), 1);
+    }
+
+    // ── REQ-CLI-03: scope ─────────────────────────────────────────────────────
+
+    #[test]
+    fn req_cli_03_index_honours_model_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = "from sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase):\n    pass\n\nclass T(Base):\n    __tablename__ = \"t\"\n";
+        for d in ["app", "other"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+            std::fs::write(dir.path().join(d).join("models.py"), src).unwrap();
+        }
+        let cfg = Config {
+            model_paths: vec!["app".to_string()],
+            ..Default::default()
+        };
+        let state = build_workspace_index_with(dir.path(), &cfg);
+        let files: Vec<String> = state
+            .file_sources
+            .iter()
+            .filter_map(|e| {
+                e.key()
+                    .to_file_path()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].contains("app"), "{files:?}");
     }
 
     // ── REQ-CLI-10: exit codes ────────────────────────────────────────────────

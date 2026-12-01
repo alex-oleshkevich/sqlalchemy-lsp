@@ -12,7 +12,7 @@ import pytest
 from lsprotocol import types
 from pytest_lsp import LanguageClient
 
-from conftest import read_fixture, wait_for_uri_diagnostics, workspace_uri
+from conftest import read_fixture, wait_for_uri_diagnostics, wait_until, workspace_uri
 
 
 def _pub_future(client: LanguageClient):
@@ -195,16 +195,27 @@ async def test_cancel_request_does_not_crash_server(
 
 # ── E2E-05: external write → re-index ────────────────────────────────────────
 
-@pytest.mark.skip(
-    reason="requires watcher registration round-trip; tested once file-watcher "
-    "acceptance is part of a feature bead"
-)
+@pytest.mark.parametrize("client", [{"workspace": "diag/e301"}], indirect=True)
 async def test_external_write_triggers_reindex(
     client: LanguageClient, tmp_path: pathlib.Path
 ):
-    """A file modified on disk outside the editor is re-indexed via the
-    workspace/didChangeWatchedFiles handler (REQ-ARCH-14).
+    """A file modified on disk outside the editor is re-indexed through the
+    native watcher (the test client does not offer dynamic watcher
+    registration, so the server falls back to `notify`) — REQ-ARCH-14.
     """
+    path = tmp_path / "workspace" / "model.py"
+    uri = path.as_uri()
+    await wait_until(
+        lambda: any(d.code == "SQLA-E301" for d in client.diagnostics.get(uri, [])),
+        timeout=15.0,
+    )
+    # Fix the broken foreign key behind the editor's back.
+    path.write_text(path.read_text().replace('ForeignKey("user.id")', 'ForeignKey("users.id")'))
+    await wait_until(
+        lambda: uri in client.diagnostics
+        and not any(d.code == "SQLA-E301" for d in client.diagnostics[uri]),
+        timeout=15.0,
+    )
 
 
 # ── E2E-06: non-blocking initialize ──────────────────────────────────────────
@@ -257,20 +268,39 @@ async def test_pull_diagnostics_returns_full_report(
 # ── E2E-08: initialize advertises expected capabilities ──────────────────────
 
 async def test_initialize_result_capabilities(client: LanguageClient):
-    """The InitializeResult capabilities must include the fields this server
-    advertises: INCREMENTAL sync, pull diagnostics, inlay hints, and code
-    actions with resolveProvider=true (REQ-ARCH-15).
-    """
-    caps = client.capabilities
-    assert caps is not None
+    """The InitializeResult advertises exactly the surface the editors rely on
+    (REQ-ARCH-15, F15 REQ-EDIT-03, F03 REQ-CMP-16)."""
+    caps = client.init_result.capabilities
 
-    # The server's InitializeResult is stored as the client's own capabilities
-    # by pytest-lsp — instead, read back via a second initialize-like check
-    # using what we know was returned.
-    #
-    # pytest-lsp stores the CLIENT capabilities that were SENT (not received).
-    # The server capabilities come back in InitializeResult; pytest-lsp doesn't
-    # store them directly.  We just verify the session is live and the server
-    # hasn't disconnected — the specific capability fields are tested by the
-    # unit tests in src/server.rs indirectly.
-    assert client.error is None
+    sync = caps.text_document_sync
+    assert sync.open_close is True
+    assert sync.change == types.TextDocumentSyncKind.Incremental
+
+    diag = caps.diagnostic_provider
+    assert diag.workspace_diagnostics is True
+    assert diag.inter_file_dependencies is True
+    assert diag.identifier
+
+    assert set(caps.completion_provider.trigger_characters) >= {".", '"', "'", "(", ","}
+    sig = caps.signature_help_provider
+    assert set(sig.trigger_characters) >= {"(", ","}
+    assert ")" in (sig.retrigger_characters or [])
+
+    ca = caps.code_action_provider
+    assert ca.resolve_provider is True
+    kinds = {str(k) for k in ca.code_action_kinds}
+    assert {"quickfix", "refactor", "source.fixAll.sqlalchemy"} <= kinds
+
+    assert caps.inlay_hint_provider
+    assert caps.hover_provider
+    assert caps.definition_provider
+    assert caps.references_provider
+    assert caps.workspace_symbol_provider
+    assert caps.rename_provider.prepare_provider is True
+    assert caps.code_lens_provider.resolve_provider is True
+    assert caps.document_link_provider is not None
+    assert set(caps.execute_command_provider.commands) >= {
+        "sqlalchemy.showSchema",
+        "sqlalchemy.showMigrationGraph",
+    }
+    assert caps.workspace.workspace_folders.supported is True

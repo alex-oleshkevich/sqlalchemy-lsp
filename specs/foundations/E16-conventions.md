@@ -99,45 +99,30 @@ No feature module imports another feature module. If two features need the same 
 
 ### 5.5 The diagnostic model
 
-Every finding the suite produces — whether it ends up as a squiggle in your editor, a line in a CI log, or a JSON object in a dashboard — is the *same* value underneath. This section is the home for that value's shape, adapted from Biome's `biome_diagnostics`. We define it once here so no feature has to redescribe what a finding is, and so every renderer reads one model instead of inventing its own.
+Every finding the suite produces is the same value underneath, whether it ends up as a squiggle in the editor, a line in a CI log, or a JSON object in a dashboard. This section records what that value is in the implementation.
 
-The payoff is parity. A finding the LSP server publishes and a finding the `check` CLI prints are not two formats of the same idea — they are the *same struct*, rendered twice. That makes the CLI/server parity in [E17](E17-testing.md) (REQ-TST-05) structural rather than coincidental: there is nothing to drift, because there is only one source of truth.
+**Design (amended 2026-12-01).** The single model is the LSP `Diagnostic` (`ls_types::Diagnostic`), produced once per file by the shared pass-2 engine (`pipeline::compute_raw_diagnostics` → config filtering). The LSP server publishes it as is; the `check` CLI derives its `Finding` from it one-to-one (code, severity, message, range, tags, related information), adding only the file path and the `FixKind`. There is no second detector and no second severity table, so CLI/server parity ([E17](E17-testing.md), REQ-TST-05) is structural. A bespoke advice model (`CodeFrame`/`Note`/`Diff`/`Suggestion`) was judged unnecessary: the LSP type already carries everything an editor renders, and the CLI renders its own surface-specific extras from it.
 
-**REQ-CONV-10 — Every finding is a `Diagnostic` carrying code, severity, message, location, advices, and tags.**
+**REQ-CONV-10 — Every finding is one LSP `Diagnostic`; the CLI `Finding` is derived 1:1.**
 
-Think of the missing-`__tablename__` warning the server shows on a model class. Behind it is one `Diagnostic` value, and every finding in the suite wears the same six fields:
+- **`code`** — the stable `SQLA-<SEV><CLASS><NN>` identifier, registered in `codes::REGISTRY` ([E15](E15-app-config.md)).
+- **`severity`** — the *current* level, after config overrides (`filter_diagnostics`).
+- **`message`** — the human-readable sentence.
+- **`range`** — UTF-8 byte columns internally, converted to the client's encoding at the publish boundary (`util/positions.rs`); the CLI prints 1-based line/column from the same range.
+- **`tags`** — LSP `DiagnosticTag`s (REQ-CONV-12).
+- **`relatedInformation`** — cross-file locations (e.g. F20).
 
-- **`code`** — the stable `SQLA-<SEV><CLASS><NN>` identifier and its category, defined in [E15](E15-app-config.md). This is what you configure, suppress, and grep for.
-- **`severity`** — one of `Error`, `Warning`, `Info`, `Hint`. This is the *current* level (after any config override), distinct from the default severity letter baked into the code.
-- **`message`** — the human-readable sentence shown to the developer.
-- **`location`** — the file plus a tree-sitter byte range pinning the finding to its source span.
-- **advices** — an ordered list of structured detail (REQ-CONV-11).
-- **tags** — a bitflag set of metadata (REQ-CONV-12).
+No renderer re-detects or re-words a finding; the CLI reporters (`concise`, `full`, `json`, …) in [F14](../features/F14-cli-linter.md) and the editor quick-fixes in [F11](../features/F11-code-actions.md) all read the same diagnostic.
 
-The rule that makes this worth stating: **all renderers consume this one model.** The LSP server maps it to `lsp_types::Diagnostic`; the CLI's `concise`, `full`, `json`, and `github` reporters in [F14](../features/F14-cli-linter.md) each render it their own way; the editor quick-fixes in [F11](../features/F11-code-actions.md) read its code and tags to decide what to offer. None of them reformat a finding by hand — they all walk the same struct. That is why the output stays consistent across surfaces, and why parity is free.
+**REQ-CONV-11 — Help/note text lives in the surface that shows it.**
 
-**REQ-CONV-11 — Advices are an ordered list of structured items, never hand-formatted text.**
+Structured advices are not modelled. The one-line `message` is the diagnostic's whole content; the extra `help:` / `note:` lines of the CLI `full` reporter are produced by the CLI formatter (`cli/format.rs`) from the code, and fix previews come from the code-action edits ([F11](../features/F11-code-actions.md)). Renderers never re-detect a finding; they only decorate it for their surface.
 
-A finding often needs to say more than its one-line message — show the offending source, suggest a fix, explain a subtlety. It does this through **advices**: an ordered list the renderers walk in turn, each item a typed variant rather than a pre-baked string. There are four:
+**REQ-CONV-12 — Tags are LSP `DiagnosticTag`s; fixability is a CLI property.**
 
-- **`CodeFrame`** — a source excerpt with a caret span marking the exact characters. This is what produces the snippet block in the CLI's `full` output, and the rich related-information the LSP server attaches to a diagnostic.
-- **`Note`** — a plain explanatory remark, the `note:` line a reader sees beneath a finding.
-- **`Diff`** — a before/after pair showing the change a fix would make. This powers fix previews in both the editor and the CLI.
-- **`Suggestion`** — a recommended next step phrased for the developer.
-
-Because the items are typed, the renderer decides *how* to draw each one for its surface — a `CodeFrame` becomes ANSI carets in the terminal but a related-information span in the editor. Renderers walk advices; they never hand-format.
-
-> **Note:** Biome builds its `CodeFrame` spans from a rowan CST. We don't need that — tree-sitter already gives us byte ranges, so a `CodeFrame` is just a byte span into the source file plus the caret range within it.
-
-**REQ-CONV-12 — Tags are a bitflag set: `Fixable`, `Deprecated`, `Unnecessary`.**
-
-Some metadata about a finding isn't severity and isn't a message — it's a property the editor renders specially. We carry these as **tags**, a small bitflag set so a finding can hold several at once:
-
-- **`Fixable`** — a quick-fix exists for this finding. The CLI's summary counts these (`[*] N fixable`), and the editor shows the lightbulb.
-- **`Deprecated`** — maps to LSP `DiagnosticTag::Deprecated`, which editors render struck through. The [F02](../features/F02-best-practice-lints.md) modernization lints set this — flagging a legacy `backref` or `declarative_base()` marks the deprecated construct.
-- **`Unnecessary`** — maps to LSP `DiagnosticTag::Unnecessary`, which editors render greyed out, for code that is redundant rather than wrong.
-
-The mapping to `lsp_types::DiagnosticTag` is direct, so the editor gets the strike-through and grey-out for free off the same flags the CLI reads.
+- **`Deprecated`** — `DiagnosticTag::Deprecated`, set by the [F02](../features/F02-best-practice-lints.md) modernization lints (legacy `backref`, `declarative_base()`); editors strike the construct through.
+- **`Unnecessary`** — `DiagnosticTag::Unnecessary` for redundant code, rendered greyed out.
+- **Fixable** — not a tag. The CLI computes it from `FixKind` (REQ-CONV-13) for the `[*] N fixable` summary; the editor shows the lightbulb because a code action exists.
 
 **REQ-CONV-13 — `FixKind` is `Safe`, `Unsafe`, or `None`, and governs what `--fix` may touch unasked.**
 
@@ -149,7 +134,7 @@ When a finding can be repaired, *how trustworthy* that repair is matters as much
 
 The governing principle is the dividing line: **Safe means one right answer with no schema or runtime change; Unsafe means a schema change, a behavior change, or a guess.** This is the constitution's "never guess" (P4) applied to fixes.
 
-Two features lean on this enum. [F11](../features/F11-code-actions.md) tags each code action with its `FixKind`, so the editor can present safe fixes prominently and gate the risky ones. [F14](../features/F14-cli-linter.md)'s `check --fix` applies only `Safe` fixes by default; the `Unsafe` ones are skipped and still reported, applied only when you pass `--unsafe`. The same finding, the same `FixKind`, the same decision in both front-ends.
+`FixKind` is computed by `code_action::fix_kind_for_code` (it is not stored in the code registry). Two features lean on this enum. [F11](../features/F11-code-actions.md) tags each code action with its `FixKind`, so the editor can present safe fixes prominently and gate the risky ones. [F14](../features/F14-cli-linter.md)'s `check --fix` applies only `Safe` fixes by default; the `Unsafe` ones are skipped and still reported, applied only when you pass `--unsafe`. The same finding, the same `FixKind`, the same decision in both front-ends.
 
 ## 6. Examples & Use Cases
 
@@ -198,9 +183,9 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CONV-NN` maps to
 | Logs land on stderr/`log_file`; stdout carries only JSON-RPC | integration | REQ-CONV-05 |
 | `cargo fmt --check` and `cargo clippy -D warnings` pass in CI | CI gate | REQ-CONV-06 |
 | A feature module imports no other feature module (verified by review / module-graph check) | static / review | REQ-CONV-07, REQ-CONV-08, REQ-CONV-09 |
-| One `Diagnostic` renders to LSP, `concise`, `full`, `json`, and `github` with identical code/severity/message | unit | REQ-CONV-10 |
-| A finding with `CodeFrame`/`Note`/`Diff`/`Suggestion` advices renders each item per surface | unit | REQ-CONV-11 |
-| `Deprecated`/`Unnecessary` tags map to the matching `lsp_types::DiagnosticTag`; `Fixable` counts in the CLI summary | unit | REQ-CONV-12 |
+| One LSP `Diagnostic` yields a CLI `Finding` with identical code/severity/message/range (CLI/server parity) | unit / parity | REQ-CONV-10 |
+| The CLI `full` reporter renders `help:`/`note:` from the formatter, not from the diagnostic | unit (snapshot) | REQ-CONV-11 |
+| `Deprecated`/`Unnecessary` are `DiagnosticTag`s on the published diagnostic; fixable findings count in the CLI summary | unit | REQ-CONV-12 |
 | `check --fix` applies only `Safe` fixes; `Unsafe` skipped without `--unsafe` | integration | REQ-CONV-13 |
 
 ### 9.3 Requirement coverage
@@ -213,12 +198,12 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CONV-NN` maps to
 | REQ-CONV-04 | handler-never-panics test |
 | REQ-CONV-05 | logging-destination test |
 | REQ-CONV-06 | `fmt`/`clippy` CI gate |
-| REQ-CONV-07 | pure-function / module-graph check |
+| REQ-CONV-07 | pure-function / module-graph check (`scripts/check-feature-imports.sh` in `qa.yml`) |
 | REQ-CONV-08 | downward-dependency module-graph check |
-| REQ-CONV-09 | no-cross-feature-import check |
-| REQ-CONV-10 | one-model-many-renderers test |
-| REQ-CONV-11 | advices-rendering test |
-| REQ-CONV-12 | tag-mapping test |
+| REQ-CONV-09 | no-cross-feature-import check (`scripts/check-feature-imports.sh` in `qa.yml`) |
+| REQ-CONV-10 | CLI/server parity test |
+| REQ-CONV-11 | CLI `full` reporter snapshot |
+| REQ-CONV-12 | tag test on the published diagnostic |
 | REQ-CONV-13 | `--fix` safe-only / `--unsafe` test |
 
 ## 10. Cross-References
@@ -229,6 +214,7 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CONV-NN` maps to
 
 ## 11. Changelog
 
+- **2026-12-01** — §5.5 amended to the implemented design: the LSP `Diagnostic` (with `DiagnosticTag`s and related information) is the one model, the CLI `Finding` derives from it 1:1, help/note text lives in the CLI formatter, and `FixKind` comes from `code_action::fix_kind_for_code`; the `CodeFrame`/`Note`/`Diff`/`Suggestion` advice model and the `Fixable` tag are dropped (REQ-CONV-10/11/12). REQ-CONV-07/08/09 are enforced mechanically by `scripts/check-feature-imports.sh` in `qa.yml`.
 - **2026-06-18** — Approved.
 - **2026-06-18** — Added §5.5 "The diagnostic model" (REQ-CONV-10..13), adapted from Biome's `biome_diagnostics`: the `Diagnostic` shape (code, severity, message, location, advices, tags) as the single model every renderer consumes; structured advices (`CodeFrame`, `Note`, `Diff`, `Suggestion`) over tree-sitter byte ranges; the `Fixable`/`Deprecated`/`Unnecessary` tag bitflags and their LSP `DiagnosticTag` mapping; and the `FixKind` (`Safe`/`Unsafe`/`None`) enum with its governing principle and the F11/F14 `--fix` gate. Cross-links to F01/F02/F11/F14/E15/E17 added. Version 0.1 → 0.2.
 - **2026-06-17** — Initial draft: the error/resilience contract (partial-input degradation, `ERROR`-node tolerance, silence on the unresolvable, handlers never panic) promoted out of E01; the never-log-to-stdout rule; the `rustfmt` + `clippy -D warnings` gate; and the pure-function, downward-only, no-cross-feature-import layering rules.

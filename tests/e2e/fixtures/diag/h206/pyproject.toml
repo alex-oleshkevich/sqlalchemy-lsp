@@ -1,0 +1,5 @@
+[project]
+name = "h206-fixture"
+
+[tool.sqlalchemy-lsp]
+target_dialect = "mysql"

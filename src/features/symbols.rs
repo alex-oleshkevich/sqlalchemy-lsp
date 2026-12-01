@@ -79,6 +79,7 @@ pub fn provide_symbols(query: &str, state: &WorkspaceState) -> WorkspaceSymbolRe
             location,
             container_name: match &mf.down_revision {
                 DownRevision::Single(s) => Some(s.clone()),
+                DownRevision::Multiple(v) if !v.is_empty() => Some(v.join(", ")),
                 _ => None,
             },
         });
@@ -220,5 +221,34 @@ mod tests {
             panic!()
         };
         assert!(syms.is_empty());
+    }
+
+    #[test]
+    fn req_sym_01_container_is_parent_or_joined_parents() {
+        let state = WorkspaceState::new();
+        let mut single = migration("c1", None, rng(0, 0, 0, 2));
+        single.down_revision = DownRevision::Single("p1".to_string());
+        state.update_migration(&uri("file:///c1.py"), single);
+        let mut merge = migration("m1", None, rng(0, 0, 0, 2));
+        merge.down_revision = DownRevision::Multiple(vec!["p1".to_string(), "p2".to_string()]);
+        state.update_migration(&uri("file:///m1.py"), merge);
+        state.update_migration(
+            &uri("file:///root.py"),
+            migration("r0", None, rng(0, 0, 0, 2)),
+        );
+
+        let WorkspaceSymbolResponse::Flat(syms) = provide_symbols("", &state) else {
+            panic!()
+        };
+        let container = |needle: &str| {
+            syms.iter()
+                .find(|s| s.name.contains(needle))
+                .unwrap()
+                .container_name
+                .clone()
+        };
+        assert_eq!(container("c1"), Some("p1".to_string()));
+        assert_eq!(container("m1"), Some("p1, p2".to_string()));
+        assert_eq!(container("r0"), None);
     }
 }
