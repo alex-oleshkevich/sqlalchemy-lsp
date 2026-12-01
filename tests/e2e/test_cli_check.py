@@ -16,9 +16,9 @@ _PROJECT_ROOT = pathlib.Path(__file__).parent.parent.parent
 _SERVER_BIN = _PROJECT_ROOT / "target" / "debug" / "sqlalchemy-lsp"
 _DIAG_DIR = pathlib.Path(__file__).parent / "fixtures" / "diag"
 
-# Project-wide style lints that fire on every minimal per-code fixture (no
-# naming_convention, no __repr__); each fixture isolates a different code.
-_STYLE_IGNORE = ("--ignore", "SQLA-H107,SQLA-I506")
+# Project-wide style lint that fires on every minimal per-code fixture (no
+# naming_convention); each fixture isolates a different code.
+_STYLE_IGNORE = ("--ignore", "SQLA-H107")
 
 
 def check(fixture_dir: str, *extra_args: str) -> list[dict]:
@@ -366,3 +366,27 @@ def test_noqa_suppressed_models_absent():
     for f in findings:
         assert "SuppressedModel" not in f["message"]
         assert "AlsoSuppressed" not in f["message"]
+
+
+def test_noqa_bare_on_clean_line_not_reported_unused():
+    """A bare # noqa may target ruff/flake8, so it is never judged unused (SQLA-W901)."""
+    findings = check("noqa")
+    assert "SQLA-W901" not in codes(findings)
+
+
+def test_noqa_unused_sqla_code_reported(tmp_path):
+    """A # noqa: SQLA-... list that matched nothing still reports SQLA-W901."""
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "unused-noqa"\n')
+    (tmp_path / "model.py").write_text(
+        "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\n\n"
+        "class Base(DeclarativeBase):\n    pass\n\n\n"
+        "class Thing(Base):  # noqa: SQLA-W303\n"
+        '    __tablename__ = "things"\n'
+        "    id: Mapped[int] = mapped_column(primary_key=True)\n"
+    )
+    result = subprocess.run(
+        [str(_SERVER_BIN), "check", str(tmp_path), "--reporter", "json", *_STYLE_IGNORE],
+        capture_output=True,
+        text=True,
+    )
+    assert codes(json.loads(result.stdout)) == ["SQLA-W901"]

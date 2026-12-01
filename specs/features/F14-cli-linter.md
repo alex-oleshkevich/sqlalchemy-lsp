@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.3   ·   **Last updated:** 2026-12-01
+> **Version:** 0.4   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The command-line surface — one binary that serves the LSP, and runs the *same* diagnostics engine headless as a CI-friendly linter with ruff/mypy-style output, plus `stats` and `schema` reporting subcommands.
 >
@@ -120,7 +120,7 @@ Resolution is the [E15](../foundations/E15-app-config.md) engine, not a CLI copy
 
 **REQ-CLI-05 — `check` honors `# noqa` suppressions headlessly.**
 
-The CLI honors the same inline suppressions the server does ([E15](../foundations/E15-app-config.md)): `# noqa: SQLA-W303` silences one code on a line, bare `# noqa` silences every finding on the line, and `# noqa: file` silences the whole file. Markers are matched per exact file and line (never by path suffix), are case-insensitive (`# NOQA`), accept `#noqa`, and the code list ends at a trailing `#` (`# noqa: SQLA-W203  # reason`; `# noqa # because` is a bare `# noqa`). A suppression that matched nothing is itself reported as `SQLA-W901` unused-noqa, so dead ignores get cleaned up in CI just as in the editor. The `SQLA-` namespace means `# noqa: SQLA-W303` never touches a flake8/ruff `# noqa: E501` on the same line.
+The CLI honors the same inline suppressions the server does ([E15](../foundations/E15-app-config.md)): `# noqa: SQLA-W303` silences one code on a line, bare `# noqa` silences every finding on the line, and `# noqa: file` silences the whole file. Markers are matched per exact file and line (never by path suffix), are case-insensitive (`# NOQA`), accept `#noqa`, and the code list ends at a trailing `#` (`# noqa: SQLA-W203  # reason`; `# noqa # because` is a bare `# noqa`). A `# noqa: SQLA-…` list or `# noqa: file` that matched nothing is itself reported as `SQLA-W901` unused-noqa, so dead ignores get cleaned up in CI just as in the editor; a bare `# noqa` is never judged, because it may be silencing ruff/flake8, whose findings `check` cannot see ([E15 REQ-CFG-10](../foundations/E15-app-config.md)). The `SQLA-` namespace means `# noqa: SQLA-W303` never touches a flake8/ruff `# noqa: E501` on the same line.
 
 ### 5.4 `sqlalchemy-lsp check --fix` — apply the Safe fixes (and, on request, the Unsafe ones)
 
@@ -460,7 +460,7 @@ In CI, [F16](F16-release-ci.md) runs `sqlalchemy-lsp check --output-format githu
 - `--exit-zero` with findings → findings still print in full; only the exit code is forced to 0.
 - `NO_COLOR` set, or output piped to a non-TTY → color suppressed; the text is otherwise identical.
 - A machine format with zero findings → an empty but well-formed document (`[]`, no annotations, an empty JUnit suite), never the summary line.
-- A `# noqa` that matched nothing → reported as `SQLA-W901` unused-noqa, headlessly, just as in the editor (REQ-CLI-05).
+- A `# noqa: SQLA-…` or `# noqa: file` that matched nothing → reported as `SQLA-W901` unused-noqa, headlessly, just as in the editor; a bare `# noqa` on a clean line → nothing (REQ-CLI-05).
 - `--ignore SQLA-4xx` (a class token) → every relationship rule is dropped at once; specificity still lets a later `--select SQLA-W402` re-enable one ([E15 REQ-CFG-12](../foundations/E15-app-config.md)).
 - `--fix` over a file whose only fixes are Unsafe → nothing written; the summary reads `Fixed 0 problems; N remaining (M fixable with --unsafe).` to point the user at the other mode.
 - `--fix` over a file with no fixable findings at all → nothing written; the summary reads `Fixed 0 problems; N remaining.`.
@@ -545,7 +545,7 @@ Each scenario runs the real `sqlalchemy-lsp` binary as a subprocess and asserts 
 | E2E-04b | `check --fix --unsafe` over the same fixture | happy | The Unsafe edit is now written too; the re-run drops it; the exit code matches the plain `--fix` run; `--unsafe` without `--fix` exits 2. |
 | E2E-05 | `check --select`/`--ignore` over the broken fixture | happy | Only the selected codes (after `--ignore`) print; the CLI flags override config. |
 | E2E-05b | `check --ignore SQLA-4xx` over the broken fixture | happy | Every relationship-class finding is filtered out at once; other classes still print. |
-| E2E-06 | `check` over a fixture with a `# noqa: SQLA-W303` line | happy | The suppressed code is absent; a `# noqa` matching nothing reports `SQLA-W901`. |
+| E2E-06 | `check` over a fixture with a `# noqa: SQLA-W303` line | happy | The suppressed code is absent; a `# noqa: SQLA-…` matching nothing reports `SQLA-W901`; a bare `# noqa` on a clean line reports nothing. |
 | E2E-07 | `check --output-format github`/`junit`/`gitlab` over the broken fixture | error | Each emits its valid documented shape; no summary line. |
 | E2E-08 | `check --select SQLA-NOPE` (unknown code) | error | Exit 2 with the list of valid codes; nothing analyzed. |
 | E2E-09 | `check` vs. the server over one workspace | parity | The CLI's finding set (code, file, range) equals the server's published set — [REQ-TST-05](../foundations/E17-testing.md). |
@@ -564,7 +564,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 | AC-04 | A fixture with a Safe and an Unsafe fix | the user runs `check --fix` | the Safe edit is applied (byte-identical to the editor's), the Unsafe finding remains, and the result line points at `--fix --unsafe`. |
 | AC-04b | The same fixture | the user runs `check --fix --unsafe` | the Unsafe edit is applied too, the re-report drops it, and the exit code matches the plain `--fix` run. |
 | AC-05 | A broken fixture | the user runs `check --select`/`--ignore` (codes or a class token like `SQLA-4xx`) | only the in-scope codes print; the CLI flags override config. |
-| AC-06 | A fixture with a `# noqa: SQLA-…` line | the user runs `check` | the suppressed finding is absent and an unused suppression reports `SQLA-W901`. |
+| AC-06 | A fixture with a `# noqa: SQLA-…` line | the user runs `check` | the suppressed finding is absent and an unused `# noqa: SQLA-…` reports `SQLA-W901`. |
 | AC-07 | A filter naming an unknown code | the user runs `check --select SQLA-NOPE` | it exits 2 and lists the valid codes. |
 | AC-08 | One workspace | both `check` and the server analyze it | the two finding sets are identical (REQ-TST-05). |
 
@@ -597,6 +597,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.4: a bare `# noqa` is no longer reported as `SQLA-W901`; only `# noqa: SQLA-…` lists and `# noqa: file` are judged (REQ-CLI-05, [E15 REQ-CFG-10](../foundations/E15-app-config.md)).
 - **2026-12-01** — v0.3: `check` now loads `[tool.sqlalchemy-lsp]`/`sqlalchemy-lsp.toml` and layers `--select`/`--ignore` over it with specificity (REQ-CLI-04); root discovery stops at the nearest marker and never filters out an explicitly named path (REQ-CLI-02); `# noqa` matching is per exact file/line, case-insensitive, with `# noqa: file` and `SQLA-W901` (REQ-CLI-05); `--fix` merges edits per file, applies only quickfixes of reported findings, and counts only applied fixes (REQ-CLI-06); `stats` shares config/filtering with `check`, takes multiple paths and rejects unknown formats (REQ-CLI-11).
 - **2026-06-18** — Approved.
 - **2026-06-18** (v0.2) — Adapted two Biome patterns. Split `--fix` into **Safe** and **Unsafe** by the [E16](../foundations/E16-conventions.md) `FixKind` (classified per code in [F11](F11-code-actions.md)): `--fix` applies only Safe edits, `--fix --unsafe` adds the Unsafe ones; reworked the summary to ruff/mypy form — `[*] 2 fixable with the \`--fix\` option.` / `[*] 1 fixable with \`--fix --unsafe\`.` and `Fixed 2 problems; 3 remaining (1 fixable with --unsafe).` — and updated the §6.1/§6.3 mockups to match. Recast the nine output shapes as **reporters** (`--reporter`, alias `--output-format`) that all render from the one [E16](../foundations/E16-conventions.md) diagnostic model, with the `full` frame and `help:`/`note:` lines coming from `CodeFrame`/`Note` **advices** rather than hand-formatting; added an `advices` field and a `fix.applicability` (`FixKind`) field to the JSON shape. Taught `--select`/`--ignore` the [E15](../foundations/E15-app-config.md) **class tokens and presets** (`SQLA-3xx`, `all`/`recommended`/`none`). Extended Testing and E2E to cover `--fix` skipping Unsafe, `--fix --unsafe` applying them with unchanged exit codes, `--unsafe` without `--fix` erroring, and `--ignore SQLA-4xx` filtering a whole class. Cross-linked E16/E15/F11/E17.

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os  # noqa  # aimed at ruff's F401; no SQLA finding here, so never SQLA-W901
+
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 

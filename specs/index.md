@@ -84,6 +84,7 @@
 | [ADR-009](decisions/ADR-009-default-off-default-and-server-default.md) | `SQLA-W204` ships off by default (amends ADR-003) | 2026-09-21 | ✅ |
 | [ADR-010](decisions/ADR-010-default-off-lazy-select-scalar.md) | `SQLA-H414` ships off by default (amends ADR-003, ADR-009) | 2026-09-30 | ✅ |
 | [ADR-011](decisions/ADR-011-default-off-migration-history-consistency.md) | `SQLA-I705`/`I706` (static model↔migration-history checks) ship off by default; not drift detection (amends ADR-003, ADR-010) | 2026-12-01 | ✅ |
+| [ADR-012](decisions/ADR-012-default-off-missing-repr.md) | `SQLA-I506` (missing-repr) ships off by default; `SQLA-H107` stays on (amends ADR-003, ADR-011) | 2026-12-01 | ✅ |
 
 ## Deprecated
 
@@ -107,6 +108,7 @@ When you author or change a spec, update its row here in the same edit. When a s
 
 ## Changelog
 
+- **2026-12-01** — Three product decisions: `SQLA-I506` ships **off by default** ([ADR-012](decisions/ADR-012-default-off-missing-repr.md), eight off-by-default rules; F02, E15); a bare `# noqa` is no longer reported as `SQLA-W901` (E15 REQ-CFG-10, F01, F02, F14); `SQLA-H410` keeps two-model loops silent, rationale recorded (F01 REQ-DIAG-18).
 - **2026-12-01** — Eleven new capabilities specced (beads `sqlalchemy-lsp-njq.1`–`.11`). New specs: [F17](features/F17-alembic-navigation.md) (revision navigation, `op.*` hover, `op.*` references), [F18](features/F18-code-lens.md), [F19](features/F19-document-links.md), [F20](features/F20-model-migration-consistency.md) (`SQLA-I705`/`I706`, off by default, [ADR-011](decisions/ADR-011-default-off-migration-history-consistency.md)), [F21](features/F21-relationship-string-expressions.md). Amended: F03/F04/F05/F06/F07 (delegating REQs; REQ-RN-10 rename never rewrites migrations), F10 (`→ db:` and `→ Model` hints), F11 (`source.fixAll.sqlalchemy`, resolves OQ-CA-1), F12 (`showMigrationGraph`, scoped `showSchema`, resolves OQ-SCHEMA-1), F13 (`create_table` column extraction), F15 (capability set), E01 (REQ-ARCH-17 workspace pull diagnostics), E07/E30 (new facts, REQ-EXTRACT-12), E15 (seven off-by-default rules), E17/E29 (fixtures, workspace-pull journey). Code Lens and Document Links leave the roadmap's parked list.
 - **2026-09-30** — `SQLA-H414` (lazy-select-scalar) now ships **off by default** ([ADR-010](decisions/ADR-010-default-off-lazy-select-scalar.md)): the off-by-default set is now five rules. Propagated through `F02` and `E15`.
 - **2026-09-21** — `SQLA-W204` (default-and-server-default) now ships **off by default** ([ADR-009](decisions/ADR-009-default-off-default-and-server-default.md), amending ADR-003): the off-by-default set is now four rules (`H416`/`H602` as shaky heuristics, `I207`/`W204` as opt-in style). Propagated through `F02` (v0.5) and `E15` (v0.5).

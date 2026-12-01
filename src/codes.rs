@@ -22,7 +22,7 @@ pub struct CodeInfo {
         reason = "read by `default_severity`, which the rule catalog will use"
     )]
     pub severity: char,
-    /// `false` for the seven off-by-default rules (REQ-CFG-07).
+    /// `false` for the eight off-by-default rules (REQ-CFG-07).
     pub default_on: bool,
 }
 
@@ -117,7 +117,7 @@ pub const REGISTRY: &[CodeInfo] = &[
     on("SQLA-I503", "legacy-query-api", 'I'),
     on("SQLA-W504", "missing-mapped-annotation", 'W'),
     on("SQLA-I505", "import-alias", 'I'),
-    on("SQLA-I506", "missing-repr", 'I'),
+    off("SQLA-I506", "missing-repr", 'I'),
     // ORM extensions (6xx)
     on("SQLA-H601", "hybrid-without-expression", 'H'),
     off("SQLA-H602", "association-proxy-misconfigured", 'H'),
@@ -183,7 +183,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_off_is_exactly_the_seven_rules() {
+    fn default_off_is_exactly_the_eight_rules() {
         let mut off: Vec<&str> = default_off_codes().collect();
         off.sort_unstable();
         assert_eq!(
@@ -193,6 +193,7 @@ mod tests {
                 "SQLA-H416",
                 "SQLA-H602",
                 "SQLA-I207",
+                "SQLA-I506",
                 "SQLA-I705",
                 "SQLA-I706",
                 "SQLA-W204"

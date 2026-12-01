@@ -523,11 +523,13 @@ fn apply_noqa_to_diagnostics(diags: Vec<Diagnostic>, source: &str) -> Vec<Diagno
 }
 
 /// Remove diagnostics suppressed by `# noqa` comments in `source`, and report
-/// unused markers as `SQLA-W901` (REQ-CFG-10), itself subject to `diag_config`'s
-/// select/ignore/severity.
+/// unused `SQLA-` markers as `SQLA-W901` (REQ-CFG-10), itself subject to
+/// `diag_config`'s select/ignore/severity.
 ///
 /// - `# noqa: SQLA-W303` on the diagnostic's start line suppresses that code.
 /// - `# noqa` (bare) on the start line suppresses all `SQLA-*` codes on that line.
+///   It is shared with ruff/flake8, whose findings we cannot see, so it is
+///   never reported unused.
 /// - `# noqa: file` on any line in the file suppresses all `SQLA-*` findings.
 pub fn apply_noqa_with_config(
     diags: Vec<Diagnostic>,
@@ -572,7 +574,6 @@ pub fn apply_noqa_with_config(
         .enumerate()
         .map(|(idx, m)| (m.0, idx))
         .collect();
-    let mut hit = vec![false; markers.len()];
     let mut matched: Vec<Vec<String>> = vec![Vec::new(); markers.len()];
 
     let mut out: Vec<Diagnostic> = Vec::with_capacity(diags.len());
@@ -583,7 +584,6 @@ pub fn apply_noqa_with_config(
             continue;
         };
         if markers[idx].1.suppresses(code) {
-            hit[idx] = true;
             matched[idx].push(code.to_ascii_uppercase());
         } else {
             out.push(d);
@@ -592,25 +592,23 @@ pub fn apply_noqa_with_config(
 
     let mut unused = Vec::new();
     for (idx, (line_idx, marker, s, e)) in markers.iter().enumerate() {
-        let detail = match marker {
-            NoqaMarker::Bare if !hit[idx] => " (no SQLA findings on this line)".to_string(),
-            NoqaMarker::Codes(listed) => {
-                let dead: Vec<String> = listed
-                    .iter()
-                    .filter(|c| {
-                        c.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("SQLA-"))
-                            && !c.eq_ignore_ascii_case("SQLA-W901")
-                            && !matched[idx].contains(&c.to_ascii_uppercase())
-                    })
-                    .map(|c| c.to_ascii_uppercase())
-                    .collect();
-                if dead.is_empty() {
-                    continue;
-                }
-                format!(" (unused: {})", dead.join(", "))
-            }
-            _ => continue,
+        // Only SQLA code lists are judged: a bare marker may target another linter.
+        let NoqaMarker::Codes(listed) = marker else {
+            continue;
         };
+        let dead: Vec<String> = listed
+            .iter()
+            .filter(|c| {
+                c.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("SQLA-"))
+                    && !c.eq_ignore_ascii_case("SQLA-W901")
+                    && !matched[idx].contains(&c.to_ascii_uppercase())
+            })
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if dead.is_empty() {
+            continue;
+        }
+        let detail = format!(" (unused: {})", dead.join(", "));
         unused.push(unused_noqa(*line_idx, lines[*line_idx], *s, *e, &detail));
     }
     out.extend(filter_diagnostics(unused, diag_config));
@@ -1060,12 +1058,21 @@ mod tests {
     }
 
     #[test]
-    fn unused_bare_noqa_reports_w901_at_marker() {
-        let src = "x = 1  # noqa\n";
+    fn bare_noqa_is_never_reported_unused() {
+        // A bare marker may target ruff/flake8 findings we cannot see.
+        let out = apply_noqa_to_diagnostics(vec![], "x = 1  # noqa\n");
+        assert!(out.is_empty(), "{out:?}");
+        let out = apply_noqa_to_diagnostics(vec![diag_at("SQLA-W303", 1)], "x  # noqa\ny\n");
+        assert_eq!(codes_of(&out), ["SQLA-W303"]);
+    }
+
+    #[test]
+    fn unused_code_list_noqa_reports_w901_at_marker() {
+        let src = "x = 1  # noqa: SQLA-W303\n";
         let out = apply_noqa_to_diagnostics(vec![], src);
         assert_eq!(codes_of(&out), ["SQLA-W901"]);
         assert_eq!(out[0].range.start.character, 7);
-        assert_eq!(out[0].range.end.character, 13);
+        assert_eq!(out[0].range.end.character, 24);
     }
 
     #[test]
@@ -1106,7 +1113,7 @@ mod tests {
             ignore: s(&["SQLA-W901"]),
             ..Default::default()
         };
-        let out = apply_noqa_with_config(vec![], "x  # noqa\n", &cfg);
+        let out = apply_noqa_with_config(vec![], "x  # noqa: SQLA-W303\n", &cfg);
         assert!(out.is_empty());
     }
 
@@ -1117,6 +1124,7 @@ mod tests {
             "SQLA-H416",
             "SQLA-H602",
             "SQLA-I207",
+            "SQLA-I506",
             "SQLA-W204",
         ] {
             assert!(!is_enabled_by_default(code, &default_select()), "{code}");

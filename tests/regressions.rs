@@ -51,9 +51,9 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Project-wide style lints that fire on every minimal fixture (no `naming_convention`,
-/// no `__repr__`); they are not what these regressions guard against.
-const STYLE: &str = "SQLA-H107,SQLA-I506";
+/// Project-wide style lint that fires on every minimal fixture (no `naming_convention`);
+/// it is not what these regressions guard against.
+const STYLE: &str = "SQLA-H107";
 
 fn assert_clean(fixture: &str) {
     assert_clean_ignoring(fixture, STYLE);

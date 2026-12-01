@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-06-18
+> **Version:** 0.4   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The correctness core of the linter — the default-on diagnostics that flag a SQLAlchemy model that is structurally wrong: a missing or duplicate table name, a foreign key pointing nowhere, a relationship wired to the wrong counterpart. These are the findings ported from the legacy server, re-coded under the `SQLA-` scheme.
 >
@@ -407,6 +407,7 @@ class C(Base): ...; a: Mapped["A"] = relationship()   # ← SQLA-H410 on each ed
 ```
 
 - **Detectability:** a hint, because a cycle is not by itself a bug — it is a smell worth a glance. We deliberately exclude `back_populates` pairs so an ordinary bidirectional `User ↔ Post` link never trips it, and we require a length above two so a simple two-model loop is left alone. This is the one whole-file rule; it runs after the per-model pass over all models in the file.
+- **Why two-model loops stay silent (decided 2026-12-01).** A two-model loop without `back_populates` is one of two things, and neither is a *cycle* finding. Usually it is two independent links over two foreign keys — `Department.manager → Employee` and `Employee.department → Department` — an ordinary schema that a hint here would flag on every such pair. Otherwise it is one link declared twice without pairing; SQLAlchemy itself warns about that at mapper configuration ("relationship … will copy column … which conflicts with relationship(s) … consider if these relationships should be linked with back_populates"), and the useful message is "pair these", not "circular relationship". No other F01/F02 rule covers that unpaired case (`SQLA-W402`/`W403` judge only a `back_populates` that is present), so if it is ever flagged statically it gets its own rule with that message, not a widened `SQLA-H410`.
 
 ### 5.5 Severity, configuration, and suppression
 
@@ -418,7 +419,7 @@ The `<SEV>` letter in each code is the *default* severity, not a fixed one. A pr
 
 **REQ-DIAG-20 — Each finding is suppressible by `# noqa`.**
 
-Any F01 finding is silenced inline with `# noqa: SQLA-<code>` on its line, a bare `# noqa` for all SQLA findings on that line, or `# noqa: file` for the whole file ([E15 REQ-CFG-09](../foundations/E15-app-config.md)). Because the codes carry the `SQLA-` namespace, a suppression never collides with a co-resident flake8/ruff `# noqa: E501`. A suppression that matches no finding is itself reported as `SQLA-W901` ([E15 REQ-CFG-10](../foundations/E15-app-config.md)). The CLI ([F14](F14-cli-linter.md)) honors the identical markers, so the editor and CI agree.
+Any F01 finding is silenced inline with `# noqa: SQLA-<code>` on its line, a bare `# noqa` for all SQLA findings on that line, or `# noqa: file` for the whole file ([E15 REQ-CFG-09](../foundations/E15-app-config.md)). Because the codes carry the `SQLA-` namespace, a suppression never collides with a co-resident flake8/ruff `# noqa: E501`. A `# noqa: SQLA-<code>` or `# noqa: file` that matches no finding is itself reported as `SQLA-W901`; a bare `# noqa` is never judged, since it may be silencing ruff/flake8 ([E15 REQ-CFG-10](../foundations/E15-app-config.md)). The CLI ([F14](F14-cli-linter.md)) honors the identical markers, so the editor and CI agree.
 
 ### 5.6 Engine, ordering, and parity
 
@@ -665,6 +666,7 @@ Performance budgets, observability, accessibility, permissions, and rollout are 
 - **OQ-DIAG-1** — `SQLA-W101` (missing-tablename) cannot distinguish a genuinely missing `__tablename__` from a *dynamic* one computed at class-definition time. The legacy server reported both. We keep that behavior and lean on the quick-fix and `# noqa` for the dynamic case; revisit if the false-positive rate proves annoying in practice.
 - **OQ-DIAG-2** — `SQLA-H406`'s naming-convention heuristic (`{rel_name}_id`, `{target}_id`) is a port of the legacy logic and may miss FKs expressed via `primaryjoin`. Because it is a hint, the cost of a miss is low; a future revision could read `primaryjoin` to tighten it.
 - **Resolved** — F01 carries the *correctness* slice only; the broader nullable checks, the modernization rules, and the harder relationship heuristics live in [F02](F02-best-practice-lints.md) (per [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)). The Alembic rules live in [F13](F13-alembic-support.md).
+- **Resolved — `SQLA-H410` two-model loops stay silent.** Revisited 2026-12-01; the rule keeps its three-or-more-models threshold. Rationale in REQ-DIAG-18 (*Why two-model loops stay silent*).
 
 ## 16. Cross-References
 
@@ -673,6 +675,7 @@ Performance budgets, observability, accessibility, permissions, and rollout are 
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.4: Decided that `SQLA-H410` keeps excluding two-model loops and recorded why (REQ-DIAG-18, §15); no behavior change. Suppression text: a bare `# noqa` is no longer reported as `SQLA-W901` ([E15 REQ-CFG-10](../foundations/E15-app-config.md)).
 - **2026-12-01** — v0.3: Aligned the spec with the implementation and fixed false positives. E105/E302 match **database** column names (`name=` override), inherited columns included; E301 accepts Core `Table(...)` targets and schema-qualified FKs; E102 keys on `(declarative root, schema, table)`; W303 compares type *families* (SQL type first, else annotation), silent on unclassified types; W402 stays silent when the counterpart omits `back_populates`; H406 is silent when `primaryjoin` is set; W408 accepts `none`; H410 is deterministic (Tarjan, groups of three or more models) and names the cycle path; message texts and ranges for E302, W303, E401, W402, W403, W404, W405, H406, H407, H410 match §5.
 
 - **2026-06-18** — Approved.

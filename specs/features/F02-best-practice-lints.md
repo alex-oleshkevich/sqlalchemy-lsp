@@ -2,9 +2,9 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.6   ·   **Last updated:** 2026-09-30
+> **Version:** 0.8   ·   **Last updated:** 2026-12-01
 >
-> **Purpose:** The configurable best-practice lint set — the rules that flag SQLAlchemy code that *works* but invites a bug, a deprecation, or a maintenance headache. Every rule ships on by default except three: two of the hardest heuristics, and one opt-in style rule.
+> **Purpose:** The configurable best-practice lint set — the rules that flag SQLAlchemy code that *works* but invites a bug, a deprecation, or a maintenance headache. Every rule ships on by default except six: two of the hardest heuristics, three opt-in style rules, and one loading-strategy rule whose advice depends on query sites it cannot see.
 >
 > **Depends on:** [constitution](../constitution.md), [E07-data-model](../foundations/E07-data-model.md), [E30-extraction-and-indexing](../foundations/E30-extraction-and-indexing.md), [E16-conventions](../foundations/E16-conventions.md), [E15-app-config](../foundations/E15-app-config.md)   ·   **Related:** [F01-orm-correctness-diagnostics](F01-orm-correctness-diagnostics.md), [F11-code-actions](F11-code-actions.md), [E17-testing](../foundations/E17-testing.md), [E29-e2e-testing](../foundations/E29-e2e-testing.md)
 
@@ -22,7 +22,7 @@ This spec covers:
 
 - The 27 best-practice lint rules, grouped by diagnostic class (structure, columns, foreign keys, relationships, modernization, ORM extensions).
 - For each rule: its `SQLA-` code, default severity, default on/off state, what triggers it, the message it emits, an example, and detectability notes.
-- The default-on-except-three policy and how each rule is configured or suppressed.
+- The default-on-except-six policy and how each rule is configured or suppressed.
 - The test plan and end-to-end journeys that prove every rule fires exactly where it should.
 
 ## 2. Non-Goals / Out of Scope
@@ -40,7 +40,7 @@ The legacy SQLAlchemy LSP shipped a solid *correctness* core but stopped there. 
 
 Each rule earns its place by catching a real, recurring mistake. A `default=[]` shared across every row. A `relationship` with two candidate foreign keys and no `foreign_keys=` to disambiguate. A `Column(String)` with no length on a dialect that requires one. None of these is a syntax error; all of them are bugs waiting for the right input.
 
-> **Why default-on, with five exceptions.** [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md) decided that best-practice lints are most useful when they're *on* — a lint you have to discover and enable is a lint nobody runs. So every rule defaults on, and you turn off the ones your team has decided against. There are five exceptions, off for three different reasons. Two are the hardest heuristics: `SQLA-H416` and `SQLA-H602` false-positive too readily to inflict on every project, so they ship off and you opt in. The other two, `SQLA-I207` and `SQLA-W204`, are detected exactly — but each is an opt-in style opinion that would fire on a pattern teams may use deliberately, so they ship off as noise, not because the detection is shaky ([ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md), [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md)). The fifth, `SQLA-H414`, gives advice that depends on how a project loads data — per-query `options()`, async-only access — which a relationship definition cannot reveal, so it ships off too ([ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md)). The policy and its rationale live in [E15 REQ-CFG-07](../foundations/E15-app-config.md#55-the-diagnostic-code-scheme), [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md), [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md), and [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md).
+> **Why default-on, with six exceptions.** [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md) decided that best-practice lints are most useful when they're *on* — a lint you have to discover and enable is a lint nobody runs. So every rule defaults on, and you turn off the ones your team has decided against. There are six exceptions, off for three different reasons. Two are the hardest heuristics: `SQLA-H416` and `SQLA-H602` false-positive too readily to inflict on every project, so they ship off and you opt in. Three more, `SQLA-I207`, `SQLA-I506`, and `SQLA-W204`, are detected exactly — but each is an opt-in style opinion that would fire on a pattern teams may use deliberately (or, for `SQLA-I506`, on nearly every model of a typical project), so they ship off as noise, not because the detection is shaky ([ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md), [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md), [ADR-012](../decisions/ADR-012-default-off-missing-repr.md)). The sixth, `SQLA-H414`, gives advice that depends on how a project loads data — per-query `options()`, async-only access — which a relationship definition cannot reveal, so it ships off too ([ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md)). The policy and its rationale live in [E15 REQ-CFG-07](../foundations/E15-app-config.md#55-the-diagnostic-code-scheme), [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md), [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md), [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md), and [ADR-012](../decisions/ADR-012-default-off-missing-repr.md).
 
 ## 4. Concepts & Definitions
 
@@ -58,13 +58,13 @@ This is the rule catalog. Each rule is a load-bearing requirement (`REQ-LINT-NN`
 
 Two conventions run throughout. Every rule is **suppressible** with `# noqa: SQLA-<code>` and **configurable** in [E15](../foundations/E15-app-config.md) — stated once here, not repeated per rule. And every rule fires only on the *resolved* facts from [E07](../foundations/E07-data-model.md)/[E30](../foundations/E30-extraction-and-indexing.md): when a fact is `Unknown` or a reference is unresolvable, the rule stays silent rather than guessing (constitution P4).
 
-### 5.1 The default-on-except-four policy
+### 5.1 The default-on-except-six policy
 
-Before the rules, the policy that frames them. Every rule below defaults **on** — it fires unless you turn it off — except five: `SQLA-H414` (lazy-select-scalar), `SQLA-H416` (viewonly-write), `SQLA-H602` (association-proxy-misconfigured), `SQLA-I207` (missing-column-comment), and `SQLA-W204` (default-and-server-default), which default **off** and must be named in `diagnostics.select` to enable.
+Before the rules, the policy that frames them. Every rule below defaults **on** — it fires unless you turn it off — except six: `SQLA-H414` (lazy-select-scalar), `SQLA-H416` (viewonly-write), `SQLA-H602` (association-proxy-misconfigured), `SQLA-I207` (missing-column-comment), `SQLA-I506` (missing-repr), and `SQLA-W204` (default-and-server-default), which default **off** and must be named in `diagnostics.select` to enable.
 
-**REQ-LINT-01 — Every F02 rule defaults on except `SQLA-H414`, `SQLA-H416`, `SQLA-H602`, `SQLA-I207`, and `SQLA-W204`.**
+**REQ-LINT-01 — Every F02 rule defaults on except `SQLA-H414`, `SQLA-H416`, `SQLA-H602`, `SQLA-I207`, `SQLA-I506`, and `SQLA-W204`.**
 
-The server enables 22 of the 27 F02 rules out of the box, so a project with no config still gets the bulk of the best-practice review. Five ship off, for three distinct reasons. `SQLA-H416` and `SQLA-H602` are the hardest heuristics — they read intent the syntax tree only hints at, so they false-positive often enough to annoy ([ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)). `SQLA-I207` and `SQLA-W204` are detected exactly, but each fires on a pattern a team may adopt deliberately — documenting every column, or setting both a Python-side and server-side default — making them noise unless a team opts in ([ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md), [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md)). `SQLA-H414` advises on loading strategy, which depends on query sites the rule cannot see ([ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md)). All five ship off and you opt in.
+The server enables 21 of the 27 F02 rules out of the box, so a project with no config still gets the bulk of the best-practice review. Six ship off, for three distinct reasons. `SQLA-H416` and `SQLA-H602` are the hardest heuristics — they read intent the syntax tree only hints at, so they false-positive often enough to annoy ([ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)). `SQLA-I207`, `SQLA-I506`, and `SQLA-W204` are detected exactly, but each fires on a pattern a team may adopt deliberately — documenting every column, writing a `__repr__` on every model, or setting both a Python-side and server-side default — making them noise unless a team opts in ([ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md), [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md), [ADR-012](../decisions/ADR-012-default-off-missing-repr.md)). `SQLA-H414` advises on loading strategy, which depends on query sites the rule cannot see ([ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md)). All six ship off and you opt in.
 
 To turn a default-on rule off, name it in `diagnostics.ignore`. To turn an off-by-default rule on, name it in `diagnostics.select`. To re-level any rule, set `diagnostics.severity` — the code stays stable. The resolution order and these keys are owned by [E15 REQ-CFG-07](../foundations/E15-app-config.md#55-the-diagnostic-code-scheme) and [REQ-CFG-08](../foundations/E15-app-config.md#55-the-diagnostic-code-scheme).
 
@@ -128,7 +128,7 @@ These three rules sit alongside the F01 structure diagnostics (`SQLA-W101` missi
 
 **REQ-LINT-04 — `SQLA-H107` no-naming-convention.**
 
-- **Default:** hint · **on**.
+- **Default:** hint · **on**. Reviewed with `SQLA-I506` and kept on: it fires once per base, not once per model, and a convention has a real migration payoff ([ADR-012](../decisions/ADR-012-default-off-missing-repr.md)).
 - **Triggers when** the project's *resolved* declarative base sets no `naming_convention` on its `MetaData`. Without a convention, every implicit index and constraint gets a backend-assigned name, which makes migrations brittle and cross-dialect behavior inconsistent.
 - **Message:** `declarative base sets no naming_convention; constraints will get unpredictable database-assigned names`.
 - **Example.** The rule reads the base resolved by [E30](../foundations/E30-extraction-and-indexing.md), not the literal `DeclarativeBase`:
@@ -507,9 +507,9 @@ Three of these rules flag code that is *on its way out* of SQLAlchemy, not merel
 
 - **Detectability:** high. It reads the module's import statements for a `sqlalchemy` import aliased to anything other than `sa`. F11 offers a quick-fix that renames the alias and every use of it in the file.
 
-**REQ-LINT-24 — `SQLA-I506` missing-repr.**
+**REQ-LINT-24 — `SQLA-I506` missing-repr *(default OFF)*.**
 
-- **Default:** info · **on**.
+- **Default:** info · **off** ([ADR-012](../decisions/ADR-012-default-off-missing-repr.md)).
 - **Triggers when** a model defines no `__repr__` and doesn't inherit one from a mixin or `MappedAsDataclass`. A model with no `__repr__` prints as an opaque `<User object at 0x...>` in logs and debuggers, which slows debugging.
 - **Message:** `model \`User\` has no __repr__; add one for readable logs and debugging`.
 - **Example.**
@@ -527,6 +527,7 @@ Three of these rules flag code that is *on its way out* of SQLAlchemy, not merel
   ```
 
 - **Detectability:** medium. It checks the model's body (and resolved bases/mixins) for a `__repr__` definition or a `MappedAsDataclass` base that generates one. The mixin/base case depends on [E30](../foundations/E30-extraction-and-indexing.md) base resolution. Info severity; no F11 quick-fix (the repr fields are the user's call).
+- **Off by default** because it fires on nearly every model of a typical project (131 of about 140 on one real codebase), a style opinion rather than a defect. Opt in with `diagnostics.select = ["SQLA-I506"]` when your team writes a `__repr__` on every model ([ADR-012](../decisions/ADR-012-default-off-missing-repr.md)).
 
 ### 5.7 ORM extensions (`SQLA-6xx`)
 
@@ -591,7 +592,7 @@ These three rules cover the SQLAlchemy extension constructs — hybrid propertie
 
 ## 6. Visualizations
 
-The 27 F02 rules at a glance, by class — their code, default severity, default state, and whether [F11](F11-code-actions.md) ships a quick-fix. Five rows are off by default. Two — `SQLA-H416` and `SQLA-H602` — are the hardest heuristics ([ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)); the other two, `SQLA-I207` and `SQLA-W204`, are off for noise/opinion rather than detectability, so their detectability columns stay `high` ([ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md), [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md)).
+The 27 F02 rules at a glance, by class — their code, default severity, default state, and whether [F11](F11-code-actions.md) ships a quick-fix. Six rows are off by default. Two — `SQLA-H416` and `SQLA-H602` — are the hardest heuristics ([ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)); three, `SQLA-I207`, `SQLA-I506`, and `SQLA-W204`, are off for noise/opinion rather than detectability, so their detectability columns are unchanged ([ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md), [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md), [ADR-012](../decisions/ADR-012-default-off-missing-repr.md)); `SQLA-H414` is off because its advice depends on query sites ([ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md)).
 
 | Code | Rule | Sev | Default | Quick-fix? | Detectability |
 |---|---|---|---|---|---|
@@ -617,7 +618,7 @@ The 27 F02 rules at a glance, by class — their code, default severity, default
 | `SQLA-I503` | legacy-query-api | I | on | — | medium |
 | `SQLA-W504` | missing-mapped-annotation | W | on | ✅ | high |
 | `SQLA-I505` | import-alias | I | on | ✅ | high |
-| `SQLA-I506` | missing-repr | I | on | — | medium |
+| `SQLA-I506` | missing-repr | I | **off** | — | medium |
 | `SQLA-H601` | hybrid-without-expression | H | on | — | heuristic |
 | `SQLA-H602` | association-proxy-misconfigured | H | **off** | — | hard heuristic |
 | `SQLA-H603` | validates-without-include-removes | H | on | — | heuristic |
@@ -653,12 +654,12 @@ Now `SQLA-H414`/`H415` stop firing entirely, and `SQLA-H205` reports at error se
 
 - **Unresolvable fact → silence.** Any rule whose trigger depends on a resolved type, base, or cross-file model stays silent when that fact is `Unknown` or unresolved — never a guess (constitution P4; [E07 §10](../foundations/E07-data-model.md#10-edge-cases--failure-modes)).
 - **Dialect unset → `SQLA-H206` silent.** With no `target_dialect`, the dialect-gated rule never fires, even on a bare `String()` ([E15 §9](../foundations/E15-app-config.md#9-edge-cases--failure-modes)).
-- **Off-by-default rule in `ignore` but never `select` → no-op.** Ignoring `SQLA-H416`/`SQLA-H602`/`SQLA-I207`/`SQLA-W204` while they're already off is harmless, not an error ([E15 §9](../foundations/E15-app-config.md#9-edge-cases--failure-modes)).
+- **Off-by-default rule in `ignore` but never `select` → no-op.** Ignoring `SQLA-H414`/`SQLA-H416`/`SQLA-H602`/`SQLA-I207`/`SQLA-I506`/`SQLA-W204` while they're already off is harmless, not an error ([E15 §9](../foundations/E15-app-config.md#9-edge-cases--failure-modes)).
 - **W413 vs F01's W404 overlap.** When `uselist=` *explicitly* contradicts the annotation, F01's `SQLA-W404` owns it; F02's `SQLA-W413` fires only on the softer annotation-should-be-a-collection case. The two never double-report the same site.
 - **H106 silenced by a naming convention.** When the resolved base sets a `naming_convention` that names the constraint shape, `SQLA-H106` (unnamed-constraint) stays silent — the convention names it automatically.
 - **Convention configured in Alembic `env.py` → `SQLA-H106`/`SQLA-H107` false-positive.** We read the `naming_convention` only from the resolved base's `MetaData` in code (v0.2; the config key was dropped). A project that sets its convention in `env.py` instead is not seen, so both rules may fire incorrectly. The escape hatch is to disable the rule (`diagnostics.ignore`) or `# noqa` it. Tracked as OQ-LINT-2 (§15).
 - **Partial / mid-keystroke file.** A class with `ERROR` nodes lints its well-formed columns and skips the broken one; no crash (constitution P3; [E16](../foundations/E16-conventions.md)).
-- **A `# noqa` that matched no F02 finding → `SQLA-W901`.** An unused suppression is itself reported ([E15 REQ-CFG-10](../foundations/E15-app-config.md#56-inline-suppression-with--noqa)).
+- **A `# noqa: SQLA-<code>` that matched no F02 finding → `SQLA-W901`.** An unused `SQLA-` suppression is itself reported; a bare `# noqa` is never judged, since it may be silencing ruff/flake8 ([E15 REQ-CFG-10](../foundations/E15-app-config.md#56-inline-suppression-with--noqa)).
 
 ## 11. Testing
 
@@ -676,7 +677,7 @@ Each row is one rule (or behavior) under test, asserting the exact `SQLA-` code 
 
 | Behavior / scenario | Type | Fixtures | Verifies |
 |---|---|---|---|
-| All 27 rules on by default; `SQLA-H416`/`H602`/`I207`/`W204` off | unit | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-LINT-01 |
+| All 27 rules on by default except `SQLA-H414`/`H416`/`H602`/`I207`/`I506`/`W204` | unit | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-LINT-01 |
 | Missing primary key fires `SQLA-W104` | unit | [missing-primary-key](../foundations/E17-testing.md#missing-primary-key) | REQ-LINT-02 |
 | Bare constraint with no convention fires `SQLA-H106` | unit | [unnamed-constraint](../foundations/E17-testing.md#unnamed-constraint) | REQ-LINT-03 |
 | Resolved base with no convention fires `SQLA-H107` once | unit | [no-naming-convention](../foundations/E17-testing.md#no-naming-convention) | REQ-LINT-04 |
@@ -717,7 +718,7 @@ Every load-bearing requirement maps to a test — this table is the proof.
 
 | Requirement | Covered by |
 |---|---|
-| REQ-LINT-01 | default-on-except-three policy test |
+| REQ-LINT-01 | default-on-except-six policy test (`codes::tests::default_off_is_exactly_the_eight_rules`) |
 | REQ-LINT-02 | `SQLA-W104` missing-primary-key test |
 | REQ-LINT-03 | `SQLA-H106` unnamed-constraint test |
 | REQ-LINT-04 | `SQLA-H107` no-naming-convention test |
@@ -759,8 +760,8 @@ Driven by `pytest-lsp` over stdio against the built binary, these journeys prove
 |---|---|---|---|
 | E2E-01 | Open `clean-blog` | happy | Zero F02 findings published |
 | E2E-02 | Open each default-on lint fixture | happy | Each publishes exactly its expected `SQLA-` code at the right range |
-| E2E-03 | Open the `SQLA-H414` / `SQLA-H416` / `SQLA-H602` / `SQLA-I207` / `SQLA-W204` fixtures with defaults | happy | No finding — all five ship off |
-| E2E-04 | Same four fixtures with the codes in `diagnostics.select` | happy | Each now publishes its code |
+| E2E-03 | Open the `SQLA-H414` / `SQLA-H416` / `SQLA-H602` / `SQLA-I207` / `SQLA-I506` / `SQLA-W204` fixtures with defaults | happy | No finding — all six ship off |
+| E2E-04 | Same six fixtures with the codes in `diagnostics.select` | happy | Each now publishes its code |
 | E2E-05 | Open the `SQLA-H206` fixture with no `target_dialect` | error | No finding — dialect-gated rule stays silent |
 | E2E-06 | Same fixture with `target_dialect = "mysql"` | happy | `SQLA-H206` published |
 | E2E-07 | A lint code listed in `diagnostics.ignore` | happy | That code no longer published; others unaffected |
@@ -786,7 +787,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 | AC-05 | The `unbounded-string` fixture and no `target_dialect` | the client opens it | `SQLA-H206` does not fire |
 | AC-06 | A lint code in `diagnostics.ignore` | the client opens its fixture | that finding is absent and unrelated findings remain |
 | AC-07 | A `# noqa: SQLA-<code>` on the triggering line | the client opens the file | that code is suppressed on that line only |
-| AC-08 | A `# noqa` that matches no finding | the client opens the file | `SQLA-W901 unused-noqa` is published |
+| AC-08 | A `# noqa: SQLA-…` that matches no finding | the client opens the file | `SQLA-W901 unused-noqa` is published (a bare `# noqa` is never judged) |
 | AC-09 | A broken lint fixture | `sqlalchemy-lsp check` runs and the server publishes for the same workspace | the two emit identical code, file, and range |
 | AC-10 | A `legacy-backref`, `legacy-declarative-base`, or `legacy-query-api` fixture | the client opens it | the published diagnostic carries the `Deprecated` tag so the editor strikes it through |
 
@@ -809,16 +810,17 @@ Accessibility (§13.2) is N/A — F02 is a pure-data diagnostics feature with no
 
 - **OQ-LINT-1** — `SQLA-H414`/`H415` (lazy-loading strategy) encode a performance *opinion*, not a fact. Should they ship at `info` rather than `hint`, or be grouped under a single toggle so a team can disable all loading-strategy hints at once? Deferred; the per-rule `ignore` already covers the common case.
 - **OQ-LINT-2** — `SQLA-H106`/`SQLA-H107` read the `naming_convention` only from the resolved base's `MetaData` in code (the config key was dropped in v0.2). A project that configures its convention in Alembic's `env.py` is not seen and gets a false positive. Should the extractor learn to read a convention from `env.py`, or is the `ignore`/`# noqa` escape hatch enough? Deferred — most 2.0 projects set the convention on the base.
-- **Resolved — default-on-except-four.** Whether best-practice lints default on was settled by [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md): on, except the two hardest heuristics `SQLA-H416` and `SQLA-H602`. [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md) later added `SQLA-I207`, and [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) added `SQLA-W204`, to the off-by-default set — both off for noise/opinion, not heuristic instability — making it four; [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md) then added `SQLA-H414` for advice that depends on query sites the rule cannot see, making it five.
+- **Resolved — default-on-except-six.** Whether best-practice lints default on was settled by [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md): on, except the two hardest heuristics `SQLA-H416` and `SQLA-H602`. [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md) later added `SQLA-I207`, and [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) added `SQLA-W204`, to the off-by-default set — both off for noise/opinion, not heuristic instability — making it four; [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md) then added `SQLA-H414` for advice that depends on query sites the rule cannot see, making it five; [ADR-012](../decisions/ADR-012-default-off-missing-repr.md) added `SQLA-I506` (fires on nearly every model; opt-in style rule) and kept `SQLA-H107` on, making it six.
 - **Resolved — F01/F02 split.** Correctness diagnostics (`SQLA-1xx`–`4xx` core) live in [F01](F01-orm-correctness-diagnostics.md); best-practice lints live here. The two never duplicate a code, and overlapping cases (W413 vs W404) have a clear owner (§10).
 
 ## 16. Cross-References
 
 - **Depends on:** [constitution](../constitution.md) — P4 (silence on unresolvable input) and P5 (companion to the Python LSP) govern when a lint may fire; [E07-data-model](../foundations/E07-data-model.md) — the `Column`/`Relationship`/`MappedType` facts every rule reads; [E30-extraction-and-indexing](../foundations/E30-extraction-and-indexing.md) — resolves the base + `MetaData` (`SQLA-H107`), `Annotated` columns, and forward refs the rules depend on; [E16-conventions](../foundations/E16-conventions.md) — the error/resilience contract a rule obeys; [E15-app-config](../foundations/E15-app-config.md) — the `select`/`ignore`/`severity` keys, `target_dialect` gating, and `# noqa` suppression that toggle every rule.
-- **Related:** [F01-orm-correctness-diagnostics](F01-orm-correctness-diagnostics.md) — the correctness core this spec sits beside and cross-references but never duplicates; [F11-code-actions](F11-code-actions.md) — the quick-fixes that repair the fixable lints (byte-identical to `check --fix`); [E17-testing](../foundations/E17-testing.md) — the per-code fixtures registry and the CLI/server parity rule; [E29-e2e-testing](../foundations/E29-e2e-testing.md) — the harness and shared protocol-conformance journeys; [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md) — the default-on-except-two decision, as amended by [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md) — `SQLA-I207` off by default for noise/opinion — and [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) — `SQLA-W204` off by default for the same reason.
+- **Related:** [F01-orm-correctness-diagnostics](F01-orm-correctness-diagnostics.md) — the correctness core this spec sits beside and cross-references but never duplicates; [F11-code-actions](F11-code-actions.md) — the quick-fixes that repair the fixable lints (byte-identical to `check --fix`); [E17-testing](../foundations/E17-testing.md) — the per-code fixtures registry and the CLI/server parity rule; [E29-e2e-testing](../foundations/E29-e2e-testing.md) — the harness and shared protocol-conformance journeys; [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md) — the default-on-except-two decision, as amended by [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md) — `SQLA-I207` off by default for noise/opinion — [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) — `SQLA-W204` off by default for the same reason — [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md) — `SQLA-H414` — and [ADR-012](../decisions/ADR-012-default-off-missing-repr.md) — `SQLA-I506`.
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.8: `SQLA-I506` (missing-repr) now ships off by default ([ADR-012](../decisions/ADR-012-default-off-missing-repr.md)); the F02 off-by-default set is now six rules, 21 of 27 on (§5.1, REQ-LINT-01, REQ-LINT-24, §6 catalog). `SQLA-H107` reviewed and kept on (REQ-LINT-04). A bare `# noqa` is no longer reported as `SQLA-W901` (§10, AC-08; [E15 REQ-CFG-10](../foundations/E15-app-config.md)).
 - **2026-12-01** — Implementation pass: added "Implementation status" (§5.1) documenting every rule's concrete trigger. `SQLA-W304`/`W411` honor `primaryjoin=`; `SQLA-H106` honors a base `naming_convention`; `SQLA-W203` suggests `dict`/`set` for those literals; `SQLA-H205` reads `DateTime(timezone=True)` and legacy `Column(DateTime)`; `SQLA-H107`, `H206`, `I207`, `W305`, `H412`, `H416`, `H601`, `H602`, `H603` are now implemented; `SQLA-H206` is gated on `mysql`/`mariadb`/`oracle`/`mssql`.
 - **2026-12-01** — v0.7: REQ-LINT-15 (`SQLA-W413`) trigger text narrowed to what the rule checks — a scalar annotation whose `back_populates` counterpart is a many-to-many collection — instead of every many-to-one.
 

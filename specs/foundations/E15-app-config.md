@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.7   ·   **Last updated:** 2026-12-01
+> **Version:** 0.9   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** Where the server's settings come from, how it finds your models and migrations when you say nothing, every config key it reads, the `SQLA-` diagnostic-code scheme, and how to silence a finding inline with `# noqa`.
 >
@@ -116,20 +116,20 @@ So `SQLA-W303` is the warning-by-default FK-type-mismatch rule in the foreign-ke
 
 The code never changes when you override a rule's severity. `SQLA-H205` stays `SQLA-H205` even after you bump it from a hint to a warning — the `H` records the *default*, not the current level. This is what lets you write `# noqa: SQLA-H205` and have it keep working regardless of how anyone re-levels the rule.
 
-**REQ-CFG-07 — Default-on policy and the seven off-by-default rules.**
+**REQ-CFG-07 — Default-on policy and the eight off-by-default rules.**
 
-Every rule defaults **on** except seven, recorded in [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md) and [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md), and [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md) (which amend [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)). The off-by-default set is `{SQLA-H414, SQLA-H416, SQLA-H602, SQLA-I207, SQLA-W204, SQLA-I705, SQLA-I706}`, and the seven are off for four distinct reasons:
+Every rule defaults **on** except eight, recorded in [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md), [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md), [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md), [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md), and [ADR-012](../decisions/ADR-012-default-off-missing-repr.md) (which amend [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)). The off-by-default set is `{SQLA-H414, SQLA-H416, SQLA-H602, SQLA-I207, SQLA-I506, SQLA-W204, SQLA-I705, SQLA-I706}`, and the eight are off for four distinct reasons:
 
 - `SQLA-H416` (viewonly-write) and `SQLA-H602` (association-proxy-misconfigured) are off because they're shaky heuristics that false-positive too readily. These two are the **preview** rules — the "preview" label means *unproven heuristic*, and applies only to them.
-- `SQLA-I207` (missing-column-comment) and `SQLA-W204` (default-and-server-default) are off because they're opt-in style opinions that fire on patterns teams may use deliberately, so leaving them on would drown you in noise — even though their detection is exact, not heuristic. They are opt-in style rules, not preview rules.
+- `SQLA-I207` (missing-column-comment), `SQLA-I506` (missing-repr), and `SQLA-W204` (default-and-server-default) are off because they're opt-in style opinions that fire on patterns teams may use deliberately, so leaving them on would drown you in noise — even though their detection is exact, not heuristic. They are opt-in style rules, not preview rules.
 - `SQLA-H414` (lazy-select-scalar) is off because its advice depends on how a project loads data (per-query `options()`, async-only access), which the relationship definition cannot reveal.
 - `SQLA-I705` (model-table-never-migrated) and `SQLA-I706` (model-column-never-migrated) are off because their premise — that the migration scripts are the whole truth about the schema — does not hold in every project (squashed, hand-written, or model-less histories); they are opt-in static analyses of migration *text* ([ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md), [F20](../features/F20-model-migration-consistency.md)), not drift detection.
 
-The `recommended` preset (the default for `diagnostics.select`, §5.8) turns on every rule *except* these seven. To enable one, name it explicitly in `diagnostics.select`, or opt into the whole catalog with the `all` preset.
+The `recommended` preset (the default for `diagnostics.select`, §5.8) turns on every rule *except* these eight. To enable one, name it explicitly in `diagnostics.select`, or opt into the whole catalog with the `all` preset.
 
 **REQ-CFG-08 — Resolution order: select, then ignore, then severity.**
 
-The server resolves the active rule set in a fixed order. It starts from `select` (default `["recommended"]`), subtracts `ignore`, then applies `severity` overrides to whatever survives. Within each step, a preset, a class token, and a specific code are resolved by specificity (§5.8). Concretely, a code is on when `select` names it at some specificity (specific code 3 > class token 2 > preset 1, `recommended` naming every code except the five off-by-default ones) and `ignore` does not name it at equal or higher specificity; an empty `select` behaves as `recommended`. `severity` is applied by the same function that applies `select`/`ignore` (`filter_diagnostics`), so the editor and the CLI re-level identically; a per-code entry beats a class entry, and values are `error`, `warning`/`warn`, `info`, `hint`. An unknown code, class token, or severity value found in a config file is logged once, at load time, as a warning. An unknown code or class token in `select` or `ignore` is detected the same way everywhere, but the two front-ends respond differently by design: the **LSP server logs a config warning and ignores the bad entry**, never dying — a typo must not silence the whole server mid-session. The **`check` CLI treats it as a fatal usage error (exit 2)** so a typo can't quietly disable a check in CI ([F14](../features/F14-cli-linter.md)). Both read this same resolved config; only the reaction to a bad entry differs.
+The server resolves the active rule set in a fixed order. It starts from `select` (default `["recommended"]`), subtracts `ignore`, then applies `severity` overrides to whatever survives. Within each step, a preset, a class token, and a specific code are resolved by specificity (§5.8). Concretely, a code is on when `select` names it at some specificity (specific code 3 > class token 2 > preset 1, `recommended` naming every code except the eight off-by-default ones) and `ignore` does not name it at equal or higher specificity; an empty `select` behaves as `recommended`. `severity` is applied by the same function that applies `select`/`ignore` (`filter_diagnostics`), so the editor and the CLI re-level identically; a per-code entry beats a class entry, and values are `error`, `warning`/`warn`, `info`, `hint`. An unknown code, class token, or severity value found in a config file is logged once, at load time, as a warning. An unknown code or class token in `select` or `ignore` is detected the same way everywhere, but the two front-ends respond differently by design: the **LSP server logs a config warning and ignores the bad entry**, never dying — a typo must not silence the whole server mid-session. The **`check` CLI treats it as a fatal usage error (exit 2)** so a typo can't quietly disable a check in CI ([F14](../features/F14-cli-linter.md)). Both read this same resolved config; only the reaction to a bad entry differs.
 
 ### 5.6 Inline suppression with `# noqa`
 
@@ -140,16 +140,16 @@ When a rule is right in general but wrong on one line, you silence it there with
 Three forms suppress findings:
 
 - `# noqa: SQLA-W303` — suppresses *only* that code on the line it sits on. List several comma-separated: `# noqa: SQLA-W303, SQLA-W402`.
-- `# noqa` (bare) — suppresses *all* SQLA findings on its line.
+- `# noqa` (bare) — suppresses *all* SQLA findings on its line. The same marker also silences ruff/flake8 on that line.
 - `# noqa: file` — placed anywhere in a file, suppresses all SQLA findings in the whole file.
 
 The marker grammar is shared by the server and the CLI: the keyword is case-insensitive (`# NOQA`), the space after `#` is optional (`#noqa`), the code list is comma- or space-separated and ends at a trailing `#` (`# noqa: SQLA-W203  # reason`), and `# noqa # because` is a bare `# noqa`. A marker only affects the findings on its own line of its own file.
 
 Because our codes carry the `SQLA-` namespace, `# noqa: SQLA-W303` targets only our diagnostic and leaves a co-resident `# noqa: E501` (flake8/ruff) untouched. The CLI ([F14](../features/F14-cli-linter.md)) honors the identical markers, so a suppression that quiets the editor also quiets CI.
 
-**REQ-CFG-10 — Report unused suppressions as `SQLA-W901`.**
+**REQ-CFG-10 — Report unused `SQLA-` suppressions as `SQLA-W901`.**
 
-A `# noqa` that matched no finding is itself reported as `SQLA-W901 unused-noqa`, so dead ignores get noticed and cleaned up. A bare `# noqa` on a clean line, or a `# noqa: SQLA-W303` on a line that never triggered `SQLA-W303`, both surface this meta-finding. The finding's range is the marker (`# noqa …`, without any trailing `# reason`). For a code list, the message names the listed `SQLA-` codes that matched nothing; codes from other namespaces (`E501`) are never judged. `# noqa: file` is unused when the file has no SQLA findings. `SQLA-W901` is subject to `select`/`ignore`/`severity` like any rule. A `# noqa` for a code that `ignore` already removed is reported unused, since the finding it targeted never existed. Like any rule, `SQLA-W901` can be disabled in config.
+A suppression that names our findings and matched none is itself reported as `SQLA-W901 unused-noqa`, so dead ignores get noticed and cleaned up. Two forms are judged: a `# noqa: SQLA-W303` on a line that never triggered `SQLA-W303`, and a `# noqa: file` in a file with no SQLA findings. The finding's range is the marker (`# noqa …`, without any trailing `# reason`). For a code list, the message names the listed `SQLA-` codes that matched nothing; codes from other namespaces (`E501`) are never judged. A **bare `# noqa` is never judged**: it is shared with ruff and flake8, and as a companion linter (constitution P5) the server cannot see their findings, so a bare marker on a line with no SQLA finding is most likely silencing another tool — reporting it would be a false positive (P4). Use ruff's `RUF100` to find dead bare markers. `# noqa: file` is ours alone (ruff spells its file-level form `# ruff: noqa`), so it stays judged. `SQLA-W901` is subject to `select`/`ignore`/`severity` like any rule. A `# noqa: SQLA-…` for a code that `ignore` already removed is reported unused, since the finding it targeted never existed. Like any rule, `SQLA-W901` can be disabled in config.
 
 ### 5.7 Watching and re-resolution
 
@@ -167,7 +167,7 @@ You rarely want to toggle rules one at a time. Because every code embeds a class
 
 `select`, `ignore`, and `severity` accept three kinds of target, from broadest to most specific:
 
-- A **preset** in `select` — one of `recommended`, `all`, or `none`. `recommended` (the default) turns on every rule except the seven off-by-default rules (REQ-CFG-07); `all` turns on the whole catalog including those seven; `none` starts from an empty set you then build up with explicit codes or class tokens.
+- A **preset** in `select` — one of `recommended`, `all`, or `none`. `recommended` (the default) turns on every rule except the eight off-by-default rules (REQ-CFG-07); `all` turns on the whole catalog including those eight; `none` starts from an empty set you then build up with explicit codes or class tokens.
 - A **class token** — the severity letter dropped and the rule number replaced with `xx`, e.g. `SQLA-3xx` means "all foreign-key rules" and `SQLA-7xx` means "all Alembic rules." A class token in `select` enables the group, in `ignore` disables it, and in `severity` re-levels every rule in it.
 - A **specific code** — a single rule like `SQLA-W303`, exactly as before.
 
@@ -222,7 +222,7 @@ Everything downstream is generated from this registry, never hand-maintained alo
 - The class-token and preset expansion of §5.8 reads the registry to know which codes a token covers and which are on by default.
 - The published docs are generated from it too.
 
-This is what keeps the default-on policy honest: the registry is where `SQLA-H414`, `SQLA-H416`, `SQLA-H602`, `SQLA-I207`, `SQLA-W204`, `SQLA-I705`, and `SQLA-I706` are marked as the seven **off-by-default** rules (REQ-CFG-07), so the `recommended` preset, the catalogs, and the docs all report the same seven without anyone keeping seven lists in sync.
+This is what keeps the default-on policy honest: the registry is where `SQLA-H414`, `SQLA-H416`, `SQLA-H602`, `SQLA-I207`, `SQLA-I506`, `SQLA-W204`, `SQLA-I705`, and `SQLA-I706` are marked as the eight **off-by-default** rules (REQ-CFG-07), so the `recommended` preset, the catalogs, and the docs all report the same eight without anyone keeping eight lists in sync.
 
 In code the registry is `codes::REGISTRY` (`src/codes.rs`): every code the server can emit — including F02 codes whose detection is not implemented yet and `SQLA-W901` — with its rule name, default severity letter, and default-on flag. The off-by-default set (`codes::default_off_codes`), token validation (`--select`/`--ignore`, config), and class-token validity all derive from it.
 
@@ -297,7 +297,8 @@ The resolved config the server holds in memory has this shape. It is the single 
 - Conflicting keys across the two files → the highest-precedence source wins *per key*, so `sqlalchemy-lsp.toml` can override one `pyproject.toml` key while inheriting the rest (§5.1).
 - An unknown code in `select`/`ignore` → in the **server**, a config warning, never a hard failure; the rest of the config still resolves. In the **CLI**, exit 2 (REQ-CFG-08; [F14](../features/F14-cli-linter.md)).
 - A `# noqa: SQLA-H205` on a line that has no such finding → reported as `SQLA-W901 unused-noqa` (REQ-CFG-10).
-- An off-by-default rule (`SQLA-H414`/`SQLA-H416`/`SQLA-H602`/`SQLA-I207`/`SQLA-W204`/`SQLA-I705`/`SQLA-I706`) named in `ignore` but never in `select` → stays off; ignoring an already-off rule is a no-op, not an error.
+- A bare `# noqa` on a line with no SQLA finding (e.g. silencing ruff's `E501`) → no `SQLA-W901`; bare markers are never judged (REQ-CFG-10).
+- An off-by-default rule (`SQLA-H414`/`SQLA-H416`/`SQLA-H602`/`SQLA-I207`/`SQLA-I506`/`SQLA-W204`/`SQLA-I705`/`SQLA-I706`) named in `ignore` but never in `select` → stays off; ignoring an already-off rule is a no-op, not an error.
 - `target_dialect` unset → dialect-sensitive rules like `SQLA-H206` stay silent rather than guessing a dialect (P4).
 - A class token and a specific code both target one rule (`select = ["SQLA-3xx"]`, `ignore = ["SQLA-W303"]`) → the specific code wins, so `SQLA-W303` stays off while the rest of `3xx` is on (REQ-CFG-12).
 - An unknown class token (`SQLA-8xx`, no such class) → handled like any unknown code: a server-side config warning, a CLI exit 2 (REQ-CFG-08, REQ-CFG-12).
@@ -317,7 +318,7 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CFG-NN` maps to 
 
 | Behavior / scenario | Type | Verifies |
 |---|---|---|
-| No config files → built-in defaults, all rules on except the seven off-by-default | unit | REQ-CFG-01, REQ-CFG-07 |
+| No config files → built-in defaults, all rules on except the eight off-by-default | unit | REQ-CFG-01, REQ-CFG-07 |
 | `sqlalchemy-lsp.toml` key overridden per-key by `pyproject.toml` | unit | REQ-CFG-01 |
 | `diagnostics.ignore` accumulates across both files; `severity` merges with higher source winning | unit | REQ-CFG-01 |
 | Empty `model_paths` → discovers `models/` and declarative-base files | unit | REQ-CFG-02 |
@@ -328,7 +329,7 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CFG-NN` maps to 
 | Resolution order select → ignore → severity; unknown code → config warning | unit | REQ-CFG-08 |
 | `# noqa: SQLA-W303`, bare `# noqa`, and `# noqa: file` each suppress the right scope | integration | REQ-CFG-09 |
 | `# noqa: SQLA-E501` (foreign namespace) does not suppress an SQLA finding | unit | REQ-CFG-09 |
-| Unused `# noqa` → `SQLA-W901` | integration | REQ-CFG-10 |
+| Unused `# noqa: SQLA-…` / `# noqa: file` → `SQLA-W901`; bare `# noqa` never judged | unit + integration | REQ-CFG-10 |
 | Editing a config file re-resolves and re-indexes | integration | REQ-CFG-11 |
 | Class token enables/disables a whole group; specific code overrides class overrides preset | unit | REQ-CFG-12 |
 | `recommended`/`all`/`none` presets resolve to the expected rule sets | unit | REQ-CFG-12 |
@@ -361,6 +362,7 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CFG-NN` maps to 
 
 ## 12. Changelog
 
+- **2026-12-01** — v0.9: a bare `# noqa` is no longer reported as `SQLA-W901`; only `# noqa: SQLA-…` code lists and `# noqa: file` are judged (REQ-CFG-10), because a bare marker is shared with ruff/flake8, whose findings this companion server cannot see. Per [ADR-012](../decisions/ADR-012-default-off-missing-repr.md), `SQLA-I506` (missing-repr) ships **off by default**: the off-by-default set is now eight rules (REQ-CFG-07, §5.8, §5.10).
 - **2026-12-01** — Per [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md), `SQLA-I705` (model-table-never-migrated) and `SQLA-I706` (model-column-never-migrated) ship **off by default** ([F20](../features/F20-model-migration-consistency.md)): the off-by-default set is now seven rules (REQ-CFG-07, REQ-CFG-14 registry, presets).
 - **2026-12-01** — v0.8: `model_paths` restricts and `alembic_path` replaces discovery in the LSP scan and watchers (REQ-CFG-02/03); the `lsp` subcommand applies `log_level`/`log_file` after each config load (§5.4). Bead `sqlalchemy-lsp-ild.10`.
 - **2026-12-01** — v0.7: documented and implemented behavior the code lacked — explicit `select` replaces across config layers (§5.1); the `# noqa` grammar and `SQLA-W901` details (§5.6); select/ignore/severity resolution by specificity applied in `filter_diagnostics` (§5.5); `overrides` semantics and the LSP path-less limitation (§5.9); the registry in `src/codes.rs` (§5.10). The CLI now loads this config, including `log_level`/`log_file`.
