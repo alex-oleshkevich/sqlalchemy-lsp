@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.6   ·   **Last updated:** 2026-09-30
+> **Version:** 0.7   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** Where the server's settings come from, how it finds your models and migrations when you say nothing, every config key it reads, the `SQLA-` diagnostic-code scheme, and how to silence a finding inline with `# noqa`.
 >
@@ -59,7 +59,7 @@ Settings resolve from these sources, highest precedence first:
 2. `sqlalchemy-lsp.toml` → root-level keys — a dedicated file when you'd rather keep LSP config out of `pyproject.toml`.
 3. Built-in defaults — under everything.
 
-Precedence is **per key, not per file**. A `pyproject.toml` may set `target_dialect` while leaving `model_paths` to `sqlalchemy-lsp.toml`, and both win for the keys they set. List-valued keys like `diagnostics.ignore` accumulate across sources; map-valued keys like `diagnostics.severity` merge, with the higher-precedence source winning per entry.
+Precedence is **per key, not per file**. A `pyproject.toml` may set `target_dialect` while leaving `model_paths` to `sqlalchemy-lsp.toml`, and both win for the keys they set. An explicit `diagnostics.select` in a higher source *replaces* the lower source's `select` (a layer that omits `select` leaves it alone), so `select = ["recommended"]` in one file overrides `select = ["all"]` in the other. List-valued keys like `diagnostics.ignore` and `overrides` accumulate across sources; map-valued keys like `diagnostics.severity` merge, with the higher-precedence source winning per entry.
 
 ### 5.2 Model-package discovery
 
@@ -95,6 +95,8 @@ These are every setting the server reads, with its type, default, and what it do
 | `log_level` | `string` | `null` | `error` … `trace`; controls `tracing` verbosity. |
 | `log_file` | `string` | `null` (stderr) | Optional log-file path; logs never go to stdout ([E16](E16-conventions.md)). |
 
+`log_level` and `log_file` are honored by the CLI subcommands (`check`, `stats`, `schema`): at startup the config is read from the workspace root, `RUST_LOG` wins over `log_level` (default `warn`), and a relative `log_file` is resolved against the root. The `lsp` subcommand sets up logging before any workspace is known and does not yet re-read these keys at runtime.
+
 ### 5.5 The diagnostic-code scheme
 
 Every finding the server emits carries a stable `SQLA-`-namespaced code, so it can be configured, suppressed, and grepped without colliding with other linters.
@@ -126,7 +128,7 @@ The `recommended` preset (the default for `diagnostics.select`, §5.8) turns on 
 
 **REQ-CFG-08 — Resolution order: select, then ignore, then severity.**
 
-The server resolves the active rule set in a fixed order. It starts from `select` (default `["recommended"]`), subtracts `ignore`, then applies `severity` overrides to whatever survives. Within each step, a preset, a class token, and a specific code are resolved by specificity (§5.8). An unknown code or class token in `select` or `ignore` is detected the same way everywhere, but the two front-ends respond differently by design: the **LSP server logs a config warning and ignores the bad entry**, never dying — a typo must not silence the whole server mid-session. The **`check` CLI treats it as a fatal usage error (exit 2)** so a typo can't quietly disable a check in CI ([F14](../features/F14-cli-linter.md)). Both read this same resolved config; only the reaction to a bad entry differs.
+The server resolves the active rule set in a fixed order. It starts from `select` (default `["recommended"]`), subtracts `ignore`, then applies `severity` overrides to whatever survives. Within each step, a preset, a class token, and a specific code are resolved by specificity (§5.8). Concretely, a code is on when `select` names it at some specificity (specific code 3 > class token 2 > preset 1, `recommended` naming every code except the five off-by-default ones) and `ignore` does not name it at equal or higher specificity; an empty `select` behaves as `recommended`. `severity` is applied by the same function that applies `select`/`ignore` (`filter_diagnostics`), so the editor and the CLI re-level identically; a per-code entry beats a class entry, and values are `error`, `warning`/`warn`, `info`, `hint`. An unknown code, class token, or severity value found in a config file is logged once, at load time, as a warning. An unknown code or class token in `select` or `ignore` is detected the same way everywhere, but the two front-ends respond differently by design: the **LSP server logs a config warning and ignores the bad entry**, never dying — a typo must not silence the whole server mid-session. The **`check` CLI treats it as a fatal usage error (exit 2)** so a typo can't quietly disable a check in CI ([F14](../features/F14-cli-linter.md)). Both read this same resolved config; only the reaction to a bad entry differs.
 
 ### 5.6 Inline suppression with `# noqa`
 
@@ -140,11 +142,13 @@ Three forms suppress findings:
 - `# noqa` (bare) — suppresses *all* SQLA findings on its line.
 - `# noqa: file` — placed anywhere in a file, suppresses all SQLA findings in the whole file.
 
+The marker grammar is shared by the server and the CLI: the keyword is case-insensitive (`# NOQA`), the space after `#` is optional (`#noqa`), the code list is comma- or space-separated and ends at a trailing `#` (`# noqa: SQLA-W203  # reason`), and `# noqa # because` is a bare `# noqa`. A marker only affects the findings on its own line of its own file.
+
 Because our codes carry the `SQLA-` namespace, `# noqa: SQLA-W303` targets only our diagnostic and leaves a co-resident `# noqa: E501` (flake8/ruff) untouched. The CLI ([F14](../features/F14-cli-linter.md)) honors the identical markers, so a suppression that quiets the editor also quiets CI.
 
 **REQ-CFG-10 — Report unused suppressions as `SQLA-W901`.**
 
-A `# noqa` that matched no finding is itself reported as `SQLA-W901 unused-noqa`, so dead ignores get noticed and cleaned up. A bare `# noqa` on a clean line, or a `# noqa: SQLA-W303` on a line that never triggered `SQLA-W303`, both surface this meta-finding. Like any rule, `SQLA-W901` can be disabled in config.
+A `# noqa` that matched no finding is itself reported as `SQLA-W901 unused-noqa`, so dead ignores get noticed and cleaned up. A bare `# noqa` on a clean line, or a `# noqa: SQLA-W303` on a line that never triggered `SQLA-W303`, both surface this meta-finding. The finding's range is the marker (`# noqa …`, without any trailing `# reason`). For a code list, the message names the listed `SQLA-` codes that matched nothing; codes from other namespaces (`E501`) are never judged. `# noqa: file` is unused when the file has no SQLA findings. `SQLA-W901` is subject to `select`/`ignore`/`severity` like any rule. A `# noqa` for a code that `ignore` already removed is reported unused, since the finding it targeted never existed. Like any rule, `SQLA-W901` can be disabled in config.
 
 ### 5.7 Watching and re-resolution
 
@@ -201,6 +205,8 @@ diagnostics.severity = { "SQLA-H205" = "error" }
 
 A file at `migrations/0007_add_post.py` resolves the base config and then drops `SQLA-W104`. A file at `models/post.py` resolves the base config and then bumps `SQLA-H205` to error. A file matched by neither — say `app/main.py` — keeps the base config untouched. The CLI ([F14](../features/F14-cli-linter.md)) applies the identical per-glob layering, so editor and CI agree on which rules fire where.
 
+Implementation note: an override's `select`, when present, replaces the accumulated `select`; its `ignore` accumulates; its `severity` merges. The `includes` globs match the path relative to the workspace root (forward slashes). Today the CLI applies overrides per file; the LSP's `filter_diagnostics(diags, diagnostics_config)` receives no file path and therefore applies only the base `diagnostics` block — `Config::diagnostics_for(rel_path)` is the entry point for callers that know the path.
+
 ### 5.10 The central code registry
 
 Every code the server knows about lives in one place. The catalogs developers read and the toggles this spec defines all draw from the same table, so they can never drift apart.
@@ -216,6 +222,8 @@ Everything downstream is generated from this registry, never hand-maintained alo
 - The published docs are generated from it too.
 
 This is what keeps the default-on policy honest: the registry is where `SQLA-H414`, `SQLA-H416`, `SQLA-H602`, `SQLA-I207`, and `SQLA-W204` are marked as the five **off-by-default** rules (REQ-CFG-07), so the `recommended` preset, the catalogs, and the docs all report the same five without anyone keeping five lists in sync.
+
+In code the registry is `codes::REGISTRY` (`src/codes.rs`): every code the server can emit — including F02 codes whose detection is not implemented yet and `SQLA-W901` — with its rule name, default severity letter, and default-on flag. The off-by-default set (`codes::default_off_codes`), token validation (`--select`/`--ignore`, config), and class-token validity all derive from it.
 
 ## 6. Examples & Use Cases
 
@@ -352,6 +360,7 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CFG-NN` maps to 
 
 ## 12. Changelog
 
+- **2026-12-01** — v0.7: documented and implemented behavior the code lacked — explicit `select` replaces across config layers (§5.1); the `# noqa` grammar and `SQLA-W901` details (§5.6); select/ignore/severity resolution by specificity applied in `filter_diagnostics` (§5.5); `overrides` semantics and the LSP path-less limitation (§5.9); the registry in `src/codes.rs` (§5.10). The CLI now loads this config, including `log_level`/`log_file`. Note: the code layers `sqlalchemy-lsp.toml` *over* `pyproject.toml` (the reverse of REQ-CFG-01's list order); the spec text is unchanged pending a decision.
 - **2026-09-30** — v0.6: per [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md), `SQLA-H414` (lazy-select-scalar) joins the off-by-default set, now five rules (§5.5 REQ-CFG-07, §5.8, §5.10).
 - **2026-09-21** — v0.5: per [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) (amending [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)), the off-by-default set is now four rules; `SQLA-W204` (default-and-server-default) joins `SQLA-H416`/`SQLA-H602`/`SQLA-I207` (§5.5 REQ-CFG-07, §5.8, §5.10) — off as an opt-in style rule (deliberate dual-default idiom), not a heuristic. The `recommended` preset now excludes all four; `all` still includes them.
 - **2026-06-18** — Approved.

@@ -1109,6 +1109,10 @@ mod tests {
                         doc: None,
                         name_range: def_range(),
                         full_range: def_range(),
+                        sql_type: None,
+                        comment: None,
+                        annotated: false,
+                        origin: None,
                     },
                 )
             })
@@ -1125,6 +1129,11 @@ mod tests {
             docstring: None,
             name_range: def_range(),
             full_range: def_range(),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         };
         state.update_file(u, vec![model]);
     }
@@ -1147,6 +1156,8 @@ mod tests {
                 message: None,
                 revision_range: None,
                 down_revision_range: None,
+                branch_labels: Vec::new(),
+                depends_on: Vec::new(),
                 op_calls: vec![],
             },
         );

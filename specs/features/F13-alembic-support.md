@@ -61,7 +61,7 @@ The Alembic features all read one fact per file — the `MigrationFile` — and 
 
 **REQ-ALM-01 — Every migration file is extracted into a `MigrationFile` and indexed by revision.**
 
-A file that passes the Alembic indicator ([E30 REQ-EXTRACT-03](../foundations/E30-extraction-and-indexing.md#52-detection-indicators)) is walked into a `MigrationFile`: its `revision`, its `down_revision` (a single parent, a tuple of parents, or `None` for a base), and the `op.*` calls inside `upgrade()`/`downgrade()`. The fact is stored in `migration_files[uri]`, and when it carries a `revision`, that id is keyed into `revision_index` → the file's URI ([E07 REQ-DATA-08](../foundations/E07-data-model.md), [REQ-EXTRACT-10](../foundations/E30-extraction-and-indexing.md#510-alembic-extraction)).
+A file that passes the Alembic indicator ([E30 REQ-EXTRACT-03](../foundations/E30-extraction-and-indexing.md#52-detection-indicators)) is walked into a `MigrationFile`: its `revision`, its `down_revision` (a single parent, a tuple or list of parents, or `None` for a base), its `branch_labels` and `depends_on`, and the `op.*` calls inside `upgrade()`/`downgrade()` — in bare statements, assignments (`widgets = op.create_table(...)`), any nested `if`/`try`/`for`/`while`/`with` block, and `with op.batch_alter_table("t") as batch_op:` bodies, whose `batch_op.<op>(...)` calls are recorded as ops on `t`. The fact is stored in `migration_files[uri]`, and when it carries a `revision`, that id is keyed into `revision_index` → the file's URI ([E07 REQ-DATA-08](../foundations/E07-data-model.md), [REQ-EXTRACT-10](../foundations/E30-extraction-and-indexing.md#510-alembic-extraction)).
 
 The shape, reproduced from [E07](../foundations/E07-data-model.md) for reference — `DownRevision` is an enum, not an `Option`, because a merge migration has several parents:
 
@@ -70,8 +70,11 @@ The shape, reproduced from [E07](../foundations/E07-data-model.md) for reference
 pub struct MigrationFile {
     pub revision: Option<String>,
     pub down_revision: DownRevision,
+    pub message: Option<String>,
     pub revision_range: Option<Range>,
     pub down_revision_range: Option<Range>,
+    pub branch_labels: Vec<String>,
+    pub depends_on: Vec<String>,
     pub op_calls: Vec<OpCall>,
 }
 
@@ -80,7 +83,7 @@ pub enum DownRevision { None, Single(String), Multiple(Vec<String>) }
 
 **REQ-ALM-02 — Each `op.*` call carries the table and column it names.**
 
-For navigation and the unknown-table check to work, each operation keeps the references it points at. An `OpCall` records the operation name (`"add_column"`, `"create_table"`, …), the call's range, and the optional table and column — read positionally per operation, the way the legacy extractor did: `op.create_table("posts", …)` names a table; `op.drop_column("posts", "title")` names both; `op.add_column("posts", sa.Column("body", …))` reads the column out of the nested `Column(...)`.
+For navigation and the unknown-table check to work, each operation keeps the references it points at. An `OpCall` records the operation name (`"add_column"`, `"create_table"`, …), the call's range, and the optional table and column — read positionally per operation, the way the legacy extractor did: `op.create_table("posts", …)` names a table; `op.drop_column("posts", "title")` names both; `op.add_column("posts", sa.Column("body", …))` reads the column out of the nested `Column(...)`'s first string argument. Keyword arguments are honoured too (`constraint_name=`, `table_name=`, `source_table=`, `column_name=`). Constraint ops — whose first argument is the constraint name and second the table — are `drop_constraint`, `create_foreign_key`, `create_unique_constraint`, `create_check_constraint`, `create_primary_key`, and `create_exclude_constraint`.
 
 ```rust
 // src/alembic/mod.rs — owned by E07; see REQ-DATA-09
@@ -414,6 +417,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.4: extraction collects `op.*` calls in assignments, nested blocks, and `batch_alter_table` bodies; reads keyword arguments, list `down_revision`, `branch_labels`/`depends_on`, and `add_column`'s `Column("name")`; `create_primary_key`/`create_exclude_constraint` join the constraint ops; `SQLA-W704` on `constraint_name=None` ranges over the `None` literal (REQ-ALM-01, -02, -11).
 - **2026-12-01** — v0.3: `SQLA-W702` groups heads by the directory of the base revision they descend from, so separate Alembic environments with one head each no longer fire (REQ-ALM-04).
 - **2026-06-18** — Approved.
 - **2026-06-18** — v0.2: added `SQLA-W704` null-constraint-name (warning, on) — fires when an Alembic constraint op (`drop_constraint`, `create_foreign_key`, `create_unique_constraint`, `create_check_constraint`) passes `None` as the constraint name or omits it, the way autogenerate writes a constraint it couldn't name (REQ-ALM-11). Medium detectability — read off the `OpCall`, silent on non-literal names (P4); no quick-fix, since the name is the author's call. Framed as the migration-time counterpart of `SQLA-H106`/`SQLA-H107`. Added the `null-constraint-name` fixture link, the §11 plan/coverage rows, and the E2E scenario.

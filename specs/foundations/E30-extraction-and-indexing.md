@@ -278,7 +278,7 @@ Migration files are walked separately, producing the Alembic facts.
 
 **REQ-EXTRACT-10 — Extract revision metadata and the `op.*` calls inside upgrade/downgrade.**
 
-For an Alembic candidate, the walk reads the module-level `revision` and `down_revision` assignments (a string, a tuple, or `None`) into a `MigrationFile`, and walks the bodies of the `upgrade()` and `downgrade()` functions for `op.*` calls. Each call's operation name, table reference, and column reference become an `OpCall` ([E07](E07-data-model.md)). Extraction also captures the revision **message** — the human label taken from the filename slug and the module docstring's first line — into `MigrationFile.message`, so a migration can be found by what it does (feeds [F08](../features/F08-symbols.md)). The revision feeds `revision_index` so chain diagnostics ([F13](../features/F13-alembic-support.md)) can resolve parents to files.
+For an Alembic candidate, the walk reads the module-level `revision` and `down_revision` assignments (a string, a tuple or list, or `None`) plus `branch_labels` and `depends_on` into a `MigrationFile`, and walks the bodies of the `upgrade()` and `downgrade()` functions — including assignments, nested blocks, and `batch_alter_table` bodies — for `op.*` calls. Each call's operation name, table reference, and column reference become an `OpCall` ([E07](E07-data-model.md)). Extraction also captures the revision **message** — the human label taken from the module docstring's first line (only when the docstring is the file's first statement), falling back to the filename slug (`abc123_add_users.py` → `add users`) — into `MigrationFile.message`, so a migration can be found by what it does (feeds [F08](../features/F08-symbols.md)). The revision feeds `revision_index` so chain diagnostics ([F13](../features/F13-alembic-support.md)) can resolve parents to files.
 
 ### 5.11 Indexing
 
@@ -402,6 +402,7 @@ Each row is tested twice — plain and aliased — and both must yield the same 
 
 ## 17. Changelog
 
+- **2026-12-01** — REQ-EXTRACT-10: migration extraction covers assignments, nested blocks, `batch_alter_table`, list `down_revision`, `branch_labels`/`depends_on`; message prefers a first-statement docstring, else the filename slug.
 - **2026-12-01** — v0.5: bases imported from other files are linked in pass 2 through the per-file `Mixin` index into `Model.inherited`, resolved by same file, then unique name (§5.9); quoted unions, module-qualified `typing.Optional`/`typing.List` and keyed `dict`/`Mapping` collections resolve their relationship target (§5.7).
 - **2026-09-30** — v0.4: the class-body walk reads `x = Column(...)`, `__table__`, `__abstract__` and `__mapper_args__` primary keys (§5.4); dotted names through a from-import binding resolve (§5.5); aliases cover PEP 695, qualified calls and nested aliases, merge with a value-side `mapped_column`, and an unreadable imported alias is marked `unresolved_alias` (§5.6); `MappedAsDataclass` is a mixin and same-file mixin/abstract bases are inherited (§5.9).
 - **2026-06-18** — v0.3: REQ-EXTRACT-10 now also captures the revision **message** (from the filename slug and the module docstring's first line) into `MigrationFile.message`, feeding the narrowed [F08](../features/F08-symbols.md) Alembic-revision workspace symbols.

@@ -502,6 +502,10 @@ mod tests {
             doc: None,
             name_range: rng,
             full_range: rng,
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -566,6 +570,11 @@ mod tests {
             docstring: None,
             name_range: rng(0, 6, 0, 10),
             full_range: rng(0, 0, 20, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         };
         model.columns.insert("id".into(), id_col);
         model.columns.insert("email".into(), email_col);
@@ -606,6 +615,11 @@ mod tests {
             docstring: None,
             name_range: rng(0, 6, 0, 10),
             full_range: rng(0, 0, 20, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         };
         model.columns.insert("id".into(), id_col);
         model.columns.insert("email".into(), email_col);

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use super::check::{collect_entries, in_targets, resolve};
 use crate::pipeline::build_workspace_index;
 
 #[derive(Debug, clap::Args)]
@@ -8,60 +9,53 @@ pub struct StatsArgs {
     #[arg()]
     pub paths: Vec<PathBuf>,
 
+    /// Enable specific codes, class tokens (SQLA-3xx), or presets (all/none/recommended)
+    #[arg(long, value_delimiter = ',')]
+    pub select: Vec<String>,
+
+    /// Disable specific codes, class tokens, or presets
+    #[arg(long, value_delimiter = ',')]
+    pub ignore: Vec<String>,
+
     /// Output format: text (default) or json
-    #[arg(long = "output-format", default_value = "text")]
+    #[arg(long = "output-format", default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
 }
 
 pub fn run_stats(args: StatsArgs) -> i32 {
-    let root = if let Some(p) = args.paths.first() {
-        if p.is_absolute() {
-            p.clone()
-        } else {
-            std::env::current_dir().unwrap_or_default().join(p)
+    let resolved = match resolve(&args.paths, &args.select, &args.ignore) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 2;
         }
-    } else {
-        std::env::current_dir().unwrap_or_default()
     };
+    let root = resolved.root.clone();
 
     let state = build_workspace_index(&root);
     let files_checked = state.file_sources.len();
 
-    // Gather stats from the index
-    let model_count = state.model_index.len();
-    let col_count: usize = state
+    // Models, columns, relationships and FKs of files under the target paths.
+    let scoped_models: Vec<crate::model::types::Model> = state
         .file_models
         .iter()
-        .flat_map(|e| {
-            e.value()
-                .iter()
-                .map(|m| m.columns.len())
-                .collect::<Vec<_>>()
+        .filter(|e| {
+            e.key()
+                .to_file_path()
+                .is_some_and(|p| in_targets(&p, &resolved.targets))
         })
-        .sum();
-    let rel_count: usize = state
-        .file_models
+        .flat_map(|e| e.value().clone())
+        .collect();
+    let model_count = scoped_models.len();
+    let col_count: usize = scoped_models.iter().map(|m| m.columns.len()).sum();
+    let rel_count: usize = scoped_models.iter().map(|m| m.relationships.len()).sum();
+    let fk_count: usize = scoped_models
         .iter()
-        .flat_map(|e| {
-            e.value()
-                .iter()
-                .map(|m| m.relationships.len())
-                .collect::<Vec<_>>()
-        })
-        .sum();
-    let fk_count: usize = state
-        .file_models
-        .iter()
-        .flat_map(|e| {
-            e.value()
-                .iter()
-                .map(|m| {
-                    m.columns
-                        .values()
-                        .filter(|c| c.foreign_key.is_some())
-                        .count()
-                })
-                .collect::<Vec<_>>()
+        .map(|m| {
+            m.columns
+                .values()
+                .filter(|c| c.foreign_key.is_some())
+                .count()
         })
         .sum();
 
@@ -83,20 +77,16 @@ pub fn run_stats(args: StatsArgs) -> i32 {
         .collect();
     let head_count = all_revisions.difference(&pointed_to).count();
 
-    // Finding counts by code
+    // Finding counts by code — same config, overrides and `# noqa` handling as `check`.
     let mut code_counts: std::collections::BTreeMap<String, usize> =
         std::collections::BTreeMap::new();
-    for entry in state.diagnostics.iter() {
-        for diag in entry.value().iter() {
-            if let Some(tower_lsp_server::ls_types::NumberOrString::String(code)) = &diag.code {
-                *code_counts.entry(code.clone()).or_default() += 1;
-            }
-        }
+    for entry in collect_entries(&state, &resolved) {
+        *code_counts.entry(entry.finding.code).or_default() += 1;
     }
     let total_findings: usize = code_counts.values().sum();
 
     // Model names for summary
-    let mut model_names: Vec<String> = state.model_index.iter().map(|e| e.key().clone()).collect();
+    let mut model_names: Vec<String> = scoped_models.iter().map(|m| m.name.clone()).collect();
     model_names.sort();
 
     if args.format == "json" {

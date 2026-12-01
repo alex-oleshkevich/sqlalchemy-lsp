@@ -1,14 +1,21 @@
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use tower_lsp_server::ls_types::{
-    CodeActionContext, CodeActionParams, DiagnosticSeverity, NumberOrString, PartialResultParams,
-    TextDocumentIdentifier, WorkDoneProgressParams,
+    CodeActionContext, CodeActionOrCommand, CodeActionParams, Diagnostic, DiagnosticSeverity,
+    NumberOrString, PartialResultParams, PositionEncodingKind, TextDocumentIdentifier, TextEdit,
+    Uri, WorkDoneProgressParams,
 };
 
 use crate::{
-    features::code_action, model::types::FixKind, pipeline::build_workspace_index,
+    codes,
+    config::{self, Config},
+    features::code_action,
+    model::types::FixKind,
+    pipeline::build_workspace_index,
     state::WorkspaceState,
+    util::positions::range_to_byte_range,
 };
 
 use super::format::{Finding, FixResult, Reporter, render};
@@ -46,6 +53,87 @@ pub struct CheckArgs {
     pub exit_zero: bool,
 }
 
+// ── Shared resolution (check + stats) ─────────────────────────────────────────
+
+/// Workspace root, absolute target paths, and the project config with the CLI
+/// flags merged on top.
+pub(crate) struct Resolved {
+    pub root: PathBuf,
+    pub targets: Vec<PathBuf>,
+    pub config: Config,
+}
+
+/// Resolve root, targets and config. `--select`/`--ignore` replace the config's
+/// `select`/`ignore` (including inside per-glob `overrides`); everything else
+/// (severity, overrides' other keys) comes from the config. Errors are
+/// user-facing messages that map to exit 2.
+pub(crate) fn resolve(
+    paths: &[PathBuf],
+    select: &[String],
+    ignore: &[String],
+) -> Result<Resolved, String> {
+    for token in select.iter().chain(ignore.iter()) {
+        if !is_valid_filter_token(token) {
+            return Err(format!(
+                "unknown diagnostic code or token `{token}`\nhint: use `SQLA-<letter><digits>`, a class token like `SQLA-3xx`, or a preset (`all`, `none`, `recommended`)"
+            ));
+        }
+    }
+
+    let root = determine_root(paths);
+    let targets: Vec<PathBuf> = if paths.is_empty() {
+        vec![root.clone()]
+    } else {
+        paths.iter().map(|p| absolutize(p)).collect()
+    };
+
+    let mut config = config::load_config_checked(&root)?;
+    let unknown = config
+        .diagnostics
+        .unknown_tokens()
+        .into_iter()
+        .chain(
+            config
+                .overrides
+                .iter()
+                .flat_map(|o| o.diagnostics.unknown_tokens()),
+        )
+        .next();
+    if let Some(token) = unknown {
+        return Err(format!(
+            "unknown diagnostic code or token `{token}` in config"
+        ));
+    }
+
+    if !select.is_empty() {
+        config.diagnostics.select = select.to_vec();
+        config.diagnostics.select_set = true;
+        for o in &mut config.overrides {
+            o.diagnostics.select_set = false;
+        }
+    }
+    if !ignore.is_empty() {
+        config.diagnostics.ignore = ignore.to_vec();
+        for o in &mut config.overrides {
+            o.diagnostics.ignore.clear();
+        }
+    }
+
+    Ok(Resolved {
+        root,
+        targets,
+        config,
+    })
+}
+
+fn absolutize(p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    }
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 pub fn run_check(args: CheckArgs) -> i32 {
@@ -55,54 +143,30 @@ pub fn run_check(args: CheckArgs) -> i32 {
         return 2;
     }
 
-    // Validate --select / --ignore tokens before doing any work
-    for token in args.select.iter().chain(args.ignore.iter()) {
-        if !is_valid_filter_token(token) {
-            eprintln!("error: unknown diagnostic code or token `{token}`");
-            eprintln!(
-                "hint: use `SQLA-<letter><digits>`, a class token like `SQLA-3xx`, or a preset (`all`, `none`, `recommended`)"
-            );
+    let resolved = match resolve(&args.paths, &args.select, &args.ignore) {
+        Ok(r) => r,
+        Err(msg) => {
+            eprintln!("error: {msg}");
             return 2;
         }
-    }
-
-    // Determine root and target paths
-    let root = determine_root(&args.paths);
-    let targets: Vec<PathBuf> = if args.paths.is_empty() {
-        vec![root.clone()]
-    } else {
-        args.paths
-            .iter()
-            .map(|p| {
-                if p.is_absolute() {
-                    p.clone()
-                } else {
-                    std::env::current_dir().unwrap_or_default().join(p)
-                }
-            })
-            .collect()
     };
 
     // Build the full workspace index
-    let state = build_workspace_index(&root);
+    let state = build_workspace_index(&resolved.root);
     let files_checked = state.file_sources.len();
 
-    // Collect findings in files that fall under the target paths
-    let mut findings = collect_findings(&state, &targets, &root);
-
-    // Apply # noqa suppression
-    apply_noqa(&mut findings, &state);
-
-    // Apply --select / --ignore filters
-    apply_filter(&mut findings, &args.select, &args.ignore);
+    // Findings under the target paths, with config select/ignore/severity,
+    // per-glob overrides, and `# noqa` (plus SQLA-W901) applied.
+    let mut entries = collect_entries(&state, &resolved);
 
     // Apply --fix / --fix --unsafe
     let fix_result = if args.fix {
-        let fr = apply_fixes(&mut findings, &state, args.apply_unsafe);
-        Some(fr)
+        Some(apply_fixes(&mut entries, &state, args.apply_unsafe))
     } else {
         None
     };
+
+    let findings: Vec<Finding> = entries.into_iter().map(|e| e.finding).collect();
 
     // Render
     let use_color = !args.reporter.is_machine()
@@ -129,63 +193,74 @@ pub fn run_check(args: CheckArgs) -> i32 {
 
 // ── Workspace root discovery ──────────────────────────────────────────────────
 
-fn determine_root(paths: &[PathBuf]) -> PathBuf {
-    let start = if let Some(p) = paths.first() {
-        if p.is_absolute() {
-            p.clone()
-        } else {
-            std::env::current_dir().unwrap_or_default().join(p)
-        }
-    } else {
-        std::env::current_dir().unwrap_or_default()
-    };
+const ROOT_MARKERS: &[&str] = &[
+    "pyproject.toml",
+    "sqlalchemy-lsp.toml",
+    "alembic.ini",
+    ".git",
+];
 
+/// The workspace root for `paths`: the nearest ancestor of the first path
+/// (inclusive) holding a root marker, else the path's own directory.
+///
+/// The pipeline skips hidden directories below the root, so when the target
+/// sits under a hidden directory of that root the target's directory is used
+/// instead — an explicitly given path is never filtered out.
+pub(crate) fn determine_root(paths: &[PathBuf]) -> PathBuf {
+    let start = paths
+        .first()
+        .map(|p| absolutize(p))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let start = if start.is_file() {
         start.parent().unwrap_or(&start).to_path_buf()
     } else {
         start
     };
 
-    // Walk up to find pyproject.toml or .git
-    let mut dir = start.as_path();
-    loop {
-        if dir.join("pyproject.toml").exists() || dir.join(".git").exists() {
-            return dir.to_path_buf();
-        }
-        match dir.parent() {
-            Some(parent) => dir = parent,
-            None => break,
-        }
-    }
-    start
+    let root = start
+        .ancestors()
+        .find(|d| ROOT_MARKERS.iter().any(|m| d.join(m).exists()))
+        .unwrap_or(&start)
+        .to_path_buf();
+
+    let hidden_below_root = start.strip_prefix(&root).is_ok_and(|rel| {
+        rel.components()
+            .any(|c| matches!(c, Component::Normal(n) if n.to_string_lossy().starts_with('.')))
+    });
+    if hidden_below_root { start } else { root }
 }
 
 // ── Finding collection ────────────────────────────────────────────────────────
 
-fn collect_findings(state: &Arc<WorkspaceState>, targets: &[PathBuf], root: &Path) -> Vec<Finding> {
-    let mut findings: Vec<Finding> = Vec::new();
+/// A reportable finding plus the diagnostic and file it came from (needed by `--fix`).
+pub(crate) struct Entry {
+    pub finding: Finding,
+    pub uri: Uri,
+    pub diag: Diagnostic,
+}
 
-    for entry in state.diagnostics.iter() {
-        let uri = entry.key();
-        let diags = entry.value();
+pub(crate) fn in_targets(file_path: &Path, targets: &[PathBuf]) -> bool {
+    targets.iter().any(|t| file_path.starts_with(t))
+}
+
+pub(crate) fn collect_entries(state: &Arc<WorkspaceState>, resolved: &Resolved) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+
+    for item in state.diagnostics.iter() {
+        let uri = item.key();
+        let diags = item.value();
 
         let Some(file_path) = uri.to_file_path() else {
             continue;
         };
 
         // Only include findings under one of the target paths
-        if !targets.iter().any(|t| {
-            if t.is_file() {
-                file_path == t.as_path()
-            } else {
-                file_path.starts_with(t)
-            }
-        }) {
+        if !in_targets(&file_path, &resolved.targets) {
             continue;
         }
 
         let rel_path = file_path
-            .strip_prefix(root)
+            .strip_prefix(&resolved.root)
             .unwrap_or(&file_path)
             .to_string_lossy()
             .into_owned();
@@ -196,46 +271,52 @@ fn collect_findings(state: &Arc<WorkspaceState>, targets: &[PathBuf], root: &Pat
             .map(|s| s.clone())
             .unwrap_or_default();
 
-        for diag in diags.iter() {
+        // Same engine as the LSP: select/ignore/severity, then `# noqa` + W901.
+        let diag_config = resolved.config.diagnostics_for(&rel_path);
+        let diags = config::filter_diagnostics(diags.clone(), &diag_config);
+        let diags = config::apply_noqa_with_config(diags, &source, &diag_config);
+
+        for diag in diags {
             let code = match &diag.code {
                 Some(NumberOrString::String(s)) => s.clone(),
                 _ => continue,
             };
-
-            let line = diag.range.start.line + 1;
-            let col = diag.range.start.character + 1;
-            let end_line = diag.range.end.line + 1;
-            let end_col = diag.range.end.character + 1;
 
             let source_line = source
                 .lines()
                 .nth(diag.range.start.line as usize)
                 .map(|l| l.to_string());
 
-            findings.push(Finding {
+            let finding = Finding {
                 rel_path: rel_path.clone(),
                 code: code.clone(),
                 message: diag.message.clone(),
                 severity: diag.severity.unwrap_or(DiagnosticSeverity::WARNING),
-                line,
-                col,
-                end_line,
-                end_col,
+                line: diag.range.start.line + 1,
+                col: diag.range.start.character + 1,
+                end_line: diag.range.end.line + 1,
+                end_col: diag.range.end.character + 1,
                 fix_kind: fix_kind_for_code(&code),
                 source_line,
+            };
+            entries.push(Entry {
+                finding,
+                uri: uri.clone(),
+                diag,
             });
         }
     }
 
     // Sort deterministically: by file, then line, then col
-    findings.sort_by(|a, b| {
+    entries.sort_by(|a, b| {
+        let (a, b) = (&a.finding, &b.finding);
         a.rel_path
             .cmp(&b.rel_path)
             .then(a.line.cmp(&b.line))
             .then(a.col.cmp(&b.col))
     });
 
-    findings
+    entries
 }
 
 fn fix_kind_for_code(code: &str) -> FixKind {
@@ -246,159 +327,105 @@ fn fix_kind_for_code(code: &str) -> FixKind {
     }
 }
 
-// ── # noqa suppression ────────────────────────────────────────────────────────
+// ── Filter tokens (--select / --ignore) ───────────────────────────────────────
 
-fn apply_noqa(findings: &mut Vec<Finding>, state: &Arc<WorkspaceState>) {
-    // Build a map of (uri_str, line_0based) → Set<suppressed_code>
-    // Also detect unused noqa comments for SQLA-W901 generation
-    //
-    // For simplicity: mark findings as suppressed by removing them.
-    // Unused noqa → add SQLA-W901 (not yet implemented here; added as future work).
-
-    findings.retain(|f| {
-        // Look up the source line for this finding
-        // We need the URI from rel_path, but we don't have it in Finding.
-        // We'll scan all file_sources for matching rel_path.
-        let line_0 = f.line.saturating_sub(1) as usize;
-        let suppressed = state.file_sources.iter().any(|entry| {
-            let path = entry.key().to_file_path();
-            if let Some(p) = path {
-                let p_str = p.to_string_lossy();
-                // Match by suffix: f.rel_path should be a suffix of the full path
-                if !p_str.ends_with(&f.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR))
-                    && !p_str.ends_with(&f.rel_path)
-                {
-                    return false;
-                }
-            } else {
-                return false;
-            }
-            let source: &str = entry.value();
-            if let Some(line) = source.lines().nth(line_0) {
-                noqa_suppresses(line, &f.code)
-            } else {
-                false
-            }
-        });
-        !suppressed
-    });
-}
-
-fn noqa_suppresses(line: &str, code: &str) -> bool {
-    // Look for `# noqa` or `# noqa: SQLA-XXXX,SQLA-YYYY`
-    if let Some(pos) = line.find("# noqa") {
-        let after = &line[pos + 6..];
-        let after = after.trim_start();
-        if after.is_empty() || after.starts_with('\n') || after.starts_with('#') {
-            return true; // bare `# noqa`
-        }
-        if let Some(colon_rest) = after.strip_prefix(':') {
-            let codes: Vec<&str> = colon_rest.split(',').map(|s| s.trim()).collect();
-            if codes.contains(&code) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-// ── Filter (--select / --ignore) ──────────────────────────────────────────────
-
-fn apply_filter(findings: &mut Vec<Finding>, select: &[String], ignore: &[String]) {
-    findings.retain(|f| {
-        let included = if select.iter().any(|s| s == "all") {
-            true
-        } else if select.is_empty() || select.iter().any(|s| s == "recommended") {
-            crate::config::is_enabled_by_default(&f.code, select)
-        } else if select.iter().any(|s| s == "none") {
-            false
-        } else {
-            select.iter().any(|s| matches_filter(&f.code, s))
-        };
-
-        if !included {
-            return false;
-        }
-
-        let excluded = ignore.iter().any(|s| s == "all")
-            || (!ignore.is_empty() && ignore.iter().any(|s| matches_filter(&f.code, s)));
-        !excluded
-    });
-}
-
-fn matches_filter(code: &str, filter: &str) -> bool {
-    match filter {
-        "all" | "recommended" => true,
-        "none" => false,
-        _ if filter.len() == 8 && filter.starts_with("SQLA-") && filter.ends_with("xx") => {
-            // Class token: SQLA-3xx → match codes where hundreds digit == filter[5]
-            let token_digit = filter.chars().nth(5).unwrap_or('_');
-            code.starts_with("SQLA-") && code.len() >= 9 && code.chars().nth(6) == Some(token_digit)
-        }
-        _ => code == filter,
-    }
-}
-
+/// `true` for a preset, a registered code, or a class token with codes in it.
 pub fn is_valid_filter_token(token: &str) -> bool {
-    match token {
-        "all" | "none" | "recommended" => true,
-        _ if token.len() == 8 && token.starts_with("SQLA-") && token.ends_with("xx") => {
-            token.chars().nth(5).is_some_and(|c| c.is_ascii_digit())
-        }
-        _ if token.len() == 9 && token.starts_with("SQLA-") => {
-            let mut chars = token.chars().skip(5);
-            let letter = chars.next().unwrap_or('_');
-            let digits: String = chars.collect();
-            "EWIH".contains(letter)
-                && digits.len() == 3
-                && digits.chars().all(|c| c.is_ascii_digit())
-        }
-        _ => false,
-    }
+    codes::is_valid_token(token)
 }
 
 // ── --fix application ─────────────────────────────────────────────────────────
 
+/// One finding's fix: every edit of the quick-fix, possibly spanning files.
+struct FixGroup {
+    entry_idx: usize,
+    edits: Vec<(Uri, TextEdit)>,
+}
+
+fn pos_key(p: tower_lsp_server::ls_types::Position) -> (u32, u32) {
+    (p.line, p.character)
+}
+
+/// Two distinct edits clash when their ranges overlap or start at the same
+/// position (two inserts at one point have no defined order).
+fn edits_conflict(a: &TextEdit, b: &TextEdit) -> bool {
+    let (as_, ae) = (pos_key(a.range.start), pos_key(a.range.end));
+    let (bs, be) = (pos_key(b.range.start), pos_key(b.range.end));
+    as_ == bs || (as_ < be && bs < ae)
+}
+
+/// Accept fix groups in order, dropping any group with an edit that conflicts
+/// with an already accepted one (exact duplicates are shared). Returns the
+/// accepted edits per file and the accepted group indices.
+fn select_non_overlapping(groups: &[FixGroup]) -> (HashMap<Uri, Vec<TextEdit>>, Vec<usize>) {
+    let mut accepted: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+    let mut taken = Vec::new();
+    for (gi, g) in groups.iter().enumerate() {
+        let clash = g.edits.iter().any(|(u, t)| {
+            accepted
+                .get(u)
+                .is_some_and(|v| v.iter().any(|a| a != t && edits_conflict(a, t)))
+        });
+        if clash {
+            continue;
+        }
+        for (u, t) in &g.edits {
+            let v = accepted.entry(u.clone()).or_default();
+            if !v.contains(t) {
+                v.push(t.clone());
+            }
+        }
+        taken.push(gi);
+    }
+    (accepted, taken)
+}
+
+/// Apply non-conflicting `edits` to `source` in one pass, from the end of the
+/// file backwards so earlier offsets stay valid.
+fn apply_edits(source: &str, edits: &[TextEdit]) -> String {
+    let mut spans: Vec<(usize, usize, &str)> = edits
+        .iter()
+        .map(|e| {
+            let (s, en) = range_to_byte_range(source, e.range, &PositionEncodingKind::UTF16);
+            (s, en, e.new_text.as_str())
+        })
+        .collect();
+    spans.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut out = source.to_string();
+    for (s, e, text) in spans {
+        out.replace_range(s..e, text);
+    }
+    out
+}
+
+/// Apply the quick-fix of each reportable finding whose [`FixKind`] is allowed.
+/// Only `quickfix` actions attached to that finding's own diagnostic are used
+/// (never proactive refactors); overlapping fixes are dropped; a finding is
+/// removed from `entries` only when its fix was written to disk.
 fn apply_fixes(
-    findings: &mut Vec<Finding>,
+    entries: &mut Vec<Entry>,
     state: &Arc<WorkspaceState>,
     apply_unsafe: bool,
 ) -> FixResult {
-    let mut fixed = 0usize;
+    let mut groups: Vec<FixGroup> = Vec::new();
 
-    // Determine which findings are fixable in this run
-    let fixable_codes: Vec<&str> = if apply_unsafe {
-        vec!["SQLA-W101", "SQLA-W402", "SQLA-W403", "SQLA-W409"]
-    } else {
-        vec!["SQLA-W402", "SQLA-W403"]
-    };
-
-    // For each URI with fixable diagnostics, collect the code actions and apply them
-    let mut file_edits: std::collections::HashMap<tower_lsp_server::ls_types::Uri, String> =
-        std::collections::HashMap::new();
-
-    for entry in state.diagnostics.iter() {
-        let uri = entry.key().clone();
-        let diags = entry.value().clone();
-
-        let fixable_diags: Vec<_> = diags
-            .iter()
-            .filter(|d| match &d.code {
-                Some(NumberOrString::String(c)) => fixable_codes.contains(&c.as_str()),
-                _ => false,
-            })
-            .cloned()
-            .collect();
-
-        if fixable_diags.is_empty() {
+    for (idx, entry) in entries.iter().enumerate() {
+        let allowed = match entry.finding.fix_kind {
+            FixKind::Safe => true,
+            FixKind::Unsafe => apply_unsafe,
+            FixKind::None => false,
+        };
+        if !allowed {
             continue;
         }
 
         let params = CodeActionParams {
-            text_document: TextDocumentIdentifier { uri: uri.clone() },
-            range: diags.first().map(|d| d.range).unwrap_or_default(),
+            text_document: TextDocumentIdentifier {
+                uri: entry.uri.clone(),
+            },
+            range: entry.diag.range,
             context: CodeActionContext {
-                diagnostics: fixable_diags.clone(),
+                diagnostics: vec![entry.diag.clone()],
                 only: None,
                 trigger_kind: None,
             },
@@ -410,125 +437,85 @@ fn apply_fixes(
             },
         };
 
-        let actions = code_action::provide_code_actions(&params, state);
-        for action_or_cmd in actions {
-            let action = match action_or_cmd {
-                tower_lsp_server::ls_types::CodeActionOrCommand::CodeAction(a) => a,
-                _ => continue,
-            };
-            let resolved = code_action::resolve_code_action(action, state);
-            if let Some(edit) = resolved.edit {
-                if let Some(changes) = edit.changes {
-                    for (edit_uri, text_edits) in changes {
-                        let source = file_edits.entry(edit_uri.clone()).or_insert_with(|| {
-                            state
-                                .file_sources
-                                .get(&edit_uri)
-                                .map(|s| s.clone())
-                                .unwrap_or_default()
-                        });
-                        *source = apply_text_edits(source, &text_edits);
-                        fixed += 1;
-                    }
+        let action = code_action::provide_code_actions(&params, state)
+            .into_iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(a)
+                    if a.kind == Some(tower_lsp_server::ls_types::CodeActionKind::QUICKFIX)
+                        && a.diagnostics.as_ref().is_some_and(|ds| {
+                            ds.iter()
+                                .any(|d| d.code == entry.diag.code && d.range == entry.diag.range)
+                        }) =>
+                {
+                    Some(a)
                 }
-            }
+                _ => None,
+            });
+        let Some(action) = action else { continue };
+
+        let resolved = code_action::resolve_code_action(action, state);
+        let Some(changes) = resolved.edit.and_then(|e| e.changes) else {
+            continue;
+        };
+        let edits: Vec<(Uri, TextEdit)> = changes
+            .into_iter()
+            .flat_map(|(u, es)| es.into_iter().map(move |t| (u.clone(), t)))
+            .collect();
+        if !edits.is_empty() {
+            groups.push(FixGroup {
+                entry_idx: idx,
+                edits,
+            });
         }
     }
 
-    // Write changed files to disk
-    for (uri, new_source) in &file_edits {
-        if let Some(path) = uri.to_file_path() {
-            let _ = std::fs::write(path, new_source);
+    let (accepted, taken) = select_non_overlapping(&groups);
+
+    // Write each changed file once.
+    let mut failed: HashSet<Uri> = HashSet::new();
+    for (uri, edits) in &accepted {
+        let source = state
+            .file_sources
+            .get(uri)
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        let new_source = apply_edits(&source, edits);
+        let written = uri
+            .to_file_path()
+            .ok_or_else(|| "not a file URI".to_string())
+            .and_then(|p| std::fs::write(&p, &new_source).map_err(|e| e.to_string()));
+        if let Err(e) = written {
+            eprintln!("error: could not write fixes to {}: {e}", uri.as_str());
+            failed.insert(uri.clone());
         }
     }
 
-    // Remove fixed findings from the list
-    findings.retain(|f| {
-        let code = &f.code;
-        !fixable_codes.contains(&code.as_str())
+    // Count and drop only the findings whose whole fix landed.
+    let mut fixed_idx: HashSet<usize> = HashSet::new();
+    for gi in taken {
+        let g = &groups[gi];
+        if g.edits.iter().all(|(u, _)| !failed.contains(u)) {
+            fixed_idx.insert(g.entry_idx);
+        }
+    }
+    let fixed = fixed_idx.len();
+    let mut i = 0usize;
+    entries.retain(|_| {
+        let keep = !fixed_idx.contains(&i);
+        i += 1;
+        keep
     });
 
-    let unsafe_fixable = findings
+    let unsafe_fixable = entries
         .iter()
-        .filter(|f| matches!(f.fix_kind, FixKind::Unsafe))
+        .filter(|e| matches!(e.finding.fix_kind, FixKind::Unsafe))
         .count();
-    let remaining = findings.len();
 
     FixResult {
         fixed,
-        remaining,
+        remaining: entries.len(),
         unsafe_fixable,
     }
-}
-
-fn apply_text_edits(source: &str, edits: &[tower_lsp_server::ls_types::TextEdit]) -> String {
-    // Sort in reverse order to preserve offsets as we apply
-    let mut sorted: Vec<_> = edits.to_vec();
-    sorted.sort_by(|a, b| {
-        b.range
-            .start
-            .line
-            .cmp(&a.range.start.line)
-            .then(b.range.start.character.cmp(&a.range.start.character))
-    });
-
-    let mut result = source.to_string();
-    for edit in &sorted {
-        result = apply_one_edit(&result, edit);
-    }
-    result
-}
-
-fn apply_one_edit(source: &str, edit: &tower_lsp_server::ls_types::TextEdit) -> String {
-    let lines: Vec<&str> = source.split('\n').collect();
-    let sl = edit.range.start.line as usize;
-    let sc = edit.range.start.character as usize;
-    let el = edit.range.end.line as usize;
-    let ec = edit.range.end.character as usize;
-
-    if sl >= lines.len() {
-        // Append at end
-        return format!("{source}{}", edit.new_text);
-    }
-
-    let mut out = String::new();
-
-    for (i, line) in lines.iter().enumerate() {
-        if i < sl {
-            out.push_str(line);
-            out.push('\n');
-        } else if i == sl && i == el {
-            // Single-line edit
-            let chars: Vec<char> = line.chars().collect();
-            let sc = sc.min(chars.len());
-            let ec = ec.min(chars.len());
-            out.extend(chars[..sc].iter());
-            out.push_str(&edit.new_text);
-            out.extend(chars[ec..].iter());
-            out.push('\n');
-        } else if i == sl {
-            // Start of multi-line edit
-            let chars: Vec<char> = line.chars().collect();
-            let sc = sc.min(chars.len());
-            out.extend(chars[..sc].iter());
-            out.push_str(&edit.new_text);
-        } else if i > sl && i < el {
-            // Middle lines — skipped (replaced)
-        } else if i == el && el > sl {
-            // End of multi-line edit
-            let chars: Vec<char> = line.chars().collect();
-            let ec = ec.min(chars.len());
-            out.extend(chars[ec..].iter());
-            out.push('\n');
-        } else {
-            out.push_str(line);
-            if i + 1 < lines.len() {
-                out.push('\n');
-            }
-        }
-    }
-
-    out
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -536,209 +523,193 @@ fn apply_one_edit(source: &str, edit: &tower_lsp_server::ls_types::TextEdit) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower_lsp_server::ls_types::{Position, Range};
 
-    // ── REQ-CLI-04: filter logic ──────────────────────────────────────────────
-
-    #[test]
-    fn req_cli_04_select_specific_code() {
-        let finding = |code: &str| super::Finding {
-            rel_path: "x.py".to_string(),
-            code: code.to_string(),
-            message: String::new(),
-            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
-            line: 1,
-            col: 1,
-            end_line: 1,
-            end_col: 5,
-            fix_kind: FixKind::None,
-            source_line: None,
-        };
-
-        let mut findings = vec![finding("SQLA-W303"), finding("SQLA-W402")];
-        apply_filter(&mut findings, &["SQLA-W303".to_string()], &[]);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].code, "SQLA-W303");
+    fn uri(path: &str) -> Uri {
+        format!("file://{path}").parse().unwrap()
     }
 
-    #[test]
-    fn req_cli_04_class_token() {
-        let finding = |code: &str| super::Finding {
-            rel_path: "x.py".to_string(),
-            code: code.to_string(),
-            message: String::new(),
-            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
-            line: 1,
-            col: 1,
-            end_line: 1,
-            end_col: 5,
-            fix_kind: FixKind::None,
-            source_line: None,
+    fn insert(line: u32, col: u32, text: &str) -> TextEdit {
+        let p = Position {
+            line,
+            character: col,
         };
-
-        let mut findings = vec![
-            finding("SQLA-W303"),
-            finding("SQLA-W402"),
-            finding("SQLA-W101"),
-        ];
-        // SQLA-3xx should keep only W303
-        apply_filter(&mut findings, &["SQLA-3xx".to_string()], &[]);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].code, "SQLA-W303");
+        TextEdit {
+            range: Range { start: p, end: p },
+            new_text: text.to_string(),
+        }
     }
 
-    #[test]
-    fn req_cli_04_ignore_class_token() {
-        let finding = |code: &str| super::Finding {
-            rel_path: "x.py".to_string(),
-            code: code.to_string(),
-            message: String::new(),
-            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
-            line: 1,
-            col: 1,
-            end_line: 1,
-            end_col: 5,
-            fix_kind: FixKind::None,
-            source_line: None,
-        };
-
-        // SQLA-4xx drops relationship codes W402
-        let mut findings = vec![finding("SQLA-W303"), finding("SQLA-W402")];
-        apply_filter(&mut findings, &[], &["SQLA-4xx".to_string()]);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].code, "SQLA-W303");
-    }
-
-    #[test]
-    fn req_cli_04_select_all() {
-        let finding = |code: &str| super::Finding {
-            rel_path: "x.py".to_string(),
-            code: code.to_string(),
-            message: String::new(),
-            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
-            line: 1,
-            col: 1,
-            end_line: 1,
-            end_col: 5,
-            fix_kind: FixKind::None,
-            source_line: None,
-        };
-
-        let mut findings = vec![finding("SQLA-W303"), finding("SQLA-W402")];
-        apply_filter(&mut findings, &["all".to_string()], &[]);
-        assert_eq!(findings.len(), 2);
-    }
-
-    #[test]
-    fn req_cli_04_default_off_excluded_by_default() {
-        let finding = |code: &str| super::Finding {
-            rel_path: "x.py".to_string(),
-            code: code.to_string(),
-            message: String::new(),
-            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
-            line: 1,
-            col: 1,
-            end_line: 1,
-            end_col: 5,
-            fix_kind: FixKind::None,
-            source_line: None,
-        };
-
-        let mut findings = vec![finding("SQLA-W204"), finding("SQLA-W303")];
-        apply_filter(&mut findings, &[], &[]);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].code, "SQLA-W303");
-    }
-
-    #[test]
-    fn req_cli_04_default_off_included_via_select_all() {
-        let finding = |code: &str| super::Finding {
-            rel_path: "x.py".to_string(),
-            code: code.to_string(),
-            message: String::new(),
-            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
-            line: 1,
-            col: 1,
-            end_line: 1,
-            end_col: 5,
-            fix_kind: FixKind::None,
-            source_line: None,
-        };
-
-        let mut findings = vec![finding("SQLA-W204")];
-        apply_filter(&mut findings, &["all".to_string()], &[]);
-        assert_eq!(findings.len(), 1);
-    }
-
-    #[test]
-    fn req_cli_04_default_off_included_via_explicit_select() {
-        let finding = |code: &str| super::Finding {
-            rel_path: "x.py".to_string(),
-            code: code.to_string(),
-            message: String::new(),
-            severity: tower_lsp_server::ls_types::DiagnosticSeverity::WARNING,
-            line: 1,
-            col: 1,
-            end_line: 1,
-            end_col: 5,
-            fix_kind: FixKind::None,
-            source_line: None,
-        };
-
-        let mut findings = vec![finding("SQLA-W204")];
-        apply_filter(&mut findings, &["SQLA-W204".to_string()], &[]);
-        assert_eq!(findings.len(), 1);
-    }
+    // ── REQ-CLI-04: filter tokens ─────────────────────────────────────────────
 
     #[test]
     fn req_cli_04_unknown_token_rejected() {
         assert!(!is_valid_filter_token("SQLA-NOPE"));
         assert!(!is_valid_filter_token("not-a-code"));
+        assert!(!is_valid_filter_token("SQLA-W999"));
+        assert!(!is_valid_filter_token("SQLA-8xx"));
         assert!(is_valid_filter_token("all"));
         assert!(is_valid_filter_token("SQLA-3xx"));
         assert!(is_valid_filter_token("SQLA-W303"));
-    }
-
-    // ── REQ-CLI-05: noqa suppression ─────────────────────────────────────────
-
-    #[test]
-    fn req_cli_05_noqa_specific_code() {
-        assert!(noqa_suppresses("    x = 1  # noqa: SQLA-W303", "SQLA-W303"));
-        assert!(!noqa_suppresses(
-            "    x = 1  # noqa: SQLA-W303",
-            "SQLA-W402"
-        ));
+        assert!(is_valid_filter_token("SQLA-W901"));
     }
 
     #[test]
-    fn req_cli_05_bare_noqa() {
-        assert!(noqa_suppresses("    x = 1  # noqa", "SQLA-W303"));
-        assert!(noqa_suppresses("    x = 1  # noqa", "SQLA-W999"));
+    fn req_cli_04_cli_select_replaces_config_select() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("sqlalchemy-lsp.toml"),
+            "[diagnostics]\nselect = [\"all\"]\nignore = [\"SQLA-W303\"]\n",
+        )
+        .unwrap();
+        let r = resolve(&[dir.path().to_path_buf()], &["SQLA-H205".to_string()], &[]).unwrap();
+        assert_eq!(r.config.diagnostics.select, ["SQLA-H205"]);
+        assert_eq!(r.config.diagnostics.ignore, ["SQLA-W303"]);
     }
 
     #[test]
-    fn req_cli_05_noqa_multiple_codes() {
-        assert!(noqa_suppresses(
-            "    x = 1  # noqa: SQLA-W303, SQLA-W402",
-            "SQLA-W402"
-        ));
+    fn req_cli_04_unknown_config_token_is_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("sqlalchemy-lsp.toml"),
+            "[diagnostics]\nignore = [\"SQLA-W999\"]\n",
+        )
+        .unwrap();
+        assert!(resolve(&[dir.path().to_path_buf()], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn req_cli_04_bad_flag_is_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(resolve(&[dir.path().to_path_buf()], &["bogus".to_string()], &[]).is_err());
+    }
+
+    // ── root discovery ────────────────────────────────────────────────────────
+
+    #[test]
+    fn determine_root_stops_at_nearest_pyproject() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let proj = dir.path().join("proj");
+        let pkg = proj.join("pkg").join("sub");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(proj.join("pyproject.toml"), "").unwrap();
+        assert_eq!(determine_root(&[pkg]), proj);
+    }
+
+    #[test]
+    fn determine_root_recognises_lsp_toml_and_alembic_ini() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(a.join("x")).unwrap();
+        std::fs::create_dir_all(b.join("x")).unwrap();
+        std::fs::write(a.join("sqlalchemy-lsp.toml"), "").unwrap();
+        std::fs::write(b.join("alembic.ini"), "").unwrap();
+        assert_eq!(determine_root(&[a.join("x")]), a);
+        assert_eq!(determine_root(&[b.join("x")]), b);
+    }
+
+    #[test]
+    fn determine_root_never_hides_target_under_hidden_dir() {
+        // A stray `.git` above a dot-named temp project must not make the
+        // project root the parent (whose hidden child would then be skipped).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let proj = dir.path().join(".tmpproj");
+        std::fs::create_dir_all(&proj).unwrap();
+        assert_eq!(determine_root(std::slice::from_ref(&proj)), proj);
+    }
+
+    // ── --fix edit merging ────────────────────────────────────────────────────
+
+    #[test]
+    fn apply_edits_three_inserts_in_one_pass() {
+        let src = "a\nb\nc\n";
+        let edits = vec![insert(0, 1, "1"), insert(1, 1, "2"), insert(2, 1, "3")];
+        assert_eq!(apply_edits(src, &edits), "a1\nb2\nc3\n");
+    }
+
+    #[test]
+    fn apply_edits_same_line_inserts_keep_original_positions() {
+        let src = "abcdef\n";
+        let edits = vec![insert(0, 1, "X"), insert(0, 4, "Y")];
+        assert_eq!(apply_edits(src, &edits), "aXbcdYef\n");
+    }
+
+    #[test]
+    fn overlapping_fix_groups_are_dropped_not_corrupted() {
+        let u = uri("/tmp/m.py");
+        let replace = |sc, ec, t: &str| TextEdit {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: sc,
+                },
+                end: Position {
+                    line: 0,
+                    character: ec,
+                },
+            },
+            new_text: t.to_string(),
+        };
+        let groups = vec![
+            FixGroup {
+                entry_idx: 0,
+                edits: vec![(u.clone(), replace(2, 6, "AAA"))],
+            },
+            FixGroup {
+                entry_idx: 1,
+                edits: vec![(u.clone(), replace(4, 8, "BBB"))], // overlaps group 0
+            },
+            FixGroup {
+                entry_idx: 2,
+                edits: vec![(u.clone(), replace(8, 9, "C"))],
+            },
+            FixGroup {
+                entry_idx: 3,
+                edits: vec![(u.clone(), insert(0, 2, "D"))], // same start as group 0
+            },
+        ];
+        let (accepted, taken) = select_non_overlapping(&groups);
+        assert_eq!(taken, [0, 2]);
+        assert_eq!(accepted[&u].len(), 2);
+        assert_eq!(apply_edits("01234567890\n", &accepted[&u]), "01AAA67C90\n");
+    }
+
+    #[test]
+    fn identical_edits_from_two_findings_are_shared() {
+        let u = uri("/tmp/m.py");
+        let e = insert(0, 0, "x");
+        let groups = vec![
+            FixGroup {
+                entry_idx: 0,
+                edits: vec![(u.clone(), e.clone())],
+            },
+            FixGroup {
+                entry_idx: 1,
+                edits: vec![(u.clone(), e)],
+            },
+        ];
+        let (accepted, taken) = select_non_overlapping(&groups);
+        assert_eq!(taken, [0, 1]);
+        assert_eq!(accepted[&u].len(), 1);
     }
 
     // ── REQ-CLI-10: exit codes ────────────────────────────────────────────────
 
     #[test]
-    fn req_cli_10_exit_zero_forced() {
-        // When --exit-zero, empty findings → still 0
+    fn req_cli_10_unsafe_without_fix_is_usage_error() {
         let args = CheckArgs {
             paths: vec![],
             select: vec![],
             ignore: vec![],
             reporter: Reporter::Concise,
             fix: false,
-            apply_unsafe: false,
-            exit_zero: true,
+            apply_unsafe: true,
+            exit_zero: false,
         };
-        // We can't call run_check directly in a unit test (it does file I/O),
-        // but we can verify the logic: findings empty → 0, with exit_zero → 0
-        assert!(args.exit_zero);
+        assert_eq!(run_check(args), 2);
     }
 }

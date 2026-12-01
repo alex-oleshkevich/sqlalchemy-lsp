@@ -249,6 +249,10 @@ mod tests {
             doc: None,
             name_range: name_rng,
             full_range: name_rng,
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -269,6 +273,11 @@ mod tests {
             docstring: None,
             name_range: rng(0, 6, 0, 10),
             full_range: rng(0, 0, 30, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         }
     }
 
@@ -360,6 +369,10 @@ mod tests {
             target_range: Some(target_range),
             back_populates_range: None,
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         };
         let mut post = simple_model("Post", "posts", &[]);
         post.relationships.insert("author".into(), rel);
@@ -397,6 +410,10 @@ mod tests {
             target_range: None,
             back_populates_range: None,
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         };
         user.relationships.insert("posts".into(), posts_rel);
         state.update_file(&user_u, vec![user]);
@@ -424,6 +441,10 @@ mod tests {
             target_range: None,
             back_populates_range: Some(bp_range),
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         };
         let mut post = simple_model("Post", "posts", &[]);
         post.relationships.insert("author".into(), rel);
@@ -447,6 +468,8 @@ mod tests {
             column_ranges: vec![col_range],
             full_range: rng(10, 0, 10, 50),
             name: Some("ix_users_email".into()),
+            name_range: None,
+            referred_columns: Vec::new(),
         };
         let mut model = simple_model("User", "users", &[("email", rng(4, 4, 4, 9))]);
         model.table_args = vec![ta];
@@ -595,6 +618,10 @@ mod tests {
             target_range: None,
             back_populates_range: None,
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         };
         let mut app = simple_model("Applicant", "applicants", &[]);
         app.relationships.insert("check".into(), rel);

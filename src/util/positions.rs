@@ -46,6 +46,9 @@ pub fn position_to_offset(source: &str, pos: Position, encoding: &PositionEncodi
         return source.len();
     }
     let line_text = &source[line_start..];
+    // A column past EOL clamps to the line end — it must never run across the newline.
+    let line_text = line_text.split('\n').next().unwrap_or("");
+    let line_text = line_text.strip_suffix('\r').unwrap_or(line_text);
     let char_offset = character_to_byte(line_text, pos.character, encoding);
     (line_start + char_offset).min(source.len())
 }
@@ -120,6 +123,159 @@ pub fn apply_changes(
         }
     }
     text
+}
+
+// ── Client-encoding ↔ UTF-8 byte-column conversion ───────────────────────────
+//
+// Features index and emit UTF-8 byte columns (tree-sitter native). The server
+// converts at the LSP boundary: incoming positions to byte columns, outgoing
+// ranges to the negotiated encoding. With UTF-8 negotiated all of these are the
+// identity.
+
+/// Start offsets of every line of `source`, for repeated column conversions.
+pub struct LineIndex<'a> {
+    source: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    pub fn new(source: &'a str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(
+            source
+                .bytes()
+                .enumerate()
+                .filter(|&(_, b)| b == b'\n')
+                .map(|(i, _)| i + 1),
+        );
+        Self { source, starts }
+    }
+
+    /// Text of `line` without its terminator; `None` past the last line.
+    fn line(&self, line: u32) -> Option<&'a str> {
+        let start = *self.starts.get(line as usize)?;
+        let end = self
+            .starts
+            .get(line as usize + 1)
+            .map(|n| n - 1)
+            .unwrap_or(self.source.len());
+        let text = &self.source[start..end];
+        Some(text.strip_suffix('\r').unwrap_or(text))
+    }
+
+    /// Client-encoding position → UTF-8 byte-column position.
+    pub fn to_utf8(&self, pos: Position, encoding: &PositionEncodingKind) -> Position {
+        if *encoding == PositionEncodingKind::UTF8 {
+            return pos;
+        }
+        match self.line(pos.line) {
+            Some(l) => Position {
+                line: pos.line,
+                character: character_to_byte(l, pos.character, encoding) as u32,
+            },
+            None => pos,
+        }
+    }
+
+    /// UTF-8 byte-column position → client-encoding position.
+    pub fn to_client(&self, pos: Position, encoding: &PositionEncodingKind) -> Position {
+        if *encoding == PositionEncodingKind::UTF8 {
+            return pos;
+        }
+        match self.line(pos.line) {
+            Some(l) => {
+                let col = safe_byte_col(l, pos.character as usize);
+                Position {
+                    line: pos.line,
+                    character: l[..col].chars().map(|c| c.len_utf16() as u32).sum(),
+                }
+            }
+            None => pos,
+        }
+    }
+
+    pub fn range_to_utf8(&self, r: Range, encoding: &PositionEncodingKind) -> Range {
+        Range {
+            start: self.to_utf8(r.start, encoding),
+            end: self.to_utf8(r.end, encoding),
+        }
+    }
+
+    pub fn range_to_client(&self, r: Range, encoding: &PositionEncodingKind) -> Range {
+        Range {
+            start: self.to_client(r.start, encoding),
+            end: self.to_client(r.end, encoding),
+        }
+    }
+}
+
+/// Convert the ranges of `diags` (byte columns) to the client encoding in place.
+pub fn diagnostics_from_utf8(
+    source: &str,
+    diags: &mut [tower_lsp_server::ls_types::Diagnostic],
+    encoding: &PositionEncodingKind,
+) {
+    if *encoding == PositionEncodingKind::UTF8 || diags.is_empty() {
+        return;
+    }
+    let idx = LineIndex::new(source);
+    for d in diags {
+        d.range = idx.range_to_client(d.range, encoding);
+    }
+}
+
+fn nth_line(source: &str, line: u32) -> Option<&str> {
+    let text = source.split('\n').nth(line as usize)?;
+    Some(text.strip_suffix('\r').unwrap_or(text))
+}
+
+/// Client-encoding position → UTF-8 byte-column position in `source` (identity for UTF-8).
+pub fn position_to_utf8(source: &str, pos: Position, encoding: &PositionEncodingKind) -> Position {
+    if *encoding == PositionEncodingKind::UTF8 {
+        return pos;
+    }
+    match nth_line(source, pos.line) {
+        Some(l) => Position {
+            line: pos.line,
+            character: character_to_byte(l, pos.character, encoding) as u32,
+        },
+        None => pos,
+    }
+}
+
+/// UTF-8 byte-column position → client-encoding position in `source` (identity for UTF-8).
+pub fn position_from_utf8(
+    source: &str,
+    pos: Position,
+    encoding: &PositionEncodingKind,
+) -> Position {
+    if *encoding == PositionEncodingKind::UTF8 {
+        return pos;
+    }
+    match nth_line(source, pos.line) {
+        Some(l) => {
+            let col = safe_byte_col(l, pos.character as usize);
+            Position {
+                line: pos.line,
+                character: l[..col].chars().map(|c| c.len_utf16() as u32).sum(),
+            }
+        }
+        None => pos,
+    }
+}
+
+pub fn range_to_utf8(source: &str, r: Range, encoding: &PositionEncodingKind) -> Range {
+    Range {
+        start: position_to_utf8(source, r.start, encoding),
+        end: position_to_utf8(source, r.end, encoding),
+    }
+}
+
+pub fn range_from_utf8(source: &str, r: Range, encoding: &PositionEncodingKind) -> Range {
+    Range {
+        start: position_from_utf8(source, r.start, encoding),
+        end: position_from_utf8(source, r.end, encoding),
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -231,5 +387,36 @@ mod tests {
         assert_eq!(safe_byte_col(line, 3), 2); // mid-char -> snaps back
         assert_eq!(safe_byte_col(line, 4), 4); // already a boundary
         assert_eq!(safe_byte_col(line, 1000), line.len()); // clamps past end
+    }
+
+    fn pos(line: u32, character: u32) -> Position {
+        Position { line, character }
+    }
+
+    #[test]
+    fn apply_changes_clamps_end_past_eol() {
+        use tower_lsp_server::ls_types::TextDocumentContentChangeEvent;
+        let change = TextDocumentContentChangeEvent {
+            range: Some(Range {
+                start: pos(0, 1),
+                end: pos(0, 999),
+            }),
+            range_length: None,
+            text: "X".into(),
+        };
+        assert_eq!(apply_changes("abc\ndef\n", &[change], &UTF16), "aX\ndef\n");
+    }
+
+    #[test]
+    fn line_index_utf16_round_trip() {
+        let src = "    ñame_id: int\nИмя = foo\n";
+        let idx = LineIndex::new(src);
+        // byte col 7 is after `ñ` (2 bytes) + "a": UTF-16 col 6.
+        assert_eq!(idx.to_client(pos(0, 7), &UTF16), pos(0, 6));
+        assert_eq!(idx.to_utf8(pos(0, 6), &UTF16), pos(0, 7));
+        // `Имя ` = 3 Cyrillic chars (6 bytes) + space; `foo` starts at byte 9, UTF-16 col 6.
+        assert_eq!(idx.to_client(pos(1, 9), &UTF16), pos(1, 6));
+        assert_eq!(idx.to_utf8(pos(1, 6), &UTF16), pos(1, 9));
+        assert_eq!(idx.to_client(pos(1, 9), &UTF8), pos(1, 9));
     }
 }

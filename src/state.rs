@@ -7,7 +7,7 @@ use tree_sitter::Tree;
 
 use crate::alembic::MigrationFile;
 use crate::config::Config;
-use crate::model::types::{Attributes, ColumnArgs, Mixin, Model, ModelLocation};
+use crate::model::types::{Attributes, ColumnArgs, FileFacts, Mixin, Model, ModelLocation};
 
 pub type FileModels = Vec<Model>;
 
@@ -16,6 +16,8 @@ pub struct WorkspaceState {
     pub file_models: DashMap<Uri, FileModels>,
     /// Per-file table-less classes (mixins, abstract bases) that models elsewhere may inherit.
     pub file_mixins: DashMap<Uri, Vec<Mixin>>,
+    /// Per-file facts gathered in pass 1 for the feature layer (see `FileFacts`).
+    pub file_facts: DashMap<Uri, FileFacts>,
     pub model_index: DashMap<String, ModelLocation>,
     pub table_index: DashMap<String, String>,
     pub file_sources: DashMap<Uri, String>,
@@ -40,6 +42,7 @@ impl WorkspaceState {
         Self {
             file_models: DashMap::new(),
             file_mixins: DashMap::new(),
+            file_facts: DashMap::new(),
             model_index: DashMap::new(),
             table_index: DashMap::new(),
             file_sources: DashMap::new(),
@@ -146,6 +149,7 @@ impl WorkspaceState {
     /// Caller is responsible for publishing an empty diagnostics list to the client.
     pub fn remove_file(&self, uri: &Uri) {
         self.file_mixins.remove(uri);
+        self.file_facts.remove(uri);
         if let Some((_, old_models)) = self.file_models.remove(uri) {
             for model in &old_models {
                 self.model_index.remove(&model.name);
@@ -243,6 +247,11 @@ mod tests {
             docstring: None,
             name_range: Range::default(),
             full_range: Range::default(),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         }
     }
 
@@ -256,6 +265,8 @@ mod tests {
             message: None,
             revision_range: None,
             down_revision_range: None,
+            branch_labels: Vec::new(),
+            depends_on: Vec::new(),
             op_calls: vec![],
         }
     }

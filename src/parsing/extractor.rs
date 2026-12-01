@@ -563,6 +563,11 @@ fn try_extract_model(
         docstring: members.docstring,
         name_range: ts_range(name_node),
         full_range: ts_range(*class_node),
+        schema: None,
+        declarative_root: None,
+        has_repr: false,
+        methods: Vec::new(),
+        association_proxies: Vec::new(),
     })
 }
 
@@ -712,6 +717,10 @@ fn extract_imperative_table(call: &Node, source: &[u8], sym: &SymbolTable, m: &m
                 doc: None,
                 name_range: ts_range(name_node),
                 full_range: ts_range(arg),
+                sql_type: None,
+                comment: None,
+                annotated: false,
+                origin: None,
             },
         );
     }
@@ -908,6 +917,8 @@ fn parse_constraint_call(call: &Node, source: &[u8]) -> Option<TableArg> {
         column_ranges,
         full_range,
         name,
+        name_range: None,
+        referred_columns: Vec::new(),
     })
 }
 
@@ -988,6 +999,10 @@ fn try_extract_relationship(
         target_range,
         back_populates_range,
         cascade_range,
+        primaryjoin: None,
+        secondaryjoin: None,
+        order_by: None,
+        origin: None,
     })
 }
 
@@ -1208,6 +1223,10 @@ fn try_extract_classic_column(assign: &Node, source: &[u8], sym: &SymbolTable) -
         doc: None,
         name_range: ts_range(name_node),
         full_range: ts_range(*assign),
+        sql_type: None,
+        comment: None,
+        annotated: false,
+        origin: None,
     })
 }
 
@@ -1280,6 +1299,10 @@ fn try_extract_column(assign: &Node, source: &[u8], sym: &SymbolTable) -> Option
         doc: None,
         name_range,
         full_range,
+        sql_type: None,
+        comment: None,
+        annotated: false,
+        origin: None,
     })
 }
 

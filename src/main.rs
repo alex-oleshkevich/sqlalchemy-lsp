@@ -1,5 +1,6 @@
 mod alembic;
 mod cli;
+mod codes;
 mod config;
 mod features;
 mod model;
@@ -49,10 +50,56 @@ async fn main() {
     let cli = Cli::parse();
     match cli.command.unwrap_or(Command::Lsp { stdio: true }) {
         Command::Lsp { .. } => run_lsp().await,
-        Command::Check(args) => std::process::exit(run_check(args)),
-        Command::Schema(args) => std::process::exit(run_schema(args)),
-        Command::Stats(args) => std::process::exit(run_stats(args)),
+        Command::Check(args) => {
+            init_cli_tracing(&args.paths);
+            std::process::exit(run_check(args))
+        }
+        Command::Schema(args) => {
+            init_cli_tracing(&args.paths);
+            std::process::exit(run_schema(args))
+        }
+        Command::Stats(args) => {
+            init_cli_tracing(&args.paths);
+            std::process::exit(run_stats(args))
+        }
     }
+}
+
+/// Tracing for the CLI subcommands (REQ-CONV-05): `RUST_LOG` wins, then the
+/// project config's `log_level` (default `warn`); `log_file` redirects output
+/// to a file, otherwise stderr. Never stdout. The config is read from the same
+/// workspace root `check` uses; an unreadable config just falls back to defaults.
+/// (`lsp` mode configures its own logging at startup, before any workspace is known.)
+fn init_cli_tracing(paths: &[std::path::PathBuf]) {
+    let root = cli::check::determine_root(paths);
+    let cfg = config::load_config(&root);
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::try_new(cfg.log_level.as_deref().unwrap_or("warn"))
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))
+    });
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false);
+
+    let file = cfg.log_file.as_deref().and_then(|f| {
+        let path = std::path::Path::new(f);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    });
+    // `try_init`: a second init (tests, embedding) must not panic.
+    let _ = match file {
+        Some(file) => builder.with_writer(std::sync::Mutex::new(file)).try_init(),
+        None => builder.with_writer(std::io::stderr).try_init(),
+    };
 }
 
 async fn run_lsp() {

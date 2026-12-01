@@ -508,6 +508,11 @@ mod tests {
             docstring: None,
             name_range: def_range(),
             full_range: def_range(),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         }
     }
 
@@ -531,6 +536,10 @@ mod tests {
             doc: None,
             name_range: def_range(),
             full_range: def_range(),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -544,6 +553,10 @@ mod tests {
             doc: None,
             name_range: def_range(),
             full_range: def_range(),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -569,6 +582,10 @@ mod tests {
             target_range: None,
             back_populates_range: None,
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         }
     }
 
@@ -614,6 +631,8 @@ mod tests {
             column_ranges: vec![def_range()],
             full_range: def_range(),
             name: None,
+            name_range: None,
+            referred_columns: Vec::new(),
         });
         let diags = check_file(&[model], &state);
         assert!(!diags.iter().any(|d| code(d) == "SQLA-W104"), "{diags:?}");
@@ -632,6 +651,8 @@ mod tests {
             column_ranges: vec![def_range()],
             full_range: def_range(),
             name: None,
+            name_range: None,
+            referred_columns: Vec::new(),
         });
         let diags = check_file(&[model], &state);
         assert!(diags.iter().any(|d| code(d) == "SQLA-H106"), "{diags:?}");
@@ -648,6 +669,8 @@ mod tests {
             column_ranges: vec![def_range()],
             full_range: def_range(),
             name: Some("uq_posts_title".to_string()),
+            name_range: None,
+            referred_columns: Vec::new(),
         });
         let diags = check_file(&[model], &state);
         assert!(!diags.iter().any(|d| code(d) == "SQLA-H106"), "{diags:?}");

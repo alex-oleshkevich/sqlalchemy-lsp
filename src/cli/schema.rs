@@ -9,7 +9,7 @@ pub struct SchemaArgs {
     pub paths: Vec<PathBuf>,
 
     /// Output format: mermaid (default), graphviz, ascii
-    #[arg(long, default_value = "mermaid")]
+    #[arg(long, default_value = "mermaid", value_parser = ["mermaid", "graphviz", "ascii"])]
     pub format: String,
 
     /// Write output to FILE instead of stdout
@@ -42,4 +42,32 @@ pub fn run_schema(args: SchemaArgs) -> i32 {
     }
 
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: SchemaArgs,
+    }
+
+    #[test]
+    fn bogus_format_is_a_usage_error_exit_2() {
+        let err = Wrapper::try_parse_from(["schema", "--format", "bogus"])
+            .err()
+            .expect("bogus format must be rejected");
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn known_formats_parse() {
+        for f in ["mermaid", "graphviz", "ascii"] {
+            assert!(Wrapper::try_parse_from(["schema", "--format", f]).is_ok());
+        }
+    }
 }

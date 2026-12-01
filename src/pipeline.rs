@@ -4,7 +4,10 @@ use std::{
 };
 
 use tokio::task;
-use tower_lsp_server::{Client, ls_types::Uri};
+use tower_lsp_server::{
+    Client,
+    ls_types::{Diagnostic, PositionEncodingKind, Uri},
+};
 
 use crate::{
     alembic::{MigrationFile, extractor::extract_migration},
@@ -161,7 +164,13 @@ pub fn collect_py_files(root: &Path) -> Vec<PathBuf> {
 /// The source must already be stored in `state.file_sources` by the caller
 /// before invoking this function (so concurrent reads see the latest text).
 /// CPU-bound work runs in a blocking thread via `spawn_blocking`.
-pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, client: &Client) {
+pub async fn run_pass1(
+    uri: Uri,
+    source: String,
+    state: &Arc<WorkspaceState>,
+    client: &Client,
+    encoding: &PositionEncodingKind,
+) {
     let src = source;
     let alias_snapshot: AliasMap = state
         .annotated_alias_index
@@ -231,7 +240,7 @@ pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, cl
                 .get(&uri)
                 .map(|d| d.clone())
                 .unwrap_or_default();
-            client.publish_diagnostics(uri, diags, None).await;
+            publish(state, client, uri, diags, encoding).await;
         }
         Ok(None) | Err(_) => {
             tracing::debug!(uri = uri.as_str(), "pass1 parse error");
@@ -239,6 +248,21 @@ pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, cl
             client.publish_diagnostics(uri, vec![], None).await;
         }
     }
+}
+
+/// Publish `diags` (stored with UTF-8 byte columns) to the client in the negotiated
+/// position encoding, using the text of the file they belong to.
+async fn publish(
+    state: &WorkspaceState,
+    client: &Client,
+    uri: Uri,
+    mut diags: Vec<Diagnostic>,
+    encoding: &PositionEncodingKind,
+) {
+    if let Some(source) = state.file_sources.get(&uri) {
+        crate::util::positions::diagnostics_from_utf8(&source, &mut diags, encoding);
+    }
+    client.publish_diagnostics(uri, diags, None).await;
 }
 
 // ── Pass 2: debounced cross-file relink and publish ───────────────────────────
@@ -252,6 +276,8 @@ pub async fn run_pass2(
     state: &Arc<WorkspaceState>,
     client: &Client,
     supports_inlay_hint_refresh: bool,
+    supports_diagnostic_refresh: bool,
+    encoding: &PositionEncodingKind,
 ) {
     // Snapshot the diagnostic filter config once so the whole pass is consistent.
     let diag_config = {
@@ -286,7 +312,7 @@ pub async fn run_pass2(
             diags
         };
         state.diagnostics.insert(uri.clone(), diags.clone());
-        client.publish_diagnostics(uri.clone(), diags, None).await;
+        publish(state, client, uri.clone(), diags, encoding).await;
     }
 
     // Run Alembic diagnostics for every migration file, filter, merge with SA diags, publish.
@@ -318,11 +344,15 @@ pub async fn run_pass2(
         state.diagnostics.insert(uri.clone(), diags.clone());
         // Only publish if not already published by the SA model loop above.
         if !state.file_models.contains_key(uri) {
-            client.publish_diagnostics(uri.clone(), diags, None).await;
+            publish(state, client, uri.clone(), diags, encoding).await;
         }
     }
 
     if supports_inlay_hint_refresh {
         let _ = client.inlay_hint_refresh().await;
+    }
+    // Pull-diagnostic clients only re-request when told to.
+    if supports_diagnostic_refresh {
+        let _ = client.workspace_diagnostic_refresh().await;
     }
 }

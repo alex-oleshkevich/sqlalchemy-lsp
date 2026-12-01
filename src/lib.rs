@@ -1,5 +1,6 @@
 pub mod alembic;
 pub mod cli;
+pub mod codes;
 pub mod config;
 pub mod features;
 pub mod model;

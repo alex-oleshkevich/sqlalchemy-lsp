@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-06-18
+> **Version:** 0.3   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The command-line surface — one binary that serves the LSP, and runs the *same* diagnostics engine headless as a CI-friendly linter with ruff/mypy-style output, plus `stats` and `schema` reporting subcommands.
 >
@@ -89,7 +89,7 @@ sqlalchemy-lsp check
 sqlalchemy-lsp check models/post.py migrations/versions/0002_add_posts.py
 ```
 
-A path that is a single file still resolves config and links against the *enclosing* workspace (nearest `pyproject.toml`/`.git`), so cross-file checks — `SQLA-E301` unknown-FK-table, `SQLA-E102` duplicate-tablename, the `SQLA-W701`/`W702` chain rules — work. Only findings located in the given paths are printed.
+The workspace root is the nearest ancestor of the first path (the path's own directory included) holding `pyproject.toml`, `sqlalchemy-lsp.toml`, `alembic.ini`, or `.git`; discovery stops there and never climbs past it. Hidden directories (`.name`) are skipped only *below* the root — a path you name explicitly is never filtered out, so when it sits under a hidden directory of the discovered root, that path's directory becomes the root. `check` loads the project config ([E15](../foundations/E15-app-config.md)) from the root, so `[tool.sqlalchemy-lsp]` and `sqlalchemy-lsp.toml` apply headlessly (including per-glob `overrides`, REQ-CFG-13, and `severity` re-levelling). A path that is a single file still resolves config and links against the *enclosing* workspace (see above), so cross-file checks — `SQLA-E301` unknown-FK-table, `SQLA-E102` duplicate-tablename, the `SQLA-W701`/`W702` chain rules — work. Only findings located in the given paths are printed.
 
 **REQ-CLI-03 — `check` and the LSP server share one diagnostics engine.**
 
@@ -116,9 +116,11 @@ sqlalchemy-lsp check --ignore SQLA-H205,SQLA-H703
 
 Because every code carries the `SQLA-` namespace, a filter never collides with a co-resident ruff/flake8 code. Codes, class tokens, and presets are all parsed against the diagnostics catalog — the single source of valid spellings, shared by config and CLI.
 
+Resolution is the [E15](../foundations/E15-app-config.md) engine, not a CLI copy: `--select` **replaces** the config's `select` and `--ignore` replaces its `ignore` (also inside per-glob `overrides`); `severity` and the other keys come from config. So `--select SQLA-H205 --ignore SQLA-2xx` keeps `SQLA-H205` (specific beats class), and `--select none --select SQLA-2xx` enables only the `2xx` class. An unknown code in a flag **or** in the config's `select`/`ignore` is exit 2; an unparseable config file is exit 2.
+
 **REQ-CLI-05 — `check` honors `# noqa` suppressions headlessly.**
 
-The CLI honors the same inline suppressions the server does ([E15](../foundations/E15-app-config.md)): `# noqa: SQLA-W303` silences one code on a line, bare `# noqa` silences every finding on the line, and `# noqa: file` silences the whole file. A suppression that matched nothing is itself reported as `SQLA-W901` unused-noqa, so dead ignores get cleaned up in CI just as in the editor. The `SQLA-` namespace means `# noqa: SQLA-W303` never touches a flake8/ruff `# noqa: E501` on the same line.
+The CLI honors the same inline suppressions the server does ([E15](../foundations/E15-app-config.md)): `# noqa: SQLA-W303` silences one code on a line, bare `# noqa` silences every finding on the line, and `# noqa: file` silences the whole file. Markers are matched per exact file and line (never by path suffix), are case-insensitive (`# NOQA`), accept `#noqa`, and the code list ends at a trailing `#` (`# noqa: SQLA-W203  # reason`; `# noqa # because` is a bare `# noqa`). A suppression that matched nothing is itself reported as `SQLA-W901` unused-noqa, so dead ignores get cleaned up in CI just as in the editor. The `SQLA-` namespace means `# noqa: SQLA-W303` never touches a flake8/ruff `# noqa: E501` on the same line.
 
 ### 5.4 `sqlalchemy-lsp check --fix` — apply the Safe fixes (and, on request, the Unsafe ones)
 
@@ -127,6 +129,8 @@ The CLI honors the same inline suppressions the server does ([E15](../foundation
 **REQ-CLI-06 — `--fix` applies Safe F11 edits; `--fix --unsafe` adds the Unsafe ones; both byte-identical to the editor.**
 
 `check --fix` runs the normal pass, then applies each finding's paired [F11](F11-code-actions.md) edit that the [E16](../foundations/E16-conventions.md) `FixKind` marks **Safe** — behavior-preserving, no human choice — and skips every **Unsafe** one. Adding `--unsafe` applies the Unsafe fixes in the same pass. The classification is per code, set in the [F11](F11-code-actions.md) catalog; `check` only reads it. Any fix not applied this run is still reported. The edits the CLI writes are byte-identical to the editor's quick-fix edits — both come from the one [F11](F11-code-actions.md) action layer ([E17 REQ-TST-05](../foundations/E17-testing.md) extends parity to `--fix`, and the parity covers both `FixKind`s). After fixing, the summary reports what was fixed, what remains, and how many of the remainder are Unsafe-fixable (§5.6).
+
+`--fix` acts on the *reported* findings only — after `--select`/`--ignore`/config, `# noqa`, and the target paths — and uses only the `quickfix` action attached to that finding's own diagnostic; proactive refactors (such as adding `back_populates`) are never applied. All edits for a file are collected, conflicting ones (overlapping ranges, or two edits at one position) are dropped — those findings stay in the report — and the rest are applied in one pass from the end of the file backwards. A finding is counted as fixed, and removed from the report, only when its edit was written to disk.
 
 `--unsafe` has no effect without `--fix`; passing it on a plain `check` is a usage error (exit 2). When no Unsafe fixes are available, `--fix --unsafe` behaves exactly like `--fix`.
 
@@ -204,7 +208,7 @@ Exit `1` fires on *any* finding regardless of severity — a hint counts, matchi
 
 **REQ-CLI-11 — `stats` reports the workspace summary read from the index.**
 
-`sqlalchemy-lsp stats` scans and indexes the workspace, then prints a summary read straight from the index ([E07](../foundations/E07-data-model.md)): the count of models, columns, relationships, and foreign keys; the number of migration heads; and finding counts grouped by `SQLA-` code. It runs the same pass the linter runs, so the finding counts match a `check` run exactly. `--output-format json` emits the same numbers for a dashboard. The cost is near zero — the index already holds every number.
+`sqlalchemy-lsp stats` scans and indexes the workspace, then prints a summary read straight from the index ([E07](../foundations/E07-data-model.md)): the count of models, columns, relationships, and foreign keys; the number of migration heads; and finding counts grouped by `SQLA-` code. It runs the same pass the linter runs, so the finding counts match a `check` run exactly. `--output-format json` emits the same numbers for a dashboard. `stats` accepts several paths, honors the same config, `--select`/`--ignore`, `# noqa`, and `overrides` as `check` (so the finding counts match), and counts models, columns, relationships and FKs only in files under the given paths. An unknown `--output-format` (anything but `text`/`json`) is a usage error (exit 2). The cost is near zero — the index already holds every number.
 
 ### 5.7 `sqlalchemy-lsp schema` — schema diagram
 
@@ -593,6 +597,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.3: `check` now loads `[tool.sqlalchemy-lsp]`/`sqlalchemy-lsp.toml` and layers `--select`/`--ignore` over it with specificity (REQ-CLI-04); root discovery stops at the nearest marker and never filters out an explicitly named path (REQ-CLI-02); `# noqa` matching is per exact file/line, case-insensitive, with `# noqa: file` and `SQLA-W901` (REQ-CLI-05); `--fix` merges edits per file, applies only quickfixes of reported findings, and counts only applied fixes (REQ-CLI-06); `stats` shares config/filtering with `check`, takes multiple paths and rejects unknown formats (REQ-CLI-11).
 - **2026-06-18** — Approved.
 - **2026-06-18** (v0.2) — Adapted two Biome patterns. Split `--fix` into **Safe** and **Unsafe** by the [E16](../foundations/E16-conventions.md) `FixKind` (classified per code in [F11](F11-code-actions.md)): `--fix` applies only Safe edits, `--fix --unsafe` adds the Unsafe ones; reworked the summary to ruff/mypy form — `[*] 2 fixable with the \`--fix\` option.` / `[*] 1 fixable with \`--fix --unsafe\`.` and `Fixed 2 problems; 3 remaining (1 fixable with --unsafe).` — and updated the §6.1/§6.3 mockups to match. Recast the nine output shapes as **reporters** (`--reporter`, alias `--output-format`) that all render from the one [E16](../foundations/E16-conventions.md) diagnostic model, with the `full` frame and `help:`/`note:` lines coming from `CodeFrame`/`Note` **advices** rather than hand-formatting; added an `advices` field and a `fix.applicability` (`FixKind`) field to the JSON shape. Taught `--select`/`--ignore` the [E15](../foundations/E15-app-config.md) **class tokens and presets** (`SQLA-3xx`, `all`/`recommended`/`none`). Extended Testing and E2E to cover `--fix` skipping Unsafe, `--fix --unsafe` applying them with unchanged exit codes, `--unsafe` without `--fix` erroring, and `--ignore SQLA-4xx` filtering a whole class. Cross-linked E16/E15/F11/E17.
 - **2026-06-17** — Initial draft. Defined the `lsp`/`check`/`stats`/`schema` subcommand surface mirroring babel-lsp's CLI; the `check` output contract with nine ruff-style `--output-format` renderers, the exact concise line `rel-path:line:col: CODE message`, and the ruff/mypy summary (`All checks passed!` / `Found T problems (…) in F files (checked N files).` / `Fixed K; R remaining.`); `--select`/`--ignore` config override, `# noqa` honoring with `SQLA-W901`, `--fix` deterministic-edit parity with [F11](F11-code-actions.md), `--exit-zero`, and exit codes 0/1/2; the `stats` workspace summary and the `schema` subcommand deferring to [F12](F12-schema-visualization.md). Added the five console mockups, the machine-format examples, and the `check` exit-code flow diagram.

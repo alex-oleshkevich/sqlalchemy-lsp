@@ -133,6 +133,10 @@ mod tests {
             doc: None,
             name_range: r,
             full_range: r,
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -151,6 +155,10 @@ mod tests {
             doc: None,
             name_range: r,
             full_range: r,
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -182,6 +190,10 @@ mod tests {
             target_range: None,
             back_populates_range: None,
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         }
     }
 
@@ -202,6 +214,11 @@ mod tests {
             docstring: None,
             name_range: rng(line, 6, line, 6 + name.len() as u32),
             full_range: rng(line, 0, line + 10, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         }
     }
 

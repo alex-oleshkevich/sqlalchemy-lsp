@@ -8,9 +8,22 @@ use super::{ColumnRef, DownRevision, MigrationFile, OpCall, TableRef};
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
-/// Extract migration metadata from a parsed Alembic migration file.
-/// Returns `None` only if the file has no recognisable Alembic content.
+/// Extract migration metadata from a parsed Alembic migration file, without a filename.
+/// See [`extract_migration_at`].
 pub fn extract_migration(source: &str, tree: &Tree) -> Option<MigrationFile> {
+    extract_migration_at(source, tree, None)
+}
+
+/// Extract migration metadata from a parsed Alembic migration file.
+///
+/// `file_stem` is the file name without extension (`abc123_add_users`); when the module has no
+/// docstring as its first statement the message falls back to its slug (`add users`).
+/// Returns `None` only if the file has no recognisable Alembic content.
+pub fn extract_migration_at(
+    source: &str,
+    tree: &Tree,
+    file_stem: Option<&str>,
+) -> Option<MigrationFile> {
     let bytes = source.as_bytes();
     let root = tree.root_node();
 
@@ -19,22 +32,33 @@ pub fn extract_migration(source: &str, tree: &Tree) -> Option<MigrationFile> {
     let mut down_revision = DownRevision::None;
     let mut down_revision_range = None;
     let mut message: Option<String> = None;
+    let mut branch_labels: Vec<String> = Vec::new();
+    let mut depends_on: Vec<String> = Vec::new();
     let mut op_calls: Vec<OpCall> = Vec::new();
 
     // Walk top-level statements.
     // In tree-sitter-python 0.25, assignments and expressions are wrapped in
     // `expression_statement` at every level — unwrap to get the real node.
+    let mut seen_first = false;
     let mut c = root.walk();
     for outer in root.named_children(&mut c) {
+        if outer.kind() == "comment" {
+            continue;
+        }
         let node = unwrap_expr_stmt(outer);
-        match node.kind() {
-            "string" if message.is_none() => {
+        // A module docstring is only the FIRST statement.
+        if !seen_first {
+            seen_first = true;
+            if node.kind() == "string" {
                 let s = strip_string_quotes(node_text(node, bytes));
                 let first_line = s.lines().next().unwrap_or("").trim().to_string();
                 if !first_line.is_empty() {
                     message = Some(first_line);
                 }
+                continue;
             }
+        }
+        match node.kind() {
             "assignment" => {
                 let lhs = node.child_by_field_name("left");
                 let rhs = node.child_by_field_name("right");
@@ -52,6 +76,16 @@ pub fn extract_migration(source: &str, tree: &Tree) -> Option<MigrationFile> {
                             down_revision = extract_down_revision(&rhs_node, bytes);
                         }
                     }
+                    "branch_labels" => {
+                        if let Some(rhs_node) = rhs {
+                            branch_labels = extract_string_list(&rhs_node, bytes);
+                        }
+                    }
+                    "depends_on" => {
+                        if let Some(rhs_node) = rhs {
+                            depends_on = extract_string_list(&rhs_node, bytes);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -64,7 +98,8 @@ pub fn extract_migration(source: &str, tree: &Tree) -> Option<MigrationFile> {
                     .unwrap_or("");
                 if matches!(fn_name, "upgrade" | "downgrade") {
                     if let Some(body) = node.child_by_field_name("body") {
-                        collect_op_calls(&body, bytes, &mut op_calls);
+                        let mut batches = Vec::new();
+                        collect_op_calls(&body, bytes, &mut batches, &mut op_calls);
                     }
                 }
             }
@@ -77,17 +112,33 @@ pub fn extract_migration(source: &str, tree: &Tree) -> Option<MigrationFile> {
         return None;
     }
 
+    let message = message.or_else(|| file_stem.and_then(slug_message));
+
     Some(MigrationFile {
         revision,
         down_revision,
         message,
         revision_range,
         down_revision_range,
+        branch_labels,
+        depends_on,
         op_calls,
     })
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// `abc123_add_users` → `add users` (Alembic's default `%(rev)s_%(slug)s` template).
+fn slug_message(stem: &str) -> Option<String> {
+    let (_, slug) = stem.split_once('_')?;
+    let msg = slug.replace('_', " ");
+    let msg = msg.trim();
+    if msg.is_empty() {
+        None
+    } else {
+        Some(msg.to_string())
+    }
+}
 
 /// Unwrap an `expression_statement` to its inner node.
 fn unwrap_expr_stmt(node: Node) -> Node {
@@ -107,15 +158,33 @@ fn extract_string_value(node: &Node, source: &[u8]) -> Option<String> {
 }
 
 fn strip_string_quotes(s: &str) -> &str {
-    for delim in &["\"\"\"", "'''"] {
-        if s.starts_with(delim) && s.ends_with(delim) {
-            return s[delim.len()..s.len() - delim.len()].trim();
+    for delim in ["\"\"\"", "'''"] {
+        if let Some(inner) = s
+            .strip_prefix(delim)
+            .and_then(|rest| rest.strip_suffix(delim))
+        {
+            return inner.trim();
         }
     }
     s.trim_matches('"').trim_matches('\'')
 }
 
-/// Parse `down_revision = None | "id" | ("id1", "id2")`.
+/// Strings of a string / tuple / list literal; anything else yields none.
+fn extract_string_list(rhs: &Node, source: &[u8]) -> Vec<String> {
+    match rhs.kind() {
+        "string" => vec![strip_string_quotes(node_text(*rhs, source)).to_string()],
+        "tuple" | "list" => {
+            let mut c = rhs.walk();
+            rhs.named_children(&mut c)
+                .filter(|n| n.kind() == "string")
+                .map(|n| strip_string_quotes(node_text(n, source)).to_string())
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Parse `down_revision = None | "id" | ("id1", "id2") | ["id1", "id2"]`.
 fn extract_down_revision(rhs: &Node, source: &[u8]) -> DownRevision {
     match rhs.kind() {
         "none" => DownRevision::None,
@@ -123,14 +192,8 @@ fn extract_down_revision(rhs: &Node, source: &[u8]) -> DownRevision {
             let text = strip_string_quotes(node_text(*rhs, source)).to_string();
             DownRevision::Single(text)
         }
-        "tuple" => {
-            let mut ids = Vec::new();
-            let mut c = rhs.walk();
-            for child in rhs.named_children(&mut c) {
-                if child.kind() == "string" {
-                    ids.push(strip_string_quotes(node_text(child, source)).to_string());
-                }
-            }
+        "tuple" | "list" => {
+            let ids = extract_string_list(rhs, source);
             if ids.is_empty() {
                 DownRevision::None
             } else {
@@ -141,44 +204,136 @@ fn extract_down_revision(rhs: &Node, source: &[u8]) -> DownRevision {
     }
 }
 
-/// Collect all `op.*` calls recursively within a function body.
-fn collect_op_calls(body: &Node, source: &[u8], out: &mut Vec<OpCall>) {
+/// Collect all `op.*` calls in a block, descending into every nested compound statement.
+/// `batches` maps `with op.batch_alter_table("t") as alias:` aliases to their table while
+/// the `with` body is walked.
+fn collect_op_calls(
+    body: &Node,
+    source: &[u8],
+    batches: &mut Vec<(String, TableRef)>,
+    out: &mut Vec<OpCall>,
+) {
     let mut c = body.walk();
     for stmt in body.named_children(&mut c) {
         match stmt.kind() {
             "expression_statement" => {
-                if let Some(expr) = stmt.named_child(0) {
-                    if let Some(op) = try_parse_op_call(&expr, source) {
+                let mut ec = stmt.walk();
+                for expr in stmt.named_children(&mut ec) {
+                    // `x = op.create_table(...)` / `x = y = op.f(...)`: look at the final RHS.
+                    let mut value = Some(expr);
+                    while let Some(v) = value {
+                        if matches!(v.kind(), "assignment" | "augmented_assignment") {
+                            value = v.child_by_field_name("right");
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(op) = value.and_then(|v| try_parse_op_call(&v, source, batches)) {
                         out.push(op);
                     }
                 }
             }
-            "with_statement" | "if_statement" | "block" | "try_statement" => {
-                collect_op_calls(&stmt, source, out);
+            "with_statement" => collect_with(&stmt, source, batches, out),
+            "block"
+            | "if_statement"
+            | "elif_clause"
+            | "else_clause"
+            | "try_statement"
+            | "except_clause"
+            | "except_group_clause"
+            | "finally_clause"
+            | "for_statement"
+            | "while_statement"
+            | "match_statement"
+            | "case_clause" => {
+                collect_op_calls(&stmt, source, batches, out);
             }
             _ => {}
         }
     }
 }
 
-/// Try to parse a `op.create_table(...)`, `op.add_column(...)`, etc. call.
-fn try_parse_op_call(node: &Node, source: &[u8]) -> Option<OpCall> {
+/// Handle a `with` statement: record op calls in its items, bind `batch_alter_table` aliases,
+/// and walk the body.
+fn collect_with(
+    stmt: &Node,
+    source: &[u8],
+    batches: &mut Vec<(String, TableRef)>,
+    out: &mut Vec<OpCall>,
+) {
+    let mut items: Vec<Node> = Vec::new();
+    let mut c = stmt.walk();
+    for child in stmt.named_children(&mut c) {
+        match child.kind() {
+            "with_clause" => {
+                let mut cc = child.walk();
+                items.extend(
+                    child
+                        .named_children(&mut cc)
+                        .filter(|n| n.kind() == "with_item"),
+                );
+            }
+            "with_item" => items.push(child),
+            _ => {}
+        }
+    }
+
+    let bound_before = batches.len();
+    for item in items {
+        let Some(value) = item
+            .child_by_field_name("value")
+            .or_else(|| item.named_child(0))
+        else {
+            continue;
+        };
+        let (call, alias) = if value.kind() == "as_pattern" {
+            let alias = value
+                .child_by_field_name("alias")
+                .map(|a| node_text(a, source).to_string());
+            (value.named_child(0), alias)
+        } else {
+            (Some(value), None)
+        };
+        let Some(call) = call else { continue };
+        if let Some(op) = try_parse_op_call(&call, source, batches) {
+            if op.operation == "batch_alter_table" {
+                if let (Some(alias), Some(table)) = (alias, op.table_name.clone()) {
+                    batches.push((alias, table));
+                }
+            }
+            out.push(op);
+        }
+    }
+    if let Some(body) = stmt.child_by_field_name("body") {
+        collect_op_calls(&body, source, batches, out);
+    }
+    batches.truncate(bound_before);
+}
+
+/// Try to parse a `op.create_table(...)`, `op.add_column(...)`, `batch_op.drop_column(...)` call.
+fn try_parse_op_call(node: &Node, source: &[u8], batches: &[(String, TableRef)]) -> Option<OpCall> {
     if node.kind() != "call" {
         return None;
     }
     let func = node.child_by_field_name("function")?;
     let func_text = node_text(func, source);
 
-    // Must be `op.<something>`
-    if !func_text.starts_with("op.") {
+    // `op.<operation>` or `<batch alias>.<operation>`.
+    let (object, operation) = func_text.split_once('.')?;
+    if operation.contains('.') {
         return None;
     }
-    let operation = func_text[3..].to_string();
+    let batch_table = if object == "op" {
+        None
+    } else {
+        Some(&batches.iter().rev().find(|(alias, _)| alias == object)?.1)
+    };
+    let operation = operation.to_string();
     let full_range = ts_range(*node);
 
     let args_node = node.child_by_field_name("arguments")?;
     let (table_name, column_name, null_constraint_name_range) =
-        extract_op_args(&operation, &args_node, source, full_range);
+        extract_op_args(&operation, &args_node, source, full_range, batch_table);
 
     Some(OpCall {
         operation,
@@ -195,6 +350,8 @@ const CONSTRAINT_OPS: &[&str] = &[
     "create_foreign_key",
     "create_unique_constraint",
     "create_check_constraint",
+    "create_primary_key",
+    "create_exclude_constraint",
 ];
 
 /// Ops with no meaningful table reference (raw SQL, index-first, or non-DDL utility calls).
@@ -207,75 +364,100 @@ const NO_TABLE_OPS: &[&str] = &[
     "get_context",
     "run_async",
     "invoke",
-    "batch_alter_table",
 ];
 
 /// Extract table, column, and null-constraint-name info from an op call's argument list.
+///
+/// `batch_table` is `Some` for `batch_op.<op>(...)` calls: the table comes from the enclosing
+/// `batch_alter_table`, so every positional argument shifts one place left.
 fn extract_op_args(
     operation: &str,
     args: &Node,
     source: &[u8],
     call_range: crate::model::types::Range,
+    batch_table: Option<&TableRef>,
 ) -> (
     Option<TableRef>,
     Option<ColumnRef>,
     Option<crate::model::types::Range>,
 ) {
-    if NO_TABLE_OPS.contains(&operation) {
+    let batch = batch_table.is_some();
+    let skip = if batch {
+        operation == "execute"
+    } else {
+        NO_TABLE_OPS.contains(&operation)
+    };
+    if skip {
         return (None, None, None);
     }
 
     let mut c = args.walk();
-    let positional: Vec<Node> = args
-        .named_children(&mut c)
-        .filter(|n| n.kind() != "keyword_argument")
-        .collect();
+    let mut positional: Vec<Node> = Vec::new();
+    let mut keywords: Vec<(String, Node)> = Vec::new();
+    for child in args.named_children(&mut c) {
+        match child.kind() {
+            "comment" => {}
+            "keyword_argument" => {
+                if let (Some(name), Some(value)) = (
+                    child.child_by_field_name("name"),
+                    child.child_by_field_name("value"),
+                ) {
+                    keywords.push((node_text(name, source).to_string(), value));
+                }
+            }
+            _ => positional.push(child),
+        }
+    }
+    // Positional slot first, then any of the keyword spellings.
+    let pick = |idx: Option<usize>, kws: &[&str]| -> Option<Node> {
+        idx.and_then(|i| positional.get(i).copied()).or_else(|| {
+            keywords
+                .iter()
+                .find(|(n, _)| kws.contains(&n.as_str()))
+                .map(|(_, v)| *v)
+        })
+    };
 
     let is_constraint_op = CONSTRAINT_OPS.contains(&operation);
 
     // For constraint ops the first positional is the constraint name, second is the table.
-    // For all other ops the first positional is the table.
-    let (table_idx, constraint_name_idx) = if is_constraint_op {
-        (1, Some(0))
-    } else {
-        (0, None)
+    // For all other ops the first positional is the table. Batch calls have no table argument.
+    let table_idx = match (batch, is_constraint_op) {
+        (true, _) => None,
+        (false, true) => Some(1),
+        (false, false) => Some(0),
     };
 
-    let table = positional.get(table_idx).and_then(|n| {
-        if n.kind() == "string" {
-            let name = strip_string_quotes(node_text(*n, source)).to_string();
-            Some(TableRef {
-                name,
-                range: ts_range(*n),
-            })
-        } else {
-            None
-        }
-    });
+    let table = match batch_table {
+        Some(t) => Some(t.clone()),
+        None => pick(table_idx, &["table_name", "source_table"])
+            .filter(|n| n.kind() == "string")
+            .map(|n| TableRef {
+                name: strip_string_quotes(node_text(n, source)).to_string(),
+                range: ts_range(n),
+            }),
+    };
 
-    // For add_column / drop_column / alter_column: second arg (after table) is column name
-    let col_idx = table_idx + 1;
+    // For add_column / drop_column / alter_column: the argument after the table is the column.
     let column = if matches!(operation, "add_column" | "drop_column" | "alter_column") {
-        positional.get(col_idx).and_then(|n| {
-            if n.kind() == "string" {
-                let name = strip_string_quotes(node_text(*n, source)).to_string();
-                Some(ColumnRef {
-                    name,
-                    range: ts_range(*n),
-                })
-            } else {
-                None
-            }
+        let col_idx = table_idx.map_or(0, |i| i + 1);
+        pick(Some(col_idx), &["column_name", "column"]).and_then(|n| match n.kind() {
+            "string" => Some(ColumnRef {
+                name: strip_string_quotes(node_text(n, source)).to_string(),
+                range: ts_range(n),
+            }),
+            "call" => column_from_column_call(&n, source),
+            _ => None,
         })
     } else {
         None
     };
 
     // Detect a null or absent constraint name.
-    let null_constraint_name_range = if let Some(ci) = constraint_name_idx {
-        match positional.get(ci) {
-            Some(n) if n.kind() == "none" => Some(ts_range(*n)),
-            Some(_) => None,          // non-None literal — name is present, skip
+    let null_constraint_name_range = if is_constraint_op {
+        match pick(Some(0), &["constraint_name"]) {
+            Some(n) if n.kind() == "none" => Some(ts_range(n)),
+            Some(_) => None,          // non-None expression — name is present, skip
             None => Some(call_range), // constraint name absent — fire on the call
         }
     } else {
@@ -283,6 +465,27 @@ fn extract_op_args(
     };
 
     (table, column, null_constraint_name_range)
+}
+
+/// `sa.Column("name", ...)` / `Column("name", ...)` → the name string and its range.
+fn column_from_column_call(call: &Node, source: &[u8]) -> Option<ColumnRef> {
+    let func = call.child_by_field_name("function")?;
+    let func_text = node_text(func, source);
+    if func_text != "Column" && !func_text.ends_with(".Column") {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    let first = args
+        .named_children(&mut c)
+        .find(|n| !matches!(n.kind(), "comment" | "keyword_argument"))?;
+    if first.kind() != "string" {
+        return None;
+    }
+    Some(ColumnRef {
+        name: strip_string_quotes(node_text(first, source)).to_string(),
+        range: ts_range(first),
+    })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -466,5 +669,170 @@ def downgrade() -> None:
             idx.unwrap().table_name.is_none(),
             "op.create_index table_name must be None — first arg is index name not table"
         );
+    }
+
+    fn ext(body: &str) -> MigrationFile {
+        let src = format!(
+            "from alembic import op\nimport sqlalchemy as sa\nrevision = \"r1\"\ndown_revision = None\n{body}"
+        );
+        let tree = parse(&src);
+        extract_migration(&src, &tree).expect("migration")
+    }
+
+    fn find<'a>(mf: &'a MigrationFile, op: &str) -> &'a OpCall {
+        mf.op_calls
+            .iter()
+            .find(|o| o.operation == op)
+            .unwrap_or_else(|| panic!("no {op} op in {:?}", mf.op_calls))
+    }
+
+    fn table_of(o: &OpCall) -> Option<&str> {
+        o.table_name.as_ref().map(|t| t.name.as_str())
+    }
+
+    #[test]
+    fn op_call_in_assignment_is_collected() {
+        let mf = ext("def upgrade():\n    widgets = op.create_table(\"widgets\")\n");
+        assert_eq!(table_of(find(&mf, "create_table")), Some("widgets"));
+    }
+
+    #[test]
+    fn op_calls_in_nested_blocks_are_collected() {
+        let mf = ext("def upgrade():\n\
+             \x20   if x:\n        op.create_table(\"a\")\n\
+             \x20   elif y:\n        op.create_table(\"b\")\n\
+             \x20   else:\n        op.create_table(\"c\")\n\
+             \x20   try:\n        op.create_table(\"d\")\n\
+             \x20   except Exception:\n        op.create_table(\"e\")\n\
+             \x20   finally:\n        op.create_table(\"f\")\n\
+             \x20   for t in ts:\n        op.create_table(\"g\")\n\
+             \x20   while z:\n        op.create_table(\"h\")\n");
+        let mut names: Vec<_> = mf.op_calls.iter().filter_map(table_of).collect();
+        names.sort();
+        assert_eq!(names, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+    }
+
+    #[test]
+    fn batch_alter_table_records_table_and_batch_ops() {
+        let mf = ext("def upgrade():\n\
+             \x20   with op.batch_alter_table(\"users\") as batch_op:\n\
+             \x20       batch_op.add_column(sa.Column(\"age\", sa.Integer))\n\
+             \x20       batch_op.drop_column(\"nick\")\n\
+             \x20       batch_op.drop_constraint(None, type_=\"unique\")\n");
+        assert_eq!(table_of(find(&mf, "batch_alter_table")), Some("users"));
+        let add = find(&mf, "add_column");
+        assert_eq!(table_of(add), Some("users"));
+        assert_eq!(
+            add.column_name.as_ref().map(|c| c.name.as_str()),
+            Some("age")
+        );
+        let drop = find(&mf, "drop_column");
+        assert_eq!(table_of(drop), Some("users"));
+        assert_eq!(
+            drop.column_name.as_ref().map(|c| c.name.as_str()),
+            Some("nick")
+        );
+        let dc = find(&mf, "drop_constraint");
+        assert_eq!(table_of(dc), Some("users"));
+        assert!(dc.null_constraint_name_range.is_some());
+    }
+
+    #[test]
+    fn keyword_constraint_and_table_args() {
+        let mf = ext(
+            "def upgrade():\n    op.drop_constraint(constraint_name=\"fk_x\", table_name=\"users\")\n",
+        );
+        let dc = find(&mf, "drop_constraint");
+        assert_eq!(table_of(dc), Some("users"));
+        assert!(dc.null_constraint_name_range.is_none());
+    }
+
+    #[test]
+    fn keyword_none_constraint_name_ranges_over_none_literal() {
+        let src = "from alembic import op\nrevision = \"r1\"\ndef upgrade():\n    op.drop_constraint(constraint_name=None, table_name=\"users\")\n";
+        let tree = parse(src);
+        let mf = extract_migration(src, &tree).unwrap();
+        let r = find(&mf, "drop_constraint")
+            .null_constraint_name_range
+            .expect("range");
+        let line = src.lines().nth(r.start_line as usize).unwrap();
+        let text = &line[r.start_col as usize..r.end_col as usize];
+        assert_eq!(text, "None");
+    }
+
+    #[test]
+    fn list_down_revision_is_multiple() {
+        let src = "revision = \"m1\"\ndown_revision = [\"a1\", \"a1x\"]\n";
+        let tree = parse(src);
+        let mf = extract_migration(src, &tree).unwrap();
+        match &mf.down_revision {
+            DownRevision::Multiple(v) => assert_eq!(v, &["a1", "a1x"]),
+            other => panic!("expected Multiple, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn primary_key_and_exclude_constraints_take_name_first() {
+        let mf = ext(
+            "def upgrade():\n    op.create_primary_key(None, \"users\", [\"id\"])\n    op.create_exclude_constraint(\"ex_x\", \"rooms\")\n",
+        );
+        let pk = find(&mf, "create_primary_key");
+        assert_eq!(table_of(pk), Some("users"));
+        assert!(pk.null_constraint_name_range.is_some());
+        let ex = find(&mf, "create_exclude_constraint");
+        assert_eq!(table_of(ex), Some("rooms"));
+        assert!(ex.null_constraint_name_range.is_none());
+    }
+
+    #[test]
+    fn add_column_records_column_from_column_call() {
+        let mf = ext(
+            "def upgrade():\n    op.add_column(\"t\", sa.Column(\"name\", sa.String()))\n    op.add_column(\"t\", Column(\"other\", sa.String()))\n",
+        );
+        let names: Vec<_> = mf
+            .op_calls
+            .iter()
+            .filter_map(|o| o.column_name.as_ref().map(|c| c.name.as_str()))
+            .collect();
+        assert_eq!(names, ["name", "other"]);
+    }
+
+    #[test]
+    fn message_requires_first_statement_docstring() {
+        let src = "from alembic import op\n\"\"\"not a docstring\"\"\"\nrevision = \"r1\"\n";
+        let tree = parse(src);
+        let mf = extract_migration_at(src, &tree, Some("abc123_add_users")).unwrap();
+        assert_eq!(mf.message.as_deref(), Some("add users"));
+        let mf = extract_migration(src, &tree).unwrap();
+        assert_eq!(mf.message, None);
+    }
+
+    #[test]
+    fn message_prefers_docstring_over_slug() {
+        let src = "\"\"\"real msg\"\"\"\nrevision = \"r1\"\n";
+        let tree = parse(src);
+        let mf = extract_migration_at(src, &tree, Some("abc123_add_users")).unwrap();
+        assert_eq!(mf.message.as_deref(), Some("real msg"));
+    }
+
+    #[test]
+    fn branch_labels_and_depends_on_are_extracted() {
+        let src = "revision = \"r1\"\nbranch_labels = (\"x\", \"y\")\ndepends_on = \"z\"\n";
+        let tree = parse(src);
+        let mf = extract_migration(src, &tree).unwrap();
+        assert_eq!(mf.branch_labels, ["x", "y"]);
+        assert_eq!(mf.depends_on, ["z"]);
+        let src = "revision = \"r1\"\nbranch_labels = None\ndepends_on = None\n";
+        let tree = parse(src);
+        let mf = extract_migration(src, &tree).unwrap();
+        assert!(mf.branch_labels.is_empty() && mf.depends_on.is_empty());
+    }
+
+    #[test]
+    fn degenerate_triple_quotes_do_not_panic() {
+        assert_eq!(strip_string_quotes("\"\"\""), "");
+        assert_eq!(strip_string_quotes("\"\"\"\""), "");
+        assert_eq!(strip_string_quotes("''''"), "");
+        assert_eq!(strip_string_quotes("\"\"\" hi \"\"\""), "hi");
     }
 }

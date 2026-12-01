@@ -226,6 +226,10 @@ mod tests {
             doc: None,
             name_range: name_rng,
             full_range: name_rng,
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -244,6 +248,10 @@ mod tests {
             doc: None,
             name_range: name_rng,
             full_range: name_rng,
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -260,6 +268,11 @@ mod tests {
             docstring: None,
             name_range: name_rng,
             full_range: rng(0, 0, 30, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         }
     }
 
@@ -290,6 +303,10 @@ mod tests {
             target_range: target_rng,
             back_populates_range: None,
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         }
     }
 
@@ -315,6 +332,10 @@ mod tests {
             target_range: None,
             back_populates_range: Some(bp_rng),
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         }
     }
 
@@ -541,6 +562,11 @@ mod tests {
             docstring: None,
             name_range: rng(0, 6, 0, 14),
             full_range: rng(0, 0, 10, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         };
         model.columns.insert("id".into(), id_col);
         state.update_file(&u, vec![model]);

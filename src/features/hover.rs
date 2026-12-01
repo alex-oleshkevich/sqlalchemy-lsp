@@ -451,8 +451,10 @@ fn word_at(source: &str, pos: Position) -> Option<(String, crate::model::types::
     }
     let col = crate::util::positions::safe_byte_col(line, pos.character as usize);
     let start = line[..col]
-        .rfind(|c: char| !c.is_alphanumeric() && c != '_')
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !c.is_alphanumeric() && c != '_')
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let rest = &line[col..];
     let end = col
@@ -641,6 +643,10 @@ mod tests {
             doc: None,
             name_range: rng(5, 4, 5, 6),
             full_range: rng(5, 4, 5, 40),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         };
         Model {
             name: name.to_string(),
@@ -654,6 +660,11 @@ mod tests {
             docstring: None,
             name_range: rng(0, 6, 0, 10),
             full_range: rng(0, 0, 20, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         }
     }
 
@@ -744,6 +755,10 @@ mod tests {
             doc: None,
             name_range: rng(3, 4, 3, 13),
             full_range: rng(3, 0, 3, 50),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         };
         let model = Model {
             name: "Post".to_string(),
@@ -757,6 +772,11 @@ mod tests {
             docstring: None,
             name_range: rng(0, 6, 0, 10),
             full_range: rng(0, 0, 20, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         };
         state.update_file(&u, vec![model]);
 
@@ -791,6 +811,10 @@ mod tests {
             doc: None,
             name_range: rng(3, 4, 3, 10),
             full_range: rng(3, 0, 3, 50),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         };
         let model = Model {
             name: "Post".to_string(),
@@ -804,6 +828,11 @@ mod tests {
             docstring: None,
             name_range: rng(0, 6, 0, 10),
             full_range: rng(0, 0, 20, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         };
         state.update_file(&u, vec![model]);
 
@@ -843,6 +872,10 @@ mod tests {
             target_range: None,
             back_populates_range: None,
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         };
         model.relationships.insert("author".to_string(), rel);
         state.update_file(&u, vec![model]);
@@ -908,6 +941,10 @@ mod tests {
             target_range: None,
             back_populates_range: None,
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         };
         user_model.relationships.insert("posts".to_string(), rel);
         state.update_file(&user_u, vec![user_model]);
@@ -936,6 +973,10 @@ mod tests {
             target_range: None,
             back_populates_range: Some(bp_range),
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         };
         post_model.relationships.insert("author".to_string(), rel2);
         state.update_file(&u, vec![post_model]);
@@ -982,6 +1023,10 @@ mod tests {
             target_range: None,
             back_populates_range: Some(bp_range),
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         };
         post_model.relationships.insert("author".to_string(), rel);
         state.update_file(&u, vec![post_model]);
@@ -1052,6 +1097,10 @@ mod tests {
             doc: None,
             name_range: rng(3, 4, 3, 13),
             full_range: rng(3, 0, 3, 60),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         };
         let model = Model {
             name: "Post".to_string(),
@@ -1065,6 +1114,11 @@ mod tests {
             docstring: None,
             name_range: rng(0, 6, 0, 10),
             full_range: rng(0, 0, 20, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         };
         state.update_file(&u, vec![model]);
 
@@ -1090,6 +1144,10 @@ mod tests {
             doc: None,
             name_range: rng(name_line + 2, 4, name_line + 2, 6),
             full_range: rng(name_line + 2, 4, name_line + 2, 40),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         };
         Model {
             name: model_name.to_string(),
@@ -1103,6 +1161,11 @@ mod tests {
             docstring: None,
             name_range: rng(name_line, 6, name_line, 6 + model_name.len() as u32),
             full_range: rng(name_line, 0, name_line + 8, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         }
     }
 
@@ -1224,5 +1287,12 @@ mod tests {
         // "х" (Cyrillic) occupies bytes 2..4; character=3 lands inside it.
         let src = "x х y";
         let _ = word_at(src, pos(0, 3));
+    }
+
+    #[test]
+    fn word_at_after_multibyte_separator() {
+        // `€` is three bytes (4..7); the word after it starts at byte 7, not inside `€`.
+        let (word, _) = word_at("x = €abc", pos(0, 8)).expect("word after separator");
+        assert_eq!(word, "abc");
     }
 }

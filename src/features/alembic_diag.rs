@@ -185,13 +185,15 @@ fn w702_multiple_heads(
 
 fn h703_unknown_table(mf: &MigrationFile, state: &WorkspaceState, out: &mut Vec<Diagnostic>) {
     // Tables created in this very migration — they are new and won't be indexed yet.
-    let locally_created: std::collections::HashSet<&str> = mf
+    let locally_created: HashSet<&str> = mf
         .op_calls
         .iter()
         .filter(|o| o.operation == "create_table")
         .filter_map(|o| o.table_name.as_ref())
         .map(|t| t.name.as_str())
         .collect();
+    // `batch_op.*` calls repeat their `batch_alter_table` table reference; report each once.
+    let mut reported: Vec<(&str, types::Range)> = Vec::new();
 
     for op in &mf.op_calls {
         if op.operation == "create_table" {
@@ -203,7 +205,9 @@ fn h703_unknown_table(mf: &MigrationFile, state: &WorkspaceState, out: &mut Vec<
         if locally_created.contains(tref.name.as_str()) {
             continue; // table created in this same migration
         }
-        if !state.table_index.contains_key(&tref.name) {
+        let key = (tref.name.as_str(), tref.range);
+        if !state.table_index.contains_key(&tref.name) && !reported.contains(&key) {
+            reported.push(key);
             out.push(diag(
                 "SQLA-H703",
                 DiagnosticSeverity::HINT,
@@ -283,6 +287,8 @@ mod tests {
             message: None,
             revision_range: Some(def_range()),
             down_revision_range: Some(def_range()),
+            branch_labels: vec![],
+            depends_on: vec![],
             op_calls: vec![],
         }
     }
@@ -300,6 +306,11 @@ mod tests {
             docstring: None,
             name_range: def_range(),
             full_range: def_range(),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         }
     }
 
@@ -716,5 +727,40 @@ def downgrade(): pass
                 uri
             );
         }
+    }
+
+    #[test]
+    fn extracted_assignment_branch_keyword_and_list_forms_stay_silent() {
+        use crate::alembic::extractor::extract_migration;
+        let src = r#"
+revision = "m1"
+down_revision = ["a1", "a2"]
+def upgrade():
+    if True:
+        widgets = op.create_table("widgets")
+    op.add_column("widgets", sa.Column("c", sa.Integer))
+    op.drop_constraint(constraint_name="fk_x", table_name="widgets")
+def downgrade(): pass
+"#;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let mf = extract_migration(src, &tree).unwrap();
+        let state = WorkspaceState::new();
+        state
+            .revision_index
+            .insert("a1".into(), uri("file:///a1.py"));
+        state
+            .revision_index
+            .insert("a2".into(), uri("file:///a2.py"));
+        let diags = check_migration(&mf, &state, &HashMap::new());
+        assert!(
+            !diags
+                .iter()
+                .any(|d| matches!(code(d), "SQLA-H703" | "SQLA-W704" | "SQLA-W701")),
+            "{diags:?}"
+        );
     }
 }

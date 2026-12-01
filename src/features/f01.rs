@@ -774,6 +774,11 @@ mod tests {
             docstring: None,
             name_range: def_range(),
             full_range: def_range(),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
         }
     }
 
@@ -797,6 +802,10 @@ mod tests {
             doc: None,
             name_range: def_range(),
             full_range: def_range(),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -829,6 +838,10 @@ mod tests {
             doc: None,
             name_range: def_range(),
             full_range: def_range(),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
         }
     }
 
@@ -854,6 +867,10 @@ mod tests {
             target_range: None,
             back_populates_range: None,
             cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
         }
     }
 
@@ -926,6 +943,8 @@ mod tests {
             column_ranges: vec![def_range()],
             full_range: def_range(),
             name: None,
+            name_range: None,
+            referred_columns: Vec::new(),
         });
         model.columns.insert("title".to_string(), int_col("title"));
         let diags = check_file(&[model], &state);

@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.1   ·   **Last updated:** 2026-06-18
+> **Version:** 0.2   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The schema diagram the server renders from the indexed models — an entity-relationship view of tables, columns, primary/foreign keys, and relationships — offered both as the `sqlalchemy.showSchema` editor command and as a `sqlalchemy-lsp schema` CLI subcommand that emits Mermaid, Graphviz DOT, or ASCII.
 >
@@ -100,6 +100,8 @@ The `schema` subcommand ([F14](F14-cli-linter.md) owns the CLI shell) builds the
 - `--format mermaid` (the default) — a Mermaid `erDiagram` block (see [§7.1](#71-mermaid-er-diagram-of-clean-blog)).
 - `--format graphviz` — a Graphviz `digraph` in DOT, ready for `dot -Tsvg` (see [§7.2](#72-graphviz-dot)).
 - `--format ascii` — the boxed-table rendering ported from the legacy server (see [§6.1](#61-ascii-schema-rendering)).
+
+Any other `--format` value is a usage error: the CLI prints an error naming the accepted values and exits `2` without scanning the workspace; it never falls back to Mermaid silently.
 
 An unknown format value is a usage error: the CLI prints the accepted values and exits `2` (the config-or-usage exit code [F14](F14-cli-linter.md) defines).
 
@@ -423,5 +425,6 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-01** — v0.2: REQ-SCHEMA-05 now states that an unknown `--format` value is a usage error (exit 2), validated before any scanning — previously the CLI silently rendered Mermaid.
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft. Ported the legacy ASCII schema renderer, added Mermaid (default) and Graphviz DOT formats, and exposed the diagram through both the `sqlalchemy.showSchema` execute-command and the `sqlalchemy-lsp schema` CLI subcommand (owned jointly with [F14](F14-cli-linter.md)) with `--format` and `--output FILE`. Added the example `clean-blog` Mermaid ER diagram and DOT output, the ASCII rendering mockup and editor-command-result mockup, the deterministic-output and empty/partial-workspace rules, and the testing, E2E, and non-functional sections (including the `--output`-writes-only-the-named-path privacy rule).

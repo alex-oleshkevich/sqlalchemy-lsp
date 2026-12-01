@@ -12,6 +12,10 @@ pub struct MigrationFile {
     pub message: Option<String>,
     pub revision_range: Option<Range>,
     pub down_revision_range: Option<Range>,
+    /// `branch_labels = "x"` / `("x", "y")` / `["x"]`; empty when `None` or absent.
+    pub branch_labels: Vec<String>,
+    /// `depends_on = "x"` / `("x", "y")` / `["x"]`; empty when `None` or absent.
+    pub depends_on: Vec<String>,
     pub op_calls: Vec<OpCall>,
 }
 

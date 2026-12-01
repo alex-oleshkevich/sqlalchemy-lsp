@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-06-18
+> **Version:** 0.4   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The in-memory shapes the whole server reads — the model, column, relationship, and Alembic facts, plus the workspace index that joins them. Every feature reads these structures; none re-parses.
 >
@@ -70,6 +70,11 @@ pub struct Model {
     pub docstring: Option<String>,
     pub name_range: Range,                      // the class-name identifier
     pub full_range: Range,                      // the whole class
+    pub schema: Option<String>,                 // __table_args__ {"schema": "…"}
+    pub declarative_root: Option<String>,       // the DeclarativeBase subclass or declarative_base() variable
+    pub has_repr: bool,                         // the class body defines __repr__
+    pub methods: Vec<DecoratedMethod>,          // hybrid_property, validates, declared_attr, …
+    pub association_proxies: Vec<AssociationProxy>, // x = association_proxy("rel", "attr")
 }
 ```
 
@@ -98,10 +103,16 @@ pub struct Column {
     pub doc: Option<String>,             // from mapped_column(doc=…)
     pub name_range: Range,               // the attribute identifier
     pub full_range: Range,               // the whole statement
+    pub sql_type: Option<MappedType>,    // positional type arg of mapped_column(...)/Column(...)
+    pub comment: Option<String>,         // comment= string value
+    pub annotated: bool,                 // carries a Mapped[...] / WriteOnlyMapped[...] / DynamicMapped[...] annotation
+    pub origin: Option<Uri>,             // declaring file when inherited from a base in another file
 }
 ```
 
 The `key` field is the only addition over the legacy shape. When `mapped_column(name="full_name")` (or `key="full_name"`) renames the database column, the Python attribute (`name`) and the DB column (`full_name`) diverge. Hover ([F04](../features/F04-hover.md)) shows both, so `key` stores the DB name and `name` stays the attribute. When they agree, `key` is `None`.
+
+`sql_type`, `comment`, and `annotated` are read from the `mapped_column(...)`/`Column(...)` call and its annotation. `origin` is set by the pass-2 link step only when the column was inherited from a base in another file; it is `None` for columns declared in the model's own file. `Column::db_name()` returns `key` when set and otherwise the attribute `name`, so a caller that needs the database column name never re-implements the fallback.
 
 **REQ-DATA-03 — `ColumnArgs` carries the boolean flags and the default expression.**
 
@@ -161,6 +172,10 @@ pub struct Relationship {
     pub target_range: Option<Range>,
     pub back_populates_range: Option<Range>,
     pub cascade_range: Option<Range>,
+    pub primaryjoin: Option<String>,     // raw source text of primaryjoin=
+    pub secondaryjoin: Option<String>,   // raw source text of secondaryjoin=
+    pub order_by: Option<String>,        // raw source text of order_by=
+    pub origin: Option<Uri>,             // declaring file when inherited from a base in another file
 }
 ```
 
@@ -181,6 +196,8 @@ pub struct TableArg {
     pub columns: Vec<String>,       // the column names referenced
     pub column_ranges: Vec<Range>,  // one per column, parallel to `columns`
     pub full_range: Range,
+    pub name_range: Option<Range>,       // the constraint's name (positional Index name or name= value)
+    pub referred_columns: Vec<String>,   // ForeignKeyConstraint referred "table.col" strings; empty otherwise
 }
 ```
 
@@ -280,6 +297,7 @@ pub struct WorkspaceState {
     pub parse_trees: DashMap<Uri, Tree>,             // uri → tree-sitter tree
     pub migration_files: DashMap<Uri, MigrationFile>, // uri → migration facts
     pub revision_index: DashMap<String, Uri>,        // revision id → file
+    pub file_facts: DashMap<Uri, FileFacts>,        // uri → file-level facts gathered in pass 1
 }
 ```
 
@@ -309,6 +327,31 @@ When a file is deleted or closed-without-disk-backing, the server removes its mo
 **REQ-DATA-13 — The index is the single source of truth features read.**
 
 Per the constitution's first engineering principle, a feature handler receives `&WorkspaceState` and answers from these maps. It never re-runs the extractor and never opens a file off disk. When a feature genuinely needs a syntax node the facts didn't capture (a rare case), it reads the cached `parse_trees` entry — still no re-parse. This is the contract that keeps the editor server and the `check` CLI ([F14](../features/F14-cli-linter.md)) in lockstep: both read the same index, so they can never disagree.
+
+### 5.8 File-level facts and decorated members
+
+The per-file facts that do not belong to one model — declarative bases, Core `Table(...)` declarations, query-API uses, and attribute writes — are stored as `FileFacts`. The model-level facts that the same pass gathers (decorated methods and association proxies) live on `Model` as described in §5.1.
+
+**REQ-DATA-14 — `FileFacts` holds the non-model facts of one file, replaced atomically.**
+
+`WorkspaceState.file_facts` maps each URI to its `FileFacts`. `update_facts` inserts or replaces a file's record; `remove_file` purges it along with the other per-file maps. Its fields are the declarative bases declared in the file (`DeclarativeBaseFact`), the Core `Table` declarations (`CoreTable`, whose columns are `CoreTableColumn`), the ranges of `.query(` and `Model.query` uses, the `import sqlalchemy as <alias>` aliases other than `sa`, and the attribute write sites (`<expr>.<attr>.append(` and similar, and `<expr>.<attr> = …`):
+
+```rust
+// src/model/types.rs
+pub struct FileFacts {
+    pub declarative_bases: Vec<DeclarativeBaseFact>,
+    pub query_api_uses: Vec<Range>,
+    pub sqlalchemy_aliases: Vec<(String, Range)>,
+    pub core_tables: Vec<CoreTable>,
+    pub attribute_writes: Vec<(String, Range)>,
+}
+```
+
+**REQ-DATA-15 — `DecoratedMethod` and `AssociationProxy` describe class-body members that carry SQLAlchemy meaning.**
+
+`Model.methods` lists the decorated methods of the class body, with each decorator's source text (without the leading `@`) so features can match `hybrid_property`, `validates(...)`, or `declared_attr`. `Model.association_proxies` lists the `x = association_proxy("rel", "attr")` assignments. Both carry the name range and the full range of their statement. `Model.has_repr` records whether the class body defines `__repr__`, and `Model.schema` records the `schema` key of a `__table_args__` dict. `Model.declarative_root` names the declarative root the model descends from when it can be resolved.
+
+The new fields carry neutral values until the extractor fills them; the shapes above are the contract the feature layer reads.
 
 ## 7. Visualizations
 
@@ -384,6 +427,7 @@ When you hover `Post.author_id`, the hover feature reads the `Column`, sees the 
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.4: documented the new fact fields: `Model.schema`, `declarative_root`, `has_repr`, `methods` (`DecoratedMethod`), `association_proxies` (`AssociationProxy`); `Column.sql_type`, `comment`, `annotated`, `origin` and `Column::db_name()`; `Relationship.primaryjoin`, `secondaryjoin`, `order_by`, `origin`; `TableArg.name_range`, `referred_columns`; the `FileFacts` shape (§5.8, REQ-DATA-14/15) and `WorkspaceState.file_facts` with `update_facts`, purged by `remove_file`.
 - **2026-12-01** — v0.3: added `Model.inherited` (attributes of bases in other files, filled by the pass-2 link step) and `WorkspaceState.file_mixins` (per-file table-less classes those bases come from, kept by `update_mixins` and purged by `remove_file`).
 - **2026-06-18** — v0.2: added a `message` field to `MigrationFile` (REQ-DATA-08) — the revision's human label, taken from the filename slug and/or the module docstring's first line — so a migration can be found by message, feeding the narrowed [F08](../features/F08-symbols.md) Alembic-revision workspace symbols.
 - **2026-06-18** — Approved.

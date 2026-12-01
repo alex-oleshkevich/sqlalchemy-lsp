@@ -61,6 +61,16 @@ pub struct Model {
     pub docstring: Option<String>,
     pub name_range: Range,
     pub full_range: Range,
+    /// `schema` from `__table_args__` dict (`{"schema": "x"}`), or None.
+    pub schema: Option<String>,
+    /// Name of the declarative root (the `DeclarativeBase` subclass or `declarative_base()` variable) the model descends from, when resolvable.
+    pub declarative_root: Option<String>,
+    /// The class body defines `__repr__`.
+    pub has_repr: bool,
+    /// Decorated methods in the class body (hybrid_property, validates, declared_attr, ...).
+    pub methods: Vec<DecoratedMethod>,
+    /// `x = association_proxy("rel", "attr")` assignments.
+    pub association_proxies: Vec<AssociationProxy>,
 }
 
 impl Model {
@@ -112,6 +122,21 @@ pub struct Column {
     pub doc: Option<String>,
     pub name_range: Range,
     pub full_range: Range,
+    /// SQL type passed positionally to `mapped_column(...)`/`Column(...)`, e.g. `SqlType { name: "DateTime", args: ["timezone=True"] }` or `SqlType { name: "String", args: ["255"] }`. None when absent.
+    pub sql_type: Option<MappedType>,
+    /// `comment=` string value.
+    pub comment: Option<String>,
+    /// True when the attribute carries a `Mapped[...]`/`WriteOnlyMapped[...]`/`DynamicMapped[...]` annotation.
+    pub annotated: bool,
+    /// File the column is declared in, when it was inherited from a base in another file (set by pass-2 linking). None for columns declared in the model's own file.
+    pub origin: Option<Uri>,
+}
+
+impl Column {
+    /// The database column name: `key` when set, else the attribute `name`.
+    pub fn db_name(&self) -> &str {
+        self.key.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// Boolean flags and the default expression from `mapped_column(...)`.
@@ -223,6 +248,12 @@ pub struct Relationship {
     pub target_range: Option<Range>,
     pub back_populates_range: Option<Range>,
     pub cascade_range: Option<Range>,
+    /// Raw source text of the `primaryjoin=` / `secondaryjoin=` / `order_by=` argument values.
+    pub primaryjoin: Option<String>,
+    pub secondaryjoin: Option<String>,
+    pub order_by: Option<String>,
+    /// File the relationship is declared in, when inherited from a base in another file.
+    pub origin: Option<Uri>,
 }
 
 /// One entry in `__table_args__`: an Index, UniqueConstraint, or PrimaryKeyConstraint.
@@ -234,6 +265,10 @@ pub struct TableArg {
     pub full_range: Range,
     /// The `name=` argument value, if given.
     pub name: Option<String>,
+    /// Range of the constraint's name (positional Index name or `name=` value).
+    pub name_range: Option<Range>,
+    /// `ForeignKeyConstraint` referred columns ("table.col" strings), empty for other kinds.
+    pub referred_columns: Vec<String>,
 }
 
 /// The type a `Mapped[...]` annotation resolves to.
@@ -279,5 +314,68 @@ impl fmt::Display for MappedType {
 pub struct ModelLocation {
     pub uri: Uri,
     pub model_name: String,
+    pub range: Range,
+}
+
+/// A decorated method in a class body, e.g. a `hybrid_property` or `validates` method.
+#[derive(Clone, Debug, Default)]
+pub struct DecoratedMethod {
+    pub name: String,
+    /// Decorator source text without the leading `@`, e.g. `hybrid_property`, `full_name.expression`, `validates("tags", include_removes=True)`.
+    pub decorators: Vec<String>,
+    pub name_range: Range,
+    pub full_range: Range,
+}
+
+/// A `x = association_proxy("rel", "attr")` assignment in a class body.
+#[derive(Clone, Debug, Default)]
+pub struct AssociationProxy {
+    pub name: String,
+    pub relationship: String,
+    pub attribute: String,
+    pub name_range: Range,
+    pub full_range: Range,
+}
+
+/// Facts extracted from one file, consumed by the feature layer (pass 2).
+#[derive(Clone, Debug, Default)]
+pub struct FileFacts {
+    pub declarative_bases: Vec<DeclarativeBaseFact>,
+    /// Ranges of `<expr>.query(` calls on a session-like receiver and `<Model>.query` attribute uses.
+    pub query_api_uses: Vec<Range>,
+    /// `import sqlalchemy as <alias>` with alias != "sa": (alias, range of the alias identifier).
+    pub sqlalchemy_aliases: Vec<(String, Range)>,
+    /// Core `Table("name", metadata, Column(...), ...)` declarations.
+    pub core_tables: Vec<CoreTable>,
+    /// Write sites `<expr>.<attr>.append(`/`.extend(`/`.add(`/`.remove(` and `<expr>.<attr> = ...`: (attr, range).
+    pub attribute_writes: Vec<(String, Range)>,
+}
+
+/// A declarative base class (`class Base(DeclarativeBase)`) or legacy `Base = declarative_base()`.
+#[derive(Clone, Debug, Default)]
+pub struct DeclarativeBaseFact {
+    pub name: String,
+    /// `Base = declarative_base()` (legacy) rather than `class Base(DeclarativeBase)`.
+    pub legacy_call: bool,
+    /// The base sets `metadata = MetaData(naming_convention=...)` (or passes one to declarative_base).
+    pub naming_convention: bool,
+    pub range: Range,
+}
+
+/// A Core `Table("name", metadata, Column(...), ...)` declaration.
+#[derive(Clone, Debug, Default)]
+pub struct CoreTable {
+    pub name: String,
+    pub schema: Option<String>,
+    pub columns: Vec<CoreTableColumn>,
+    pub name_range: Range,
+    pub full_range: Range,
+}
+
+/// A column inside a Core `Table(...)` declaration.
+#[derive(Clone, Debug, Default)]
+pub struct CoreTableColumn {
+    pub name: String,
+    pub foreign_key: Option<ForeignKeyRef>,
     pub range: Range,
 }
