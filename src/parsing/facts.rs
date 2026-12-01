@@ -197,7 +197,7 @@ fn is_nc_metadata_call(node: Node, src: &[u8]) -> bool {
 
 // ── Walk: query uses, aliases, core tables, attribute writes ─────────────────
 
-fn visit_all<'t>(node: Node<'t>, src: &[u8], facts: &mut FileFacts) {
+fn visit_all(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     visit(node, src, facts);
     let mut c = node.walk();
     for child in node.children(&mut c) {
@@ -205,7 +205,7 @@ fn visit_all<'t>(node: Node<'t>, src: &[u8], facts: &mut FileFacts) {
     }
 }
 
-fn visit<'t>(node: Node<'t>, src: &[u8], facts: &mut FileFacts) {
+fn visit(node: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     match node.kind() {
         "import_statement" => sqlalchemy_aliases(node, src, facts),
         "call" => call_facts(node, src, facts),
@@ -241,7 +241,7 @@ fn sqlalchemy_aliases(import: Node, src: &[u8], facts: &mut FileFacts) {
     }
 }
 
-fn call_facts<'t>(call: Node<'t>, src: &[u8], facts: &mut FileFacts) {
+fn call_facts(call: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let Some(func) = call.child_by_field_name("function") else {
         return;
     };
@@ -266,7 +266,7 @@ fn call_facts<'t>(call: Node<'t>, src: &[u8], facts: &mut FileFacts) {
 
 /// `<Name>.query` on a capitalized identifier, unless it is the callee of a
 /// session-receiver `.query(` call already counted by `call_facts`.
-fn query_attribute<'t>(access: Node<'t>, src: &[u8], facts: &mut FileFacts) {
+fn query_attribute(access: Node<'_>, src: &[u8], facts: &mut FileFacts) {
     let (Some(object), Some(attr)) = (
         access.child_by_field_name("object"),
         access.child_by_field_name("attribute"),

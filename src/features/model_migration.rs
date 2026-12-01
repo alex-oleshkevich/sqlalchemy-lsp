@@ -102,7 +102,7 @@ fn point(line: u32, col: u32) -> Point {
 }
 
 /// The smallest node spanning `range`.
-fn node_at<'t>(root: Node<'t>, range: types::Range) -> Option<Node<'t>> {
+fn node_at(root: Node<'_>, range: types::Range) -> Option<Node<'_>> {
     root.descendant_for_point_range(
         point(range.start_line, range.start_col),
         point(range.end_line, range.end_col),
@@ -110,7 +110,7 @@ fn node_at<'t>(root: Node<'t>, range: types::Range) -> Option<Node<'t>> {
 }
 
 /// The `call` node whose span is `range` (an `OpCall::full_range`).
-fn call_at<'t>(root: Node<'t>, range: types::Range) -> Option<Node<'t>> {
+fn call_at(root: Node<'_>, range: types::Range) -> Option<Node<'_>> {
     let mut n = node_at(root, range)?;
     loop {
         if n.kind() == "call" {
@@ -121,7 +121,7 @@ fn call_at<'t>(root: Node<'t>, range: types::Range) -> Option<Node<'t>> {
 }
 
 /// Positional arguments of a call (keywords and comments skipped).
-fn positional_args<'t>(call: Node<'t>) -> Vec<Node<'t>> {
+fn positional_args(call: Node<'_>) -> Vec<Node<'_>> {
     let Some(args) = call.child_by_field_name("arguments") else {
         return Vec::new();
     };

@@ -1817,7 +1817,12 @@ fn class_body_append_edit(source: &str, class: Node, lines: &[String]) -> Option
         line: row as u32,
         character: line.len() as u32,
     };
-    let new_text: String = lines.iter().map(|l| format!("\n{indent}{l}")).collect();
+    let new_text = lines.iter().fold(String::new(), |mut s, l| {
+        s.push('\n');
+        s.push_str(indent);
+        s.push_str(l);
+        s
+    });
     Some(insert_at(at, new_text))
 }
 
