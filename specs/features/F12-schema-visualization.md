@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-12-01
+> **Version:** 0.3   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The schema diagram the server renders from the indexed models — an entity-relationship view of tables, columns, primary/foreign keys, and relationships — offered both as the `sqlalchemy.showSchema` editor command and as a `sqlalchemy-lsp schema` CLI subcommand that emits Mermaid, Graphviz DOT, or ASCII.
 >
@@ -63,9 +63,9 @@ Every format draws the same logical content: the models, their columns with key 
 The renderer collects every model in the index that has a resolved table name ([E07 §5.7](../foundations/E07-data-model.md#57-the-workspace-index)), sorted by model name for a stable, reproducible output. For each model it draws:
 
 - The **entity header** — the model name and its table name (`User (users)`).
-- Each **column** — its name and mapped type, with markers for **PK** (primary key), **FK** (foreign key), **UQ** (unique), and **NN** (not-null).
+- Each **column** — declared *and inherited* (`Model::all_columns`, so a PK on a shared `Base` is drawn) with its name and mapped type, with markers for **PK** (primary key), **FK** (foreign key), **UQ** (unique), and **NN** (not-null).
 - Each **relationship** — an edge to the target model, labeled with the relationship attribute and its cardinality (`posts → list[Post]`, `author → User`).
-- Each **foreign key** — a key edge from the FK column to its target column (`Post.author_id → users.id`).
+- Each **foreign key** — a key edge from the FK column to its target column (`Post.author_id → users.id`), for both string FKs (`ForeignKey("users.id")`) and attribute FKs (`ForeignKey(User.id)`), resolved through the workspace and matched by database column name.
 
 A model whose table name can't be resolved is omitted (P4) rather than drawn half-formed. The same content drives all three formats, so they never disagree on what the schema *is* — only on how it looks.
 
@@ -115,8 +115,8 @@ Each format renders the same content ([§5.1](#51-what-the-diagram-contains)) wi
 
 **REQ-SCHEMA-07 — Each format renders the shared content with format-appropriate markers.**
 
-- **Mermaid** uses `erDiagram`: one entity block per model listing `type name` rows with `PK`/`FK`/`UK` key tags, and relationship lines (`USER ||--o{ POST : "posts"`) whose cardinality glyphs encode one-to-many, one-to-one, and many-to-many.
-- **Graphviz** uses a `digraph` of record-shaped nodes (one row per column) with directed edges for foreign keys and relationships, labeled with the attribute name.
+- **Mermaid** uses `erDiagram`: one entity block per model listing `type name` rows with `PK`/`FK`/`UK` key tags (comma-separated when several apply: `PK, FK`), and relationship lines (`USER ||--o{ POST : "posts / author"`) whose cardinality glyphs encode one-to-many (`||--o{`), many-to-one (`}o--||`), one-to-one (`||--||`), and many-to-many (`}o--o{`). A bidirectional pair (`back_populates` on both sides) is drawn as **one** edge, not one per side. Attribute types are sanitized to valid identifiers (`dict[str, int]` → `dict_str_int_`).
+- **Graphviz** uses a `digraph` of record-shaped nodes (one row per column) with directed edges for every resolved foreign key (labeled `col → table.col`) and for many-to-many relationships.
 - **ASCII** draws one box per model — a header row of `Model (table)`, a column list with `[PK,FK,UQ,NN]` flag groups, a relationship section, and a trailing `Foreign Keys:` list of `Model.col → table.col` edges — the legacy layout, kept verbatim so existing snapshots hold.
 
 A relationship through a `secondary` association table is drawn as a many-to-many edge in every format (the `(m2m)` marker in ASCII, `}o--o{` in Mermaid).
@@ -128,6 +128,46 @@ The renderer never crashes on missing or broken input; it draws what it has.
 **REQ-SCHEMA-08 — An empty or partial workspace renders gracefully.**
 
 When the index holds no models with resolved tables, the renderer returns a clear, format-appropriate placeholder — for ASCII, the legacy `No SQLAlchemy models found in workspace.` line; for Mermaid and Graphviz, a valid-but-empty diagram with a comment to the same effect — and the CLI exits `0`. When only some models resolve (a half-typed file, an unresolved base), the renderer draws the resolved ones and omits the rest (P4); a relationship whose target isn't in the index is drawn as a node edge only if both ends resolve, otherwise dropped. A file full of `ERROR` nodes contributes whatever extraction recovered (constitution P3) and never aborts the render.
+
+### 5.7 The migration graph command
+
+Alongside the model ER view, the server renders the **Alembic revision DAG** — the picture [F13](F13-alembic-support.md) only draws in prose. It is a second execute-command over the same index.
+
+**REQ-SCHEMA-09 — `sqlalchemy.showMigrationGraph` returns a Mermaid flowchart of the revision DAG, heads and branch points marked.**
+
+The server registers `sqlalchemy.showMigrationGraph` in `executeCommandProvider.commands` ([REQ-EDIT-03](F15-editor-integration.md)). Invoked via `workspace/executeCommand` with no arguments, it renders `migration_files` / `revision_index` as a Mermaid `flowchart RL` string and returns it — reading the index as it stands, triggering no re-scan ([REQ-SCHEMA-03](#53-the-sqlalchemyshowschema-editor-command)). Rules:
+
+- **Nodes** — one per migration with an extracted `revision`, labelled `"<revision>\n<message>"` (message from `MigrationFile.message`; omitted when absent), declared in ascending revision-id order. Quotes and newlines in labels are escaped for Mermaid (`#quot;`).
+- **Edges** — `child --> parent` for each `down_revision` member, in the F13 orientation (arrows point from a revision to the one it builds on). `depends_on` links are dotted edges `child -.->|depends_on| dependency`. Edges are sorted by child id, then parent id.
+- **Markers** — a node's label gets a suffix and a Mermaid class: `(base)` for `down_revision = None`; `(head)` for a revision no migration names in `down_revision`; `(branch point)` for ≥ 2 children; `(merge)` for ≥ 2 parents. Combined roles join with ` · ` (`(branch point · merge)`). When one history has two or more heads — the [`SQLA-W702`](F13-alembic-support.md) condition — each head is marked `(head ⚠)` with the warning class. Classes follow the F13 palette: base blue, plain green, head amber, warning red.
+- **Dangling parents** — a `down_revision` naming an id absent from the index is drawn as a node `"<id>\n(missing)"` with the warning class and a normal edge (the `SQLA-W701` condition, visible in the graph).
+- **Empty** — with no migrations the result is a valid diagram with one node `"no migrations indexed"`.
+- **Deterministic** — two runs over the same index are byte-identical ([REQ-SCHEMA-02](#52-stable-deterministic-output)).
+
+```jsonc
+// workspace/executeCommand — request / response
+{ "command": "sqlalchemy.showMigrationGraph" }
+// → "flowchart RL\n    classDef base …\n    r0001_init[\"0001_init\\ninit\\n(base)\"]:::base\n    …"
+```
+
+### 5.8 Scoped schema: `model` and `hops`
+
+For large workspaces the full ER diagram is unwieldy. The `showSchema` command and CLI accept a focus model and a neighborhood radius.
+
+**REQ-SCHEMA-10 — `sqlalchemy.showSchema` accepts `{model, hops}` to scope the diagram to a model's N-hop neighborhood.**
+
+The command's first argument is either the legacy format **string** (`"mermaid"`, `"graphviz"`, `"ascii"`, [REQ-SCHEMA-03](#53-the-sqlalchemyshowschema-editor-command), unchanged) or an **options object**:
+
+```jsonc
+{ "command": "sqlalchemy.showSchema",
+  "arguments": [ { "model": "User", "hops": 2, "format": "mermaid" } ] }
+```
+
+`model` is a model class name (required for scoping); `hops` is a non-negative integer, default `1`; `format` defaults to `"mermaid"`. The **neighborhood** is computed over an undirected graph whose edges are the relationships and foreign keys that resolve (the same edges [REQ-SCHEMA-01](#51-what-the-diagram-contains) draws, including many-to-many through `secondary`): the focus model is at distance 0, models joined by one edge at distance 1, and so on, up to `hops`. `hops = 0` renders the focus model alone. The result renders the models inside the neighborhood with the usual columns, keys, and in-set relationships; an edge whose far end is outside the set is dropped. Ordering, markers, and determinism follow [REQ-SCHEMA-02](#52-stable-deterministic-output)/[REQ-SCHEMA-07](#55-the-three-formats), so a scoped diagram is a byte-for-byte subset of the full one's entities. An unknown `model` fails the command with `InvalidParams` and the message `` model `X` not found ``; a non-integer or negative `hops`, or an unknown `format`, fails likewise — validated before rendering. A model with no resolved table is omitted (P4) and, as the focus, yields `` model `X` has no resolved table ``. With the object form lacking `model`, the full schema renders (so `{ "format": "ascii" }` is equivalent to `"ascii"`). Resolves [OQ-SCHEMA-1](#14-open-questions--decisions).
+
+**REQ-SCHEMA-11 — The CLI exposes the same scoping as `schema --model NAME [--hops N]`.**
+
+`sqlalchemy-lsp schema --model User --hops 2` emits the same bytes the editor command returns for the same options ([F14](F14-cli-linter.md) parity). `--hops` without `--model` is a usage error (exit 2); unknown model, bad `--hops`, and other invalid values are usage errors (exit 2), validated before scanning like `--format` (REQ-SCHEMA-05); `--hops` defaults to `1`.
 
 ## 6. UI Mockups
 
@@ -265,7 +305,7 @@ digraph schema {
 
 ## 8. Data Shapes
 
-The `sqlalchemy.showSchema` command takes an optional format argument and returns the diagram as a string.
+The `sqlalchemy.showSchema` command takes an optional first argument — a format string, or an options object `{ model?, hops?, format? }` ([REQ-SCHEMA-10](#58-scoped-schema-model-and-hops)) — and returns the diagram as a string; `sqlalchemy.showMigrationGraph` takes none and returns a Mermaid flowchart ([REQ-SCHEMA-09](#57-the-migration-graph-command)).
 
 The request the editor sends:
 
@@ -301,6 +341,11 @@ Now suppose you are at the very start and have only stubbed `class User(Base): p
 ## 10. Edge Cases & Failure Modes
 
 - Empty workspace (no resolvable models) → format-appropriate placeholder; CLI exits `0` (REQ-SCHEMA-08).
+- `showSchema` with `{model: "User", hops: 0}` → `User` alone, no edges (REQ-SCHEMA-10).
+- `showSchema` with an unknown model, negative `hops`, or non-integer `hops` → `InvalidParams`, nothing rendered (REQ-SCHEMA-10).
+- A self-referential model (`Comment.parent`) at `hops: 1` → the self edge is in the set and drawn.
+- `showMigrationGraph` on a forked history → both heads marked `(head ⚠)`; on a dangling `down_revision` → a `(missing)` node (REQ-SCHEMA-09).
+- `showMigrationGraph` with no migrations → the single-node placeholder diagram (REQ-SCHEMA-09).
 - A model whose table name can't be resolved → omitted from the diagram (P4).
 - A relationship whose target model isn't in the index → its edge is dropped; the owning entity still renders.
 - A many-to-many through a `secondary` table → drawn as a many-to-many edge in every format.
@@ -336,6 +381,11 @@ Each row is a behavior under test. Rendering reads the cross-file index, so the 
 | Each format marks PK/FK/UQ/NN and m2m correctly | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-SCHEMA-07 |
 | Empty workspace → placeholder, exit 0 | integration | empty fixture | REQ-SCHEMA-08 |
 | Partial workspace → resolved models only; unresolved omitted | integration | [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-SCHEMA-08 |
+| `showSchema {model,hops}`: hop distances 0/1/2, undirected, m2m, self-edge, edges to outside dropped; scoped entities are a subset of the full render | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-SCHEMA-10 |
+| `showSchema` invalid `model`/`hops`/`format` → `InvalidParams`; no `model` → full schema; string form unchanged | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-SCHEMA-10 |
+| `schema --model --hops` bytes equal the editor command's; `--hops` alone / bad values → exit 2 | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-SCHEMA-11 |
+| `showMigrationGraph` on a linear chain: nodes, edge direction, `(base)`/`(head)`, determinism (snapshot) | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-SCHEMA-09 |
+| `showMigrationGraph` on fork/merge/`depends_on`/dangling: `(head ⚠)`, `(branch point)`, `(merge)`, dotted edge, `(missing)` node; empty placeholder | integration | [fork-history](F17-alembic-navigation.md#113-fixtures), [broken-migration-chain](../foundations/E17-testing.md#broken-migration-chain) | REQ-SCHEMA-09 |
 | Multi-byte identifiers → aligned/valid output | integration | [non-ascii](../foundations/E17-testing.md#non-ascii) | REQ-SCHEMA-07 |
 
 ### 11.3 Fixtures
@@ -358,6 +408,9 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-SCHEMA-06 | `req_schema_06_output_file_only`, `req_schema_06_unwritable_path_errors` |
 | REQ-SCHEMA-07 | `req_schema_07_markers_per_format` (snapshots: mermaid/graphviz/ascii) |
 | REQ-SCHEMA-08 | `req_schema_08_empty_workspace`, `req_schema_08_partial_workspace` |
+| REQ-SCHEMA-09 | `req_schema_09_migration_graph_linear`, `req_schema_09_migration_graph_fork_merge_missing` |
+| REQ-SCHEMA-10 | `req_schema_10_scoped_hops`, `req_schema_10_invalid_args` |
+| REQ-SCHEMA-11 | `req_schema_11_cli_scoped_parity` |
 
 ## 12. End-to-End Test Plan
 
@@ -383,6 +436,11 @@ Each scenario seeds a fixture from the [E17 registry](../foundations/E17-testing
 | E2E-08 | `schema --format bogus` | error | Prints accepted values; exit 2 |
 | E2E-09 | `schema --output /no/such/dir/x.mmd` | error | Error on stderr; non-zero exit; nothing written |
 | E2E-10 | `executeCommand` / CLI on a partial (`bad-fk`) workspace | error | Resolved models render; unresolved omitted; no crash (P4) |
+| E2E-11 | `executeCommand sqlalchemy.showMigrationGraph` on `clean-blog` | happy | Returns a Mermaid `flowchart RL` with four nodes, one `(head)` and one `(base)` |
+| E2E-12 | `executeCommand sqlalchemy.showMigrationGraph` on `multiple-heads` | error | Both tips marked `(head ⚠)` |
+| E2E-13 | `executeCommand sqlalchemy.showSchema` with `{model: "Post", hops: 1}` | happy | Only `Post` and its direct neighbors render |
+| E2E-14 | `showSchema` with `{model: "Nope"}` | error | `InvalidParams` response, no diagram |
+| E2E-15 | `schema --model User --hops 1` | happy | Same bytes as the editor command; exit 0 |
 
 ### 12.3 Acceptance criteria & Definition of Done
 
@@ -415,7 +473,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 - **Decision — Mermaid is the default format.** It renders on GitHub and in Markdown previews with no tooling, so it is the most broadly useful default for both the editor command and the CLI. ASCII and Graphviz are opt-in via `--format`.
 - **Decision — render from the index, never a database.** Consistent with constitution P1 and [ADR-004](../decisions/ADR-004-exclude-rawsql-and-drift.md): the diagram is a view of the *source*, so it works on a half-written or never-migrated project and connects to nothing.
-- **OQ-SCHEMA-1** — Whether to support scoping the diagram to a subset (a single model and its neighbors, or one package) via a `schema --model User` flag for large workspaces where the full ER diagram is unwieldy. Deferred; v1 renders the whole workspace.
+- **Decision — `showSchema` scoping resolves OQ-SCHEMA-1.** A model and an N-hop radius cover the large-workspace case; scoping by package/directory stays deferred.
 - **OQ-SCHEMA-2** — Whether to include `__table_args__` indexes and check constraints in the rendering, or keep it to columns, keys, and relationships. Deferred; v1 draws columns/keys/relationships only.
 
 ## 15. Cross-References
@@ -426,5 +484,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 ## 16. Changelog
 
 - **2026-12-01** — v0.2: REQ-SCHEMA-05 now states that an unknown `--format` value is a usage error (exit 2), validated before any scanning — previously the CLI silently rendered Mermaid.
+- **2026-12-01** — v0.3: added `sqlalchemy.showMigrationGraph` (REQ-SCHEMA-09: Mermaid flowchart of the revision DAG, heads/branch points/merges marked), `showSchema` options object `{model, hops, format}` (REQ-SCHEMA-10) and CLI `schema --model --hops` (REQ-SCHEMA-11); resolved OQ-SCHEMA-1. Beads `sqlalchemy-lsp-njq.7`.
+- **2026-12-01** — REQ-SCHEMA-01/-07: inherited columns and attribute FKs are rendered; Mermaid many-to-one is `}o--||`, one edge per relationship pair, types sanitized, multiple key tags comma-separated; Graphviz draws FK edges for all resolvable FKs.
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft. Ported the legacy ASCII schema renderer, added Mermaid (default) and Graphviz DOT formats, and exposed the diagram through both the `sqlalchemy.showSchema` execute-command and the `sqlalchemy-lsp schema` CLI subcommand (owned jointly with [F14](F14-cli-linter.md)) with `--format` and `--output FILE`. Added the example `clean-blog` Mermaid ER diagram and DOT output, the ASCII rendering mockup and editor-command-result mockup, the deterministic-output and empty/partial-workspace rules, and the testing, E2E, and non-functional sections (including the `--output`-writes-only-the-named-path privacy rule).

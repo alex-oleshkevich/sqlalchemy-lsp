@@ -81,6 +81,11 @@ impl Model {
             .or_else(|| self.inherited.columns.get(name))
     }
 
+    /// A column (declared or inherited) whose database name (`Column::db_name`) is `db_name`.
+    pub fn column_by_db_name(&self, db_name: &str) -> Option<&Column> {
+        self.all_columns().find(|c| c.db_name() == db_name)
+    }
+
     /// Every column, declared or inherited.
     pub fn all_columns(&self) -> impl Iterator<Item = &Column> {
         self.columns.values().chain(self.inherited.columns.values())
@@ -109,6 +114,10 @@ pub struct Mixin {
     pub name: String,
     pub bases: Vec<String>,
     pub attributes: Attributes,
+    /// The class body sets `__abstract__ = True`.
+    pub is_abstract: bool,
+    pub name_range: Range,
+    pub full_range: Range,
 }
 
 /// A `mapped_column(...)` attribute: its type, args, and optional foreign key.

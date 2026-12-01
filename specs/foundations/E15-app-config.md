@@ -116,15 +116,16 @@ So `SQLA-W303` is the warning-by-default FK-type-mismatch rule in the foreign-ke
 
 The code never changes when you override a rule's severity. `SQLA-H205` stays `SQLA-H205` even after you bump it from a hint to a warning — the `H` records the *default*, not the current level. This is what lets you write `# noqa: SQLA-H205` and have it keep working regardless of how anyone re-levels the rule.
 
-**REQ-CFG-07 — Default-on policy and the five off-by-default rules.**
+**REQ-CFG-07 — Default-on policy and the seven off-by-default rules.**
 
-Every rule defaults **on** except five, recorded in [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md) and [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) and [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md) (which amend [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)). The off-by-default set is `{SQLA-H414, SQLA-H416, SQLA-H602, SQLA-I207, SQLA-W204}`, and the five are off for three distinct reasons:
+Every rule defaults **on** except seven, recorded in [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md) and [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md), and [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md) (which amend [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)). The off-by-default set is `{SQLA-H414, SQLA-H416, SQLA-H602, SQLA-I207, SQLA-W204, SQLA-I705, SQLA-I706}`, and the seven are off for four distinct reasons:
 
 - `SQLA-H416` (viewonly-write) and `SQLA-H602` (association-proxy-misconfigured) are off because they're shaky heuristics that false-positive too readily. These two are the **preview** rules — the "preview" label means *unproven heuristic*, and applies only to them.
 - `SQLA-I207` (missing-column-comment) and `SQLA-W204` (default-and-server-default) are off because they're opt-in style opinions that fire on patterns teams may use deliberately, so leaving them on would drown you in noise — even though their detection is exact, not heuristic. They are opt-in style rules, not preview rules.
 - `SQLA-H414` (lazy-select-scalar) is off because its advice depends on how a project loads data (per-query `options()`, async-only access), which the relationship definition cannot reveal.
+- `SQLA-I705` (model-table-never-migrated) and `SQLA-I706` (model-column-never-migrated) are off because their premise — that the migration scripts are the whole truth about the schema — does not hold in every project (squashed, hand-written, or model-less histories); they are opt-in static analyses of migration *text* ([ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md), [F20](../features/F20-model-migration-consistency.md)), not drift detection.
 
-The `recommended` preset (the default for `diagnostics.select`, §5.8) turns on every rule *except* these five. To enable one, name it explicitly in `diagnostics.select`, or opt into the whole catalog with the `all` preset.
+The `recommended` preset (the default for `diagnostics.select`, §5.8) turns on every rule *except* these seven. To enable one, name it explicitly in `diagnostics.select`, or opt into the whole catalog with the `all` preset.
 
 **REQ-CFG-08 — Resolution order: select, then ignore, then severity.**
 
@@ -166,7 +167,7 @@ You rarely want to toggle rules one at a time. Because every code embeds a class
 
 `select`, `ignore`, and `severity` accept three kinds of target, from broadest to most specific:
 
-- A **preset** in `select` — one of `recommended`, `all`, or `none`. `recommended` (the default) turns on every rule except the five off-by-default rules (REQ-CFG-07); `all` turns on the whole catalog including those five; `none` starts from an empty set you then build up with explicit codes or class tokens.
+- A **preset** in `select` — one of `recommended`, `all`, or `none`. `recommended` (the default) turns on every rule except the seven off-by-default rules (REQ-CFG-07); `all` turns on the whole catalog including those seven; `none` starts from an empty set you then build up with explicit codes or class tokens.
 - A **class token** — the severity letter dropped and the rule number replaced with `xx`, e.g. `SQLA-3xx` means "all foreign-key rules" and `SQLA-7xx` means "all Alembic rules." A class token in `select` enables the group, in `ignore` disables it, and in `severity` re-levels every rule in it.
 - A **specific code** — a single rule like `SQLA-W303`, exactly as before.
 
@@ -221,7 +222,7 @@ Everything downstream is generated from this registry, never hand-maintained alo
 - The class-token and preset expansion of §5.8 reads the registry to know which codes a token covers and which are on by default.
 - The published docs are generated from it too.
 
-This is what keeps the default-on policy honest: the registry is where `SQLA-H414`, `SQLA-H416`, `SQLA-H602`, `SQLA-I207`, and `SQLA-W204` are marked as the five **off-by-default** rules (REQ-CFG-07), so the `recommended` preset, the catalogs, and the docs all report the same five without anyone keeping five lists in sync.
+This is what keeps the default-on policy honest: the registry is where `SQLA-H414`, `SQLA-H416`, `SQLA-H602`, `SQLA-I207`, `SQLA-W204`, `SQLA-I705`, and `SQLA-I706` are marked as the seven **off-by-default** rules (REQ-CFG-07), so the `recommended` preset, the catalogs, and the docs all report the same seven without anyone keeping seven lists in sync.
 
 In code the registry is `codes::REGISTRY` (`src/codes.rs`): every code the server can emit — including F02 codes whose detection is not implemented yet and `SQLA-W901` — with its rule name, default severity letter, and default-on flag. The off-by-default set (`codes::default_off_codes`), token validation (`--select`/`--ignore`, config), and class-token validity all derive from it.
 
@@ -296,7 +297,7 @@ The resolved config the server holds in memory has this shape. It is the single 
 - Conflicting keys across the two files → the highest-precedence source wins *per key*, so `sqlalchemy-lsp.toml` can override one `pyproject.toml` key while inheriting the rest (§5.1).
 - An unknown code in `select`/`ignore` → in the **server**, a config warning, never a hard failure; the rest of the config still resolves. In the **CLI**, exit 2 (REQ-CFG-08; [F14](../features/F14-cli-linter.md)).
 - A `# noqa: SQLA-H205` on a line that has no such finding → reported as `SQLA-W901 unused-noqa` (REQ-CFG-10).
-- An off-by-default rule (`SQLA-H414`/`SQLA-H416`/`SQLA-H602`/`SQLA-I207`/`SQLA-W204`) named in `ignore` but never in `select` → stays off; ignoring an already-off rule is a no-op, not an error.
+- An off-by-default rule (`SQLA-H414`/`SQLA-H416`/`SQLA-H602`/`SQLA-I207`/`SQLA-W204`/`SQLA-I705`/`SQLA-I706`) named in `ignore` but never in `select` → stays off; ignoring an already-off rule is a no-op, not an error.
 - `target_dialect` unset → dialect-sensitive rules like `SQLA-H206` stay silent rather than guessing a dialect (P4).
 - A class token and a specific code both target one rule (`select = ["SQLA-3xx"]`, `ignore = ["SQLA-W303"]`) → the specific code wins, so `SQLA-W303` stays off while the rest of `3xx` is on (REQ-CFG-12).
 - An unknown class token (`SQLA-8xx`, no such class) → handled like any unknown code: a server-side config warning, a CLI exit 2 (REQ-CFG-08, REQ-CFG-12).
@@ -316,7 +317,7 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CFG-NN` maps to 
 
 | Behavior / scenario | Type | Verifies |
 |---|---|---|
-| No config files → built-in defaults, all rules on except the five off-by-default | unit | REQ-CFG-01, REQ-CFG-07 |
+| No config files → built-in defaults, all rules on except the seven off-by-default | unit | REQ-CFG-01, REQ-CFG-07 |
 | `sqlalchemy-lsp.toml` key overridden per-key by `pyproject.toml` | unit | REQ-CFG-01 |
 | `diagnostics.ignore` accumulates across both files; `severity` merges with higher source winning | unit | REQ-CFG-01 |
 | Empty `model_paths` → discovers `models/` and declarative-base files | unit | REQ-CFG-02 |
@@ -360,7 +361,8 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CFG-NN` maps to 
 
 ## 12. Changelog
 
-- **2026-12-01** — v0.7: documented and implemented behavior the code lacked — explicit `select` replaces across config layers (§5.1); the `# noqa` grammar and `SQLA-W901` details (§5.6); select/ignore/severity resolution by specificity applied in `filter_diagnostics` (§5.5); `overrides` semantics and the LSP path-less limitation (§5.9); the registry in `src/codes.rs` (§5.10). The CLI now loads this config, including `log_level`/`log_file`. Note: the code layers `sqlalchemy-lsp.toml` *over* `pyproject.toml` (the reverse of REQ-CFG-01's list order); the spec text is unchanged pending a decision.
+- **2026-12-01** — Per [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md), `SQLA-I705` (model-table-never-migrated) and `SQLA-I706` (model-column-never-migrated) ship **off by default** ([F20](../features/F20-model-migration-consistency.md)): the off-by-default set is now seven rules (REQ-CFG-07, REQ-CFG-14 registry, presets).
+- **2026-12-01** — v0.7: documented and implemented behavior the code lacked — explicit `select` replaces across config layers (§5.1); the `# noqa` grammar and `SQLA-W901` details (§5.6); select/ignore/severity resolution by specificity applied in `filter_diagnostics` (§5.5); `overrides` semantics and the LSP path-less limitation (§5.9); the registry in `src/codes.rs` (§5.10). The CLI now loads this config, including `log_level`/`log_file`.
 - **2026-09-30** — v0.6: per [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md), `SQLA-H414` (lazy-select-scalar) joins the off-by-default set, now five rules (§5.5 REQ-CFG-07, §5.8, §5.10).
 - **2026-09-21** — v0.5: per [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) (amending [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)), the off-by-default set is now four rules; `SQLA-W204` (default-and-server-default) joins `SQLA-H416`/`SQLA-H602`/`SQLA-I207` (§5.5 REQ-CFG-07, §5.8, §5.10) — off as an opt-in style rule (deliberate dual-default idiom), not a heuristic. The `recommended` preset now excludes all four; `all` still includes them.
 - **2026-06-18** — Approved.

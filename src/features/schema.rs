@@ -1,13 +1,15 @@
+use std::collections::HashSet;
+
 use crate::{
-    model::types::{Column, MappedType, Model, Relationship},
+    model::types::{Column, ForeignKeyRef, MappedType, Model, Relationship},
     state::WorkspaceState,
 };
 
 pub fn render_schema(state: &WorkspaceState, format: &str) -> String {
     let models = collect_sorted_models(state);
     match format {
-        "graphviz" => render_graphviz(&models),
-        "ascii" => render_ascii(&models),
+        "graphviz" => render_graphviz(&models, state),
+        "ascii" => render_ascii(&models, state),
         _ => render_mermaid(&models),
     }
 }
@@ -29,9 +31,20 @@ fn collect_sorted_models(state: &WorkspaceState) -> Vec<Model> {
     models
 }
 
+/// Declared and inherited columns: inherited ones first (by base file), then by source position.
 fn sorted_columns(model: &Model) -> Vec<&Column> {
-    let mut cols: Vec<&Column> = model.columns.values().collect();
-    cols.sort_by_key(|c| (c.name_range.start_line, c.name_range.start_col));
+    let mut cols: Vec<&Column> = model.all_columns().collect();
+    cols.sort_by(|a, b| {
+        let key = |c: &Column| {
+            (
+                c.origin.is_none(),
+                c.origin.as_ref().map(|u| u.as_str().to_string()),
+                c.name_range.start_line,
+                c.name_range.start_col,
+            )
+        };
+        key(a).cmp(&key(b))
+    });
     cols
 }
 
@@ -39,10 +52,36 @@ fn sorted_rels<'a>(model: &'a Model, known: &[Model]) -> Vec<&'a Relationship> {
     let mut rels: Vec<&Relationship> = model
         .relationships
         .values()
+        .chain(model.inherited.relationships.values())
         .filter(|r| known.iter().any(|m| m.name == r.target_model))
         .collect();
     rels.sort_by(|a, b| a.name.cmp(&b.name));
     rels
+}
+
+/// A foreign key resolved through the workspace: target model (when found), table, and DB column.
+struct FkTarget {
+    model: Option<String>,
+    table: String,
+    column: String,
+}
+
+/// Resolve `ForeignKey("table.col")` and `ForeignKey(Model.col)` alike; unresolved keys keep their raw halves.
+fn resolve_fk(fk: &ForeignKeyRef, state: &WorkspaceState) -> FkTarget {
+    match state.resolve_fk_target(fk) {
+        Some((_, tm, tc)) => FkTarget {
+            table: tm.table_name.clone().unwrap_or_else(|| fk.table.clone()),
+            column: tc
+                .map(|c| c.db_name().to_string())
+                .unwrap_or_else(|| fk.column.clone()),
+            model: Some(tm.name),
+        },
+        None => FkTarget {
+            model: None,
+            table: fk.table.clone(),
+            column: fk.column.clone(),
+        },
+    }
 }
 
 fn schema_type(mt: &MappedType) -> String {
@@ -52,18 +91,43 @@ fn schema_type(mt: &MappedType) -> String {
     }
 }
 
+/// Mermaid ER attribute types must be plain identifiers: runs of other characters collapse to `_`.
 fn mermaid_type(mt: &MappedType) -> String {
-    match mt {
+    let raw = match mt {
         MappedType::Int => "int".to_string(),
         MappedType::Str => "string".to_string(),
         MappedType::Float => "float".to_string(),
         MappedType::Bool => "boolean".to_string(),
         MappedType::DateTime => "datetime".to_string(),
-        MappedType::Optional(inner) => mermaid_type(inner),
+        MappedType::Optional(inner) => return mermaid_type(inner),
         MappedType::List(_) => "array".to_string(),
         MappedType::SqlType { name, .. } => name.to_lowercase(),
         MappedType::ForwardRef(s) | MappedType::Unknown(s) => s.to_lowercase(),
+    };
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
     }
+    if out.is_empty() {
+        out.push_str("unknown");
+    }
+    out
+}
+
+/// Escape characters that are special inside a Graphviz record label.
+fn dot_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '{' | '}' | '|' | '<' | '>' | '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 // ── Mermaid ───────────────────────────────────────────────────────────────────
@@ -78,19 +142,8 @@ fn render_mermaid(models: &[Model]) -> String {
         return out;
     }
 
-    for model in models {
-        for rel in sorted_rels(model, models) {
-            let card = if rel.is_list && rel.secondary.is_some() {
-                "}o--o{"
-            } else if rel.is_list {
-                "||--o{"
-            } else {
-                "||--||"
-            };
-            let from = model.name.to_uppercase();
-            let to = rel.target_model.to_uppercase();
-            out.push_str(&format!("    {from} {card} {to} : \"{}\"\n", rel.name));
-        }
+    for edge in mermaid_edges(models) {
+        out.push_str(&edge);
     }
 
     out.push('\n');
@@ -113,7 +166,7 @@ fn render_mermaid(models: &[Model]) -> String {
             let key_str = if keys.is_empty() {
                 String::new()
             } else {
-                format!(" {}", keys.join(" "))
+                format!(" {}", keys.join(", "))
             };
             out.push_str(&format!("        {typ} {}{key_str}\n", col.name));
         }
@@ -123,9 +176,72 @@ fn render_mermaid(models: &[Model]) -> String {
     out
 }
 
+/// One edge per relationship pair (`a.back_populates == b.name` or vice versa); unpaired
+/// relationships get their own edge. Many-to-one (scalar, unpaired) renders `}o--||`.
+fn mermaid_edges(models: &[Model]) -> Vec<String> {
+    let is_m2m = |r: &Relationship| r.is_list && r.secondary.is_some();
+    let mut consumed: HashSet<(String, String)> = HashSet::new();
+    let mut out = Vec::new();
+    for model in models {
+        for rel in sorted_rels(model, models) {
+            let key = (model.name.clone(), rel.name.clone());
+            if consumed.contains(&key) {
+                continue;
+            }
+            consumed.insert(key);
+            let counterpart = models
+                .iter()
+                .find(|m| m.name == rel.target_model)
+                .and_then(|t| {
+                    sorted_rels(t, models)
+                        .into_iter()
+                        .find(|c| {
+                            c.target_model == model.name
+                                && !consumed.contains(&(t.name.clone(), c.name.clone()))
+                                && (rel.back_populates.as_deref() == Some(c.name.as_str())
+                                    || c.back_populates.as_deref() == Some(rel.name.as_str()))
+                        })
+                        .map(|c| (t, c))
+                });
+            let (left, card, right, label) = match counterpart {
+                Some((t, c)) => {
+                    consumed.insert((t.name.clone(), c.name.clone()));
+                    let label =
+                        |a: &Relationship, b: &Relationship| format!("{} / {}", a.name, b.name);
+                    if is_m2m(rel) || is_m2m(c) || (rel.is_list && c.is_list) {
+                        (&model.name, "}o--o{", &t.name, label(rel, c))
+                    } else if rel.is_list {
+                        (&model.name, "||--o{", &t.name, label(rel, c))
+                    } else if c.is_list {
+                        (&t.name, "||--o{", &model.name, label(c, rel))
+                    } else {
+                        (&model.name, "||--||", &t.name, label(rel, c))
+                    }
+                }
+                None => {
+                    let card = if is_m2m(rel) {
+                        "}o--o{"
+                    } else if rel.is_list {
+                        "||--o{"
+                    } else {
+                        "}o--||"
+                    };
+                    (&model.name, card, &rel.target_model, rel.name.clone())
+                }
+            };
+            out.push(format!(
+                "    {} {card} {} : \"{label}\"\n",
+                left.to_uppercase(),
+                right.to_uppercase()
+            ));
+        }
+    }
+    out
+}
+
 // ── Graphviz DOT ──────────────────────────────────────────────────────────────
 
-fn render_graphviz(models: &[Model]) -> String {
+fn render_graphviz(models: &[Model], state: &WorkspaceState) -> String {
     let mut out = String::from(
         "digraph schema {\n  rankdir=LR;\n  node [shape=record, fontname=\"monospace\"];\n\n",
     );
@@ -137,9 +253,9 @@ fn render_graphviz(models: &[Model]) -> String {
 
     for model in models {
         let table = model.table_name.as_deref().unwrap_or("");
-        let mut label = format!("{{{} ({})|", model.name, table);
+        let mut label = format!("{{{} ({})|", dot_escape(&model.name), dot_escape(table));
         for col in sorted_columns(model) {
-            let typ = schema_type(&col.mapped_type);
+            let typ = dot_escape(&schema_type(&col.mapped_type));
             let mut markers: Vec<&str> = Vec::new();
             if col.args.primary_key {
                 markers.push("PK");
@@ -163,20 +279,19 @@ fn render_graphviz(models: &[Model]) -> String {
 
     out.push('\n');
 
-    // Build table→model name map for FK edge resolution
-    let model_by_table: std::collections::HashMap<&str, &str> = models
-        .iter()
-        .filter_map(|m| m.table_name.as_deref().map(|t| (t, m.name.as_str())))
-        .collect();
-
     for model in models {
         for col in sorted_columns(model) {
             if let Some(fk) = &col.foreign_key {
-                if let Some(&target) = model_by_table.get(fk.table.as_str()) {
-                    let label = format!("{} \u{2192} {}.{}", col.name, fk.table, fk.column);
+                let target = resolve_fk(fk, state);
+                if let Some(target_model) = target
+                    .model
+                    .as_deref()
+                    .filter(|t| models.iter().any(|m| m.name == *t))
+                {
+                    let label = format!("{} \u{2192} {}.{}", col.name, target.table, target.column);
                     out.push_str(&format!(
                         "  {} -> {} [label=\"{label}\"];\n",
-                        model.name, target
+                        model.name, target_model
                     ));
                 }
             }
@@ -197,7 +312,7 @@ fn render_graphviz(models: &[Model]) -> String {
 
 // ── ASCII ─────────────────────────────────────────────────────────────────────
 
-fn render_ascii(models: &[Model]) -> String {
+fn render_ascii(models: &[Model], state: &WorkspaceState) -> String {
     if models.is_empty() {
         return "No SQLAlchemy models found in workspace.\n".to_string();
     }
@@ -310,9 +425,10 @@ fn render_ascii(models: &[Model]) -> String {
 
         for col in sorted_columns(model) {
             if let Some(fk) = &col.foreign_key {
+                let target = resolve_fk(fk, state);
                 all_fk_lines.push(format!(
                     "  {}.{} \u{2192} {}.{}",
-                    model.name, col.name, fk.table, fk.column
+                    model.name, col.name, target.table, target.column
                 ));
             }
         }
@@ -688,5 +804,94 @@ mod tests {
             !mmd.contains("GHOSTMODEL"),
             "unresolved rel dropped from mermaid"
         );
+    }
+
+    // ── Inherited columns, attribute FKs, mermaid edges ──────────────────────
+
+    #[test]
+    fn inherited_columns_are_rendered() {
+        let mut user = mk_model("User", "users", vec![], vec![]);
+        let mut id = mk_col("id", MappedType::Int, true, None, false, false, 1);
+        id.origin = Some(uri("file:///base.py"));
+        user.inherited.columns.insert("id".into(), id);
+        let state = build_state(vec![(user, "file:///user.py")]);
+        assert!(render_schema(&state, "mermaid").contains("int id PK"));
+        assert!(render_schema(&state, "ascii").contains("id: int [PK,NN]"));
+    }
+
+    #[test]
+    fn mermaid_many_to_one_uses_crow_foot_on_the_many_side() {
+        let post = mk_model(
+            "Post",
+            "posts",
+            vec![],
+            vec![mk_rel("author", "User", false, None, 5)],
+        );
+        let user = mk_model("User", "users", vec![], vec![]);
+        let state = build_state(vec![(post, "file:///post.py"), (user, "file:///user.py")]);
+        let mmd = render_schema(&state, "mermaid");
+        assert!(mmd.contains("POST }o--|| USER"), "{mmd}");
+        assert!(!mmd.contains("||--||"), "{mmd}");
+    }
+
+    #[test]
+    fn mermaid_bidirectional_pair_renders_one_edge() {
+        let mut posts = mk_rel("posts", "Post", true, None, 5);
+        posts.back_populates = Some("author".into());
+        let mut author = mk_rel("author", "User", false, None, 5);
+        author.back_populates = Some("posts".into());
+        let user = mk_model("User", "users", vec![], vec![posts]);
+        let post = mk_model("Post", "posts", vec![], vec![author]);
+        let state = build_state(vec![(post, "file:///post.py"), (user, "file:///user.py")]);
+        let mmd = render_schema(&state, "mermaid");
+        let edges: Vec<&str> = mmd.lines().filter(|l| l.contains(" : \"")).collect();
+        assert_eq!(edges.len(), 1, "{mmd}");
+        assert!(edges[0].contains("USER ||--o{ POST"), "{mmd}");
+    }
+
+    #[test]
+    fn mermaid_attribute_types_are_valid_identifiers() {
+        let col = mk_col(
+            "meta",
+            MappedType::Unknown("dict[str, int]".into()),
+            false,
+            None,
+            false,
+            true,
+            1,
+        );
+        let model = mk_model("Doc", "docs", vec![col], vec![]);
+        let state = build_state(vec![(model, "file:///doc.py")]);
+        let mmd = render_schema(&state, "mermaid");
+        assert!(mmd.contains("dict_str_int_ meta"), "{mmd}");
+    }
+
+    #[test]
+    fn graphviz_draws_attribute_fk_edge() {
+        // `ForeignKey(User.id)`: the FK's table half is the class name.
+        let post = mk_model(
+            "Post",
+            "posts",
+            vec![mk_col(
+                "author_id",
+                MappedType::Int,
+                false,
+                Some(("User", "id")),
+                false,
+                false,
+                2,
+            )],
+            vec![],
+        );
+        let user = mk_model(
+            "User",
+            "users",
+            vec![mk_col("id", MappedType::Int, true, None, false, false, 1)],
+            vec![],
+        );
+        let state = build_state(vec![(post, "file:///post.py"), (user, "file:///user.py")]);
+        let gv = render_schema(&state, "graphviz");
+        assert!(gv.contains("Post -> User [label=\"author_id"), "{gv}");
+        assert!(gv.contains("users.id"), "{gv}");
     }
 }

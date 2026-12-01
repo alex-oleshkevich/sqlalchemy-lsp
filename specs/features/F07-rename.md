@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.1   ·   **Last updated:** 2026-06-18
+> **Version:** 0.2   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** Workspace-wide rename of a model, column, or relationship — rewriting not just the declaration but every foreign-key string, relationship target, and `back_populates` value that names it, in one atomic edit.
 >
@@ -55,7 +55,7 @@ Before the editor shows a rename box, it asks whether the position is even renam
 
 **REQ-RN-01 — `prepareRename` returns the symbol's range and placeholder when the cursor is on a renameable symbol.**
 
-The server checks the cursor against the ranges in the file's models, in order — model class name, then each column attribute, then each relationship attribute. On a hit it returns a `RangeWithPlaceholder`: the symbol's name range (so the editor highlights exactly the identifier) and the current name as the placeholder (so the rename box pre-fills it). On `class User`, it returns the range of `User` and the placeholder `"User"`.
+The server checks the cursor against the ranges in the file's models, in order — model class name, then each column attribute, then each relationship attribute. The check is end-inclusive: a caret immediately after the last character of the identifier still hits. On a hit it returns a `RangeWithPlaceholder`: the symbol's name range (so the editor highlights exactly the identifier) and the current name as the placeholder (so the rename box pre-fills it). On `class User`, it returns the range of `User` and the placeholder `"User"`.
 
 **REQ-RN-02 — `prepareRename` returns `null` when the cursor is not on a renameable symbol.**
 
@@ -65,29 +65,36 @@ If the cursor sits on plain Python, a string literal, or anything that isn't a m
 
 Renaming a model rewrites its class and every reference to it.
 
-**REQ-RN-03 — Renaming a model rewrites the class declaration and every cross-file reference.**
+**REQ-RN-03 — Renaming a model rewrites the class declaration and every class-name reference.**
 
 When the cursor is on a model's class name, the server produces a `WorkspaceEdit` containing:
 
 1. A `TextEdit` over the class-name range, replacing it with the new name.
-2. For every foreign key in the workspace whose `table` is this model — a `TextEdit` rewriting the FK to name the new model, preserving the column half (`"users.id"` → `"accounts.id"` keeps `id`).
-3. For every relationship whose `target_model` is this model — a `TextEdit` over its `target_range` replacing the written target with the new name.
+2. Every attribute foreign key naming the class — `ForeignKey(User.id)` → `ForeignKey(Account.id)`; it stays an attribute expression and only the class half is replaced.
+3. Every relationship explicit target — `relationship("User")` / `relationship(User)` keep their quoting.
+4. Forward-reference annotation strings — `Mapped["User"]`, `Mapped[list["User"]]`, `Mapped[Optional["User"]]`.
+5. `Model.col` mentions inside the `foreign_keys=`, `order_by=`, `primaryjoin=` and `secondaryjoin=` strings of any `relationship(...)`.
 
-Take renaming `User` → `Account` in the `clean-blog` cast. The edit touches `class User` in `user.py`, the `ForeignKey("users.id")` on `Post.author_id`, and the `relationship("User", …)` target on `Post.author` — all in one atomic `WorkspaceEdit`.
+A class rename never touches table names: `__tablename__` and table-name FK strings (`"users.id"`) are left alone, and Alembic migrations are never edited. Renaming `User` → `Account` in the `clean-blog` cast edits `class User`, the `relationship("User", …)` target and `Mapped["User"]` annotation on `Post.author`, while `ForeignKey("users.id")` on `Post.author_id` stays.
 
-**REQ-RN-04 — A foreign-key string rewrite replaces only the table portion, never the column.**
+**REQ-RN-04 — A table-name foreign-key string is never rewritten by a class rename.**
 
-A string FK is `"users.id"`. Renaming `User` rewrites the table half and keeps the column half, producing `"accounts.id"`. The server computes the replacement as `"<new-table>.<original-column>"` so the column reference survives the rename untouched. (The legacy code noted this as a sharp edge; the rule makes it explicit.)
+A string FK such as `"users.id"` names the database table, which `__tablename__` fixes independently of the class name. Renaming the class leaves it, and `__tablename__`, untouched; only class-name references (REQ-RN-03) move.
 
 ### 5.3 Renaming a column
 
 Renaming a column rewrites the attribute and every foreign key that targets it.
 
-**REQ-RN-05 — Renaming a column rewrites the attribute and every foreign key whose target is that column.**
+**REQ-RN-05 — Renaming a column rewrites the attribute and every reference to it.**
 
-When the cursor is on a column attribute, the server produces a `WorkspaceEdit` with a `TextEdit` over the column's attribute range and a `TextEdit` for every foreign key in the workspace whose target matches *both* halves — the FK's `column` equals the old name *and* its `table` equals this column's model's table name or class name. Each FK rewrite preserves the table half and replaces the column half (`"users.id"` → `"users.uuid"`). Renaming `User.id` → `User.uuid` therefore rewrites the attribute and the `ForeignKey("users.id")` on `Post.author_id`.
+When the cursor is on a column attribute, the server produces a `WorkspaceEdit` with:
 
-Matching on both halves is what keeps the rename precise — a FK to `posts.id` is never touched when you rename `User.id`, even though both columns are named `id` (the same two-halves rule [F06 REQ-REF-05](F06-find-references.md) uses).
+- a `TextEdit` over the column's attribute range;
+- attribute foreign keys naming the model — `ForeignKey(Account.id)` → `ForeignKey(Account.uuid)` (always an attribute expression, never a string);
+- `Model.col` mentions in the `foreign_keys=` / `order_by=` / `primaryjoin=` / `secondaryjoin=` strings of any `relationship(...)`;
+- when the column has no explicit database name (`Column::db_name()` equals the attribute name, so the database column is renamed too): the column's strings in that model's `__table_args__` `Index` / `UniqueConstraint` / `PrimaryKeyConstraint`, and FK strings `"table.col"` (column half only, table half preserved) whose table is this model's table and whose column equals the old name.
+
+With an explicit database name (`mapped_column("id_db", …)`), the database column does not change, so `__table_args__` and `"table.col"` strings are left alone. Matching on both halves keeps the rename precise — a FK to `posts.id` is never touched when you rename `User.id`.
 
 ### 5.4 Renaming a relationship
 
@@ -115,6 +122,13 @@ Applying the `WorkspaceEdit` writes every touched file. The pipeline ([E01](../f
 
 Rename rewrites a reference only when it provably names the symbol under the cursor — a FK whose table and column both match, a relationship whose target resolves to this model, a `back_populates` that names this attribute on the right model. A string that merely resembles the name, an unresolved forward reference to a different model, a base-class use the server can't range precisely — none is rewritten. We would rather leave a reference for the user to fix by hand than corrupt code by guessing (P4). A reference to a symbol the index can't resolve is simply not part of the edit.
 
+### 5.7 Migrations are never rewritten
+
+**REQ-RN-10 — Rename never edits migration files for `op.*` mentions or revision ids.**
+
+An applied migration records the schema *as it was*; rewriting `op.add_column("posts", …)` or a `down_revision` because a model or column was renamed would change history that databases have already run. The rename edit set is therefore exactly the model-file set of [REQ-RN-03/05/06](#52-renaming-a-model): the `op.*` mentions that [find-references](F06-find-references.md) lists ([REQ-REF-10](F06-find-references.md#57-reference-extensions-revisions-and-op-mentions)) are **excluded**, and the edit is built from the rename-specific scan, not the references handler. A file that is both a model module and a migration has its model constructs renamed and its `op.*` strings left alone. `prepareRename` returns `null` on revision strings, and string-evaluated kwarg mentions ([F21](F21-relationship-string-expressions.md)) are not rewritten in v1 (OQ-SEK-2). This is the explicit statement of [REQ-RN-09](#56-only-positively-resolved-references-are-rewritten) for migrations; see [F17 REQ-ARN-10](F17-alembic-navigation.md#57-rename-never-rewrites-migrations).
+
+
 ## 7. Visualizations
 
 The table below maps each rename target to the edits it produces. Every edit is one `TextEdit`; the whole set is one atomic `WorkspaceEdit`.
@@ -128,20 +142,21 @@ The table below maps each rename target to the edits it produces. Every edit is 
 
 ## 9. Examples & Use Cases
 
-Walk the `clean-blog` cast. You put your cursor on `class User` and trigger rename. First the editor calls `prepareRename`; the server returns the range of `User` and the placeholder `"User"`, so the rename box opens pre-filled (REQ-RN-01). You type `Account`. The server walks the workspace and builds one `WorkspaceEdit`: rewrite `class User` → `class Account` in `user.py`; rewrite `ForeignKey("users.id")` → `ForeignKey("accounts.id")` on `Post.author_id`, preserving the `id` (REQ-RN-04); and rewrite `relationship("User", …)` → `relationship("Account", …)` on `Post.author` (REQ-RN-03). The editor applies all three atomically (REQ-RN-07).
+Walk the `clean-blog` cast. You put your cursor on `class User` and trigger rename. First the editor calls `prepareRename`; the server returns the range of `User` and the placeholder `"User"`, so the rename box opens pre-filled (REQ-RN-01). You type `Account`. The server walks the workspace and builds one `WorkspaceEdit`: rewrite `class User` → `class Account` in `user.py`; rewrite `relationship("User", …)` → `relationship("Account", …)` and `Mapped["User"]` → `Mapped["Account"]` on `Post.author` (REQ-RN-03); `ForeignKey("users.id")` on `Post.author_id` and `__tablename__` stay, because the table name did not change (REQ-RN-04). The editor applies the edits atomically (REQ-RN-07).
 
 The moment the files change, the watcher fires, Pass 1 re-extracts `user.py` and `post.py`, Pass 2 rebuilds the index, and `Post.author`'s FK and target re-resolve to `Account` (REQ-RN-08). A jump from `author` now lands on `class Account`; a hover on `author_id` shows `→ accounts.id`. Nothing dangles. Had `Post.author` instead carried a `back_populates="posts"` while you renamed the *relationship* `User.posts` to `articles`, that string would have moved too, keeping the pair wired (REQ-RN-06).
 
 ## 10. Edge Cases & Failure Modes
 
 - **Cursor not on a renameable symbol** → `prepareRename` returns `null`; the editor won't start a rename (REQ-RN-02).
-- **FK string rename** → only the table half changes; the column half is preserved (REQ-RN-04).
+- **Table-name FK string on a class rename** → left untouched (REQ-RN-04).
 - **Two columns named `id`** → renaming `User.id` touches only FKs matching both table and column, never a FK to `posts.id` (REQ-RN-05).
 - **Self-referential relationship** (`Comment.parent` ↔ `Comment.children`) → the attribute and its in-file `back_populates` counterpart both move (REQ-RN-06).
 - **A reference the server can't resolve** → left untouched, not corrupted (REQ-RN-09).
 - **New name collides with an existing model/column** → the server still emits the edits; detecting the resulting duplicate (`SQLA-E102`/`SQLA-E103`) is the diagnostics' job after re-index, not rename's to pre-empt.
 - **Partial / `ERROR`-node file** → only the references that extracted are rewritten; no crash (P3).
 - **Empty or whitespace new name** → the server emits the edit as requested; the editor's own rename UI is expected to reject empties before sending.
+- Renaming a column that migrations mention → only the model attribute and FKs change; `op.*` strings stay (REQ-RN-10).
 
 ## 11. Testing
 
@@ -160,7 +175,7 @@ Each row is a behavior under test. Shared fixtures live in [E17-testing](../foun
 | `prepareRename` on `class User` → range + placeholder `"User"` | unit | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-01 |
 | `prepareRename` on plain Python → `null` | unit | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-02 |
 | Rename `User` rewrites class + FK string + relationship target | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-03 |
-| FK string rewrite preserves the column half | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-04 |
+| Class rename leaves table-name FK strings and `__tablename__` | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-04 |
 | Rename `User.id` rewrites attribute + matching FK column half | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-05 |
 | Rename `User.id` leaves a FK to `posts.id` untouched | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-05 |
 | Rename `User.posts` rewrites attribute + `back_populates="posts"` | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-06 |
@@ -169,6 +184,8 @@ Each row is a behavior under test. Shared fixtures live in [E17-testing](../foun
 | After applying, re-index resolves the new name (no stale ref) | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-08 |
 | An unresolvable reference is not rewritten | integration | [rel-target-not-found](../foundations/E17-testing.md#rel-target-not-found) | REQ-RN-09 |
 | Rename into a multi-byte identifier: edit ranges land correctly | integration | [non-ascii](../foundations/E17-testing.md#non-ascii) | REQ-RN-03, REQ-RN-05 |
+| Rename `Post` / `Post.subtitle` with `op.*` mentions in migrations → `WorkspaceEdit` contains no migration URI; model-and-migration file renames only its model constructs | integration | [column-db-name](F17-alembic-navigation.md#113-fixtures), [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-RN-10 |
+| `prepareRename` on a revision string → null | unit | [fork-history](F17-alembic-navigation.md#113-fixtures) | REQ-RN-10 |
 
 ### 11.3 Fixtures
 
@@ -185,12 +202,13 @@ All fixtures are the shared ones in [E17-testing](../foundations/E17-testing.md#
 | REQ-RN-01 | "`prepareRename` on `class User`" |
 | REQ-RN-02 | "`prepareRename` on plain Python → `null`" |
 | REQ-RN-03 | "Rename `User` rewrites class + FK + target", "non-ascii ranges" |
-| REQ-RN-04 | "FK string rewrite preserves the column half" |
+| REQ-RN-04 | "Class rename leaves table-name FK strings and `__tablename__`" |
 | REQ-RN-05 | "Rename `User.id` rewrites matching FK", "leaves FK to `posts.id` untouched", "non-ascii ranges" |
 | REQ-RN-06 | "Rename `User.posts` rewrites `back_populates`", "self-referential rename" |
 | REQ-RN-07 | "All edits in one `WorkspaceEdit`" |
 | REQ-RN-08 | "After applying, re-index resolves the new name" |
 | REQ-RN-09 | "An unresolvable reference is not rewritten" |
+| REQ-RN-10 | "Rename excludes migration mentions", "`prepareRename` on revision → null" |
 
 ## 12. End-to-End Test Plan
 
@@ -243,6 +261,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.2: added REQ-RN-10 — rename explicitly never rewrites migration files (`op.*` mentions, revision ids); string-kwarg mentions not rewritten in v1. Bead `njq.5`.
+- **2026-12-01** — Class rename now rewrites class-name references only (attribute FKs, relationship targets, forward-ref annotation strings, `Model.col` in relationship strings) and never table names (REQ-RN-03/04); column rename also updates `__table_args__` strings, relationship join strings and attribute FKs, and rewrites FK strings only for columns without an explicit DB name (REQ-RN-05); `prepareRename` is end-inclusive (REQ-RN-01).
 - **2026-06-18** — Approved.
 - **2026-06-18** — Removed [F08-symbols](F08-symbols.md) from the Related list: F08 is now narrowed to Alembic-revision workspace symbols and no longer relates to model navigation.
 - **2026-06-17** — Initial draft. Ported the legacy `rename.rs` paths (model, column, relationship) into nine requirements, made explicit the FK-table-half-only rewrite (REQ-RN-04), the both-halves column match (REQ-RN-05), the single-atomic-`WorkspaceEdit` rule (REQ-RN-07), and cross-linked the [E01](../foundations/E01-architecture.md) no-stale-data guarantee for the post-rename index (REQ-RN-08). Added the testing and E2E plans against the `clean-blog` cast.

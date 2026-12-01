@@ -7,7 +7,9 @@ use tree_sitter::Tree;
 
 use crate::alembic::MigrationFile;
 use crate::config::Config;
-use crate::model::types::{Attributes, ColumnArgs, FileFacts, Mixin, Model, ModelLocation};
+use crate::model::types::{
+    Attributes, Column, ColumnArgs, FileFacts, ForeignKeyRef, Mixin, Model, ModelLocation,
+};
 
 pub type FileModels = Vec<Model>;
 
@@ -32,6 +34,12 @@ pub struct WorkspaceState {
     /// Populated from every file's `X = Annotated[T, mapped_column(...)]` definitions.
     /// Lets model files resolve imported type aliases (e.g. `from common import UUIDPk`).
     pub annotated_alias_index: DashMap<String, ColumnArgs>,
+    /// Aliases each file defines, so `annotated_alias_index` can be pruned when a file stops
+    /// defining one (see `update_aliases`).
+    pub file_aliases: DashMap<Uri, HashMap<String, ColumnArgs>>,
+    /// Names of the models `link_inheritance` promoted from table-less classes, per file. Undone
+    /// at the start of every link run and by `update_file`.
+    promoted: DashMap<Uri, Vec<String>>,
     /// Active workspace config, loaded from pyproject.toml / sqlalchemy-lsp.toml at startup
     /// and reloaded whenever those files change.
     pub config: RwLock<Config>,
@@ -52,35 +60,104 @@ impl WorkspaceState {
             diagnostics: DashMap::new(),
             open_uris: DashMap::new(),
             annotated_alias_index: DashMap::new(),
+            file_aliases: DashMap::new(),
+            promoted: DashMap::new(),
             config: RwLock::new(Config::default()),
         }
     }
 
-    /// Replace a file's model facts atomically: purge old reverse-index entries,
-    /// insert new ones, then swap the per-file record.
+    /// Replace a file's model facts atomically: purge the reverse-index entries this file owns,
+    /// insert the new ones, then swap the per-file record. A name or table another file still
+    /// defines is restored when this file stops defining it.
     pub fn update_file(&self, uri: &Uri, models: FileModels) {
-        if let Some(old) = self.file_models.get(uri) {
-            for model in old.iter() {
-                self.model_index.remove(&model.name);
-                if let Some(ref table) = model.table_name {
-                    self.table_index.remove(table);
+        self.promoted.remove(uri);
+        let (gone_names, gone_tables) = match self.file_models.get(uri) {
+            Some(old) => self.drop_index_entries(uri, &old),
+            None => (Vec::new(), Vec::new()),
+        };
+        for model in &models {
+            self.index_model(uri, model);
+        }
+        self.file_models.insert(uri.clone(), models);
+        self.restore_index_entries(&gone_names, &gone_tables);
+    }
+
+    /// Record `model` in the reverse indexes, replacing any entry of the same name or table.
+    fn index_model(&self, uri: &Uri, model: &Model) {
+        self.model_index.insert(
+            model.name.clone(),
+            ModelLocation {
+                uri: uri.clone(),
+                model_name: model.name.clone(),
+                range: model.name_range,
+            },
+        );
+        if let Some(ref table) = model.table_name {
+            self.table_index.insert(table.clone(), model.name.clone());
+        }
+    }
+
+    /// Remove the index entries `old` (the models of `uri`) own; returns the removed model names
+    /// and tables. Entries another file registered for the same name are left alone.
+    fn drop_index_entries(&self, uri: &Uri, old: &[Model]) -> (Vec<String>, Vec<String>) {
+        let mut names = Vec::new();
+        let mut tables = Vec::new();
+        for model in old {
+            let owned = self
+                .model_index
+                .get(&model.name)
+                .is_some_and(|loc| loc.uri == *uri);
+            if !owned {
+                continue;
+            }
+            if let Some(ref table) = model.table_name {
+                if self
+                    .table_index
+                    .remove_if(table, |_, owner| *owner == model.name)
+                    .is_some()
+                {
+                    tables.push(table.clone());
+                }
+            }
+            self.model_index.remove(&model.name);
+            names.push(model.name.clone());
+        }
+        (names, tables)
+    }
+
+    /// Re-register, from the files that still define them, names and tables whose entry was
+    /// dropped but no longer has an owner.
+    fn restore_index_entries(&self, names: &[String], tables: &[String]) {
+        let names: Vec<&String> = names
+            .iter()
+            .filter(|n| !self.model_index.contains_key(*n))
+            .collect();
+        let tables: Vec<&String> = tables
+            .iter()
+            .filter(|t| !self.table_index.contains_key(*t))
+            .collect();
+        if names.is_empty() && tables.is_empty() {
+            return;
+        }
+        for entry in self.file_models.iter() {
+            for model in entry.value() {
+                if names.contains(&&model.name) && !self.model_index.contains_key(&model.name) {
+                    self.model_index.insert(
+                        model.name.clone(),
+                        ModelLocation {
+                            uri: entry.key().clone(),
+                            model_name: model.name.clone(),
+                            range: model.name_range,
+                        },
+                    );
+                }
+                if let Some(table) = &model.table_name {
+                    if tables.contains(&table) && !self.table_index.contains_key(table) {
+                        self.table_index.insert(table.clone(), model.name.clone());
+                    }
                 }
             }
         }
-        for model in &models {
-            self.model_index.insert(
-                model.name.clone(),
-                ModelLocation {
-                    uri: uri.clone(),
-                    model_name: model.name.clone(),
-                    range: model.name_range,
-                },
-            );
-            if let Some(ref table) = model.table_name {
-                self.table_index.insert(table.clone(), model.name.clone());
-            }
-        }
-        self.file_models.insert(uri.clone(), models);
     }
 
     /// Replace a file's migration facts atomically, keeping revision_index in sync.
@@ -105,11 +182,101 @@ impl WorkspaceState {
         }
     }
 
-    /// Fill every model's `inherited` attributes from base classes declared in other files.
+    /// Replace a file's non-model facts (declarative bases, Core tables, ...).
+    pub fn update_facts(&self, uri: &Uri, facts: FileFacts) {
+        self.file_facts.insert(uri.clone(), facts);
+    }
+
+    /// Replace the annotated type aliases a file defines, pruning those it no longer defines
+    /// from the global alias index (an alias another file still defines is kept).
+    pub fn update_aliases(&self, uri: &Uri, aliases: HashMap<String, ColumnArgs>) {
+        let old = if aliases.is_empty() {
+            self.file_aliases.remove(uri).map(|(_, v)| v)
+        } else {
+            self.file_aliases.insert(uri.clone(), aliases.clone())
+        };
+        for (name, args) in &aliases {
+            self.annotated_alias_index
+                .insert(name.clone(), args.clone());
+        }
+        for name in old.iter().flat_map(|o| o.keys()) {
+            if aliases.contains_key(name) {
+                continue;
+            }
+            let other = self
+                .file_aliases
+                .iter()
+                .find_map(|e| e.value().get(name).cloned());
+            match other {
+                Some(args) => {
+                    self.annotated_alias_index.insert(name.clone(), args);
+                }
+                None => {
+                    self.annotated_alias_index.remove(name);
+                }
+            }
+        }
+    }
+
+    /// Model by class name (model_index → file_models). Clones the model.
+    pub fn find_model(&self, name: &str) -> Option<(Uri, Model)> {
+        let uri = self.model_index.get(name)?.uri.clone();
+        let models = self.file_models.get(&uri)?;
+        let model = models.iter().find(|m| m.name == name)?.clone();
+        Some((uri, model))
+    }
+
+    /// Model owning ORM table `table` (table_index → file_models).
+    pub fn model_for_table(&self, table: &str) -> Option<(Uri, Model)> {
+        let name = self.table_index.get(table)?.clone();
+        self.find_model(&name)
+    }
+
+    /// Resolve a ForeignKeyRef to its target model and column. A schema prefix is stripped
+    /// (`s.t.c`); `fk.table` may also be a class name (`ForeignKey(Model.col)`), in which case a
+    /// column is matched by attribute name when no DB name matches. Returns None when the target
+    /// table is unknown.
+    pub fn resolve_fk_target(&self, fk: &ForeignKeyRef) -> Option<(Uri, Model, Option<Column>)> {
+        let table = short_name(&fk.table);
+        let (uri, model, by_class) = match self.model_for_table(table) {
+            Some((u, m)) => (u, m, false),
+            None => {
+                let (u, m) = self.find_model(table)?;
+                (u, m, true)
+            }
+        };
+        let column = model
+            .column_by_db_name(&fk.column)
+            .or_else(|| by_class.then(|| model.column(&fk.column)).flatten())
+            .cloned();
+        Some((uri, model, column))
+    }
+
+    /// True when `table` names an ORM model's table OR a Core `Table(...)` from FileFacts.
+    pub fn table_exists(&self, table: &str) -> bool {
+        let short = short_name(table);
+        self.table_index.contains_key(table)
+            || self.table_index.contains_key(short)
+            || self.file_facts.iter().any(|e| {
+                e.value()
+                    .core_tables
+                    .iter()
+                    .any(|t| t.name == table || t.name == short)
+            })
+    }
+
+    /// Link cross-file class hierarchies, in pass 2 once every file is indexed (a base and its
+    /// subclasses are extracted in any order):
     ///
-    /// Runs in pass 2, once every file is indexed, because a base and its subclasses are
-    /// extracted in any order.
+    /// 1. table-less classes whose base chain reaches a declarative base or a model become
+    ///    models (single-table-inheritance subclasses, or models missing `__tablename__`);
+    /// 2. every model's `inherited` attributes and `declarative_root` are rebuilt from its
+    ///    bases, with `origin` naming the file an attribute was copied from.
+    ///
+    /// Idempotent: promotions of a previous run are undone first.
     pub fn link_inheritance(&self) {
+        self.unpromote();
+
         let mixins: Vec<(Uri, Mixin)> = self
             .file_mixins
             .iter()
@@ -125,23 +292,247 @@ impl WorkspaceState {
         for entry in &mixins {
             by_name.entry(&entry.1.name).or_default().push(entry);
         }
+        let mut link = Link {
+            mixins: by_name,
+            models: HashMap::new(),
+            roots: self
+                .file_facts
+                .iter()
+                .flat_map(|e| {
+                    e.value()
+                        .declarative_bases
+                        .iter()
+                        .map(|b| b.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+        };
+        for entry in self.file_models.iter() {
+            for m in entry.value() {
+                link.models
+                    .entry(m.name.clone())
+                    .or_default()
+                    .push((entry.key().clone(), m.bases.clone()));
+            }
+        }
+
+        // 1. Promote table-less subclasses of models / declarative bases to models.
+        let mut promoted: Vec<(Uri, Model)> = Vec::new();
+        for (uri, mixin) in &mixins {
+            if mixin.is_abstract || link.roots.contains(&mixin.name) {
+                continue;
+            }
+            let chain = link.chain(&mixin.bases, uri, &mut Vec::new());
+            if !chain.model && chain.root.is_none() {
+                continue;
+            }
+            if self
+                .file_models
+                .get(uri)
+                .is_some_and(|ms| ms.iter().any(|m| m.name == mixin.name))
+            {
+                continue;
+            }
+            promoted.push((
+                uri.clone(),
+                Model {
+                    name: mixin.name.clone(),
+                    table_name: None,
+                    bases: mixin.bases.clone(),
+                    columns: mixin.attributes.columns.clone(),
+                    relationships: mixin.attributes.relationships.clone(),
+                    inherited: Attributes::default(),
+                    table_args: Vec::new(),
+                    duplicate_columns: Vec::new(),
+                    docstring: None,
+                    name_range: mixin.name_range,
+                    full_range: mixin.full_range,
+                    schema: None,
+                    declarative_root: chain.root,
+                    has_repr: false,
+                    methods: Vec::new(),
+                    association_proxies: Vec::new(),
+                },
+            ));
+        }
+        for (uri, model) in promoted {
+            link.models
+                .entry(model.name.clone())
+                .or_default()
+                .push((uri.clone(), model.bases.clone()));
+            self.promoted
+                .entry(uri.clone())
+                .or_default()
+                .push(model.name.clone());
+            if !self.model_index.contains_key(&model.name) {
+                self.index_model(&uri, &model);
+            }
+            self.file_models.entry(uri).or_default().push(model);
+        }
+
+        // 2. Inherited attributes (mixins) and declarative roots.
         let uris: Vec<Uri> = self.file_models.iter().map(|e| e.key().clone()).collect();
-        for uri in uris {
-            let Some(mut models) = self.file_models.get_mut(&uri) else {
+        for uri in &uris {
+            let Some(mut models) = self.file_models.get_mut(uri) else {
                 continue;
             };
             for model in models.iter_mut() {
                 let mut inherited = Attributes::default();
                 inherit(
-                    &by_name,
+                    &link.mixins,
                     &model.bases,
-                    &uri,
+                    uri,
+                    uri,
                     model,
                     &mut inherited,
                     &mut Vec::new(),
                 );
                 model.inherited = inherited;
+                if let Some(root) = link.chain(&model.bases, uri, &mut Vec::new()).root {
+                    model.declarative_root = Some(root);
+                }
             }
+        }
+
+        // 3. Single-table-inheritance subclasses also inherit their parent models' attributes.
+        // Clone the candidates out first: collecting walks `file_models` again, and holding a
+        // guard across that deadlocks under a concurrent writer.
+        let candidates: Vec<(Uri, Model)> = uris
+            .iter()
+            .flat_map(|uri| {
+                self.file_models
+                    .get(uri)
+                    .map(|ms| {
+                        ms.iter()
+                            .filter(|m| m.table_name.is_none())
+                            .map(|m| (uri.clone(), m.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        let mut sti: Vec<(Uri, String, Attributes)> = Vec::new();
+        for (uri, model) in &candidates {
+            let mut attrs = Attributes::default();
+            self.collect_parent_attributes(
+                &link,
+                &model.bases,
+                uri,
+                uri,
+                model,
+                &mut attrs,
+                &mut vec![(uri.clone(), model.name.clone())],
+            );
+            if !attrs.columns.is_empty() || !attrs.relationships.is_empty() {
+                sti.push((uri.clone(), model.name.clone(), attrs));
+            }
+        }
+        for (uri, name, attrs) in sti {
+            let Some(mut models) = self.file_models.get_mut(&uri) else {
+                continue;
+            };
+            let Some(model) = models.iter_mut().find(|m| m.name == name) else {
+                continue;
+            };
+            for (n, c) in attrs.columns {
+                model.inherited.columns.entry(n).or_insert(c);
+            }
+            for (n, r) in attrs.relationships {
+                model.inherited.relationships.entry(n).or_insert(r);
+            }
+        }
+    }
+
+    /// Merge into `into` the declared and inherited attributes of every model among `bases`
+    /// (and of their model ancestors). `model` is the subclass: its own attributes win.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_parent_attributes(
+        &self,
+        link: &Link,
+        bases: &[String],
+        from: &Uri,
+        model_uri: &Uri,
+        model: &Model,
+        into: &mut Attributes,
+        seen: &mut Vec<(Uri, String)>,
+    ) {
+        for base in bases {
+            let short = short_name(base);
+            let Some((parent_uri, parent_bases)) = link.pick_model(short, from) else {
+                continue;
+            };
+            let key = (parent_uri.clone(), short.to_string());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let parent = self
+                .file_models
+                .get(parent_uri)
+                .and_then(|ms| ms.iter().find(|m| m.name == short).cloned());
+            if let Some(parent) = parent {
+                let origin = (parent_uri != model_uri).then(|| parent_uri.clone());
+                for (n, c) in parent.columns.iter().chain(parent.inherited.columns.iter()) {
+                    if model.column(n).is_none() {
+                        into.columns.entry(n.clone()).or_insert_with(|| {
+                            let mut c = c.clone();
+                            if c.origin.is_none() {
+                                c.origin = origin.clone();
+                            }
+                            c
+                        });
+                    }
+                }
+                for (n, r) in parent
+                    .relationships
+                    .iter()
+                    .chain(parent.inherited.relationships.iter())
+                {
+                    if model.relationship(n).is_none() {
+                        into.relationships.entry(n.clone()).or_insert_with(|| {
+                            let mut r = r.clone();
+                            if r.origin.is_none() {
+                                r.origin = origin.clone();
+                            }
+                            r
+                        });
+                    }
+                }
+            }
+            let parent_bases = parent_bases.clone();
+            self.collect_parent_attributes(
+                link,
+                &parent_bases,
+                parent_uri,
+                model_uri,
+                model,
+                into,
+                seen,
+            );
+        }
+    }
+
+    /// Remove the models a previous `link_inheritance` promoted from table-less classes.
+    fn unpromote(&self) {
+        let entries: Vec<(Uri, Vec<String>)> = self
+            .promoted
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        self.promoted.clear();
+        for (uri, names) in entries {
+            let gone = {
+                let Some(mut models) = self.file_models.get_mut(&uri) else {
+                    continue;
+                };
+                let all = std::mem::take(&mut *models);
+                let (gone, keep): (Vec<Model>, Vec<Model>) =
+                    all.into_iter().partition(|m| names.contains(&m.name));
+                *models = keep;
+                gone
+            };
+            let (n, t) = self.drop_index_entries(&uri, &gone);
+            self.restore_index_entries(&n, &t);
         }
     }
 
@@ -150,13 +541,11 @@ impl WorkspaceState {
     pub fn remove_file(&self, uri: &Uri) {
         self.file_mixins.remove(uri);
         self.file_facts.remove(uri);
+        self.promoted.remove(uri);
+        self.update_aliases(uri, HashMap::new());
         if let Some((_, old_models)) = self.file_models.remove(uri) {
-            for model in &old_models {
-                self.model_index.remove(&model.name);
-                if let Some(ref table) = model.table_name {
-                    self.table_index.remove(table);
-                }
-            }
+            let (names, tables) = self.drop_index_entries(uri, &old_models);
+            self.restore_index_entries(&names, &tables);
         }
         self.file_sources.remove(uri);
         self.parse_trees.remove(uri);
@@ -177,49 +566,133 @@ impl Default for WorkspaceState {
 
 type MixinsByName<'a> = HashMap<&'a str, Vec<&'a (Uri, Mixin)>>;
 
+/// Last dotted segment: `pkg.mod.Base` → `Base`, `schema.table` → `table`.
+fn short_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// A base resolves to a candidate in the same file, else to the only one in the workspace;
+/// an ambiguous name is not followed.
+fn pick<'a, T>(candidates: &[&'a (Uri, T)], from: &Uri) -> Option<&'a (Uri, T)> {
+    match candidates.iter().find(|(u, _)| u == from) {
+        Some(local) => Some(*local),
+        None => match candidates {
+            [only] => Some(*only),
+            _ => None,
+        },
+    }
+}
+
+/// Workspace-wide class lookup for the link step.
+struct Link<'a> {
+    mixins: MixinsByName<'a>,
+    /// Model name → (file, base names), one entry per definition.
+    models: HashMap<String, Vec<(Uri, Vec<String>)>>,
+    /// Names of declarative bases (`class Base(DeclarativeBase)`, `Base = declarative_base()`).
+    roots: std::collections::HashSet<String>,
+}
+
+/// What a base chain reaches.
+#[derive(Default)]
+struct Chain {
+    /// Passes through a mapped model.
+    model: bool,
+    /// Name of the first declarative base reached.
+    root: Option<String>,
+}
+
+impl Link<'_> {
+    fn pick_model(&self, name: &str, from: &Uri) -> Option<(&Uri, &Vec<String>)> {
+        let all = self.models.get(name)?;
+        let found = all
+            .iter()
+            .find(|(u, _)| u == from)
+            .or(match all.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            })?;
+        Some((&found.0, &found.1))
+    }
+
+    /// Follow `bases` (named in file `from`) through models and mixins across files.
+    fn chain(&self, bases: &[String], from: &Uri, seen: &mut Vec<(Uri, String)>) -> Chain {
+        let mut out = Chain::default();
+        for base in bases {
+            let short = short_name(base);
+            if self.roots.contains(short) {
+                out.root.get_or_insert_with(|| short.to_string());
+                continue;
+            }
+            let (uri, next): (&Uri, &[String]) = if let Some((u, b)) = self.pick_model(short, from)
+            {
+                out.model = true;
+                (u, b.as_slice())
+            } else if let Some((u, m)) = self.mixins.get(short).and_then(|c| pick(c, from)) {
+                (u, m.bases.as_slice())
+            } else {
+                continue;
+            };
+            let key = (uri.clone(), short.to_string());
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            let sub = self.chain(next, uri, seen);
+            out.model |= sub.model;
+            if out.root.is_none() {
+                out.root = sub.root;
+            }
+        }
+        out
+    }
+}
+
 /// Merge into `into` the attributes of each base named in file `from`, then of its ancestors. A
 /// base resolves to a mixin of that name in the same file, else to the only one in the workspace;
 /// an ambiguous name is not followed. The model's own (and same-file inherited) attributes win,
-/// then earlier bases, as in Python's MRO.
+/// then earlier bases, as in Python's MRO. Attributes declared in a file other than `model_uri`
+/// carry that file as their `origin`.
 fn inherit<'a>(
     by_name: &MixinsByName<'a>,
     bases: &[String],
     from: &Uri,
+    model_uri: &Uri,
     model: &Model,
     into: &mut Attributes,
     seen: &mut Vec<&'a (Uri, Mixin)>,
 ) {
     for base in bases {
-        let Some(candidates) = by_name.get(base.rsplit('.').next().unwrap_or(base)) else {
+        let Some(candidates) = by_name.get(short_name(base)) else {
             continue;
         };
-        let found = match candidates.iter().find(|(u, _)| u == from) {
-            Some(local) => *local,
-            None => match candidates.as_slice() {
-                [only] => *only,
-                _ => continue,
-            },
+        let Some(found) = pick(candidates, from) else {
+            continue;
         };
         if seen.iter().any(|s| std::ptr::eq(*s, found)) {
             continue;
         }
         seen.push(found);
         let (uri, mixin) = found;
+        let origin = (uri != model_uri).then(|| uri.clone());
         for (name, col) in &mixin.attributes.columns {
             if !model.columns.contains_key(name) {
-                into.columns
-                    .entry(name.clone())
-                    .or_insert_with(|| col.clone());
+                into.columns.entry(name.clone()).or_insert_with(|| {
+                    let mut col = col.clone();
+                    col.origin = origin.clone();
+                    col
+                });
             }
         }
         for (name, rel) in &mixin.attributes.relationships {
             if !model.relationships.contains_key(name) {
-                into.relationships
-                    .entry(name.clone())
-                    .or_insert_with(|| rel.clone());
+                into.relationships.entry(name.clone()).or_insert_with(|| {
+                    let mut rel = rel.clone();
+                    rel.origin = origin.clone();
+                    rel
+                });
             }
         }
-        inherit(by_name, &mixin.bases, uri, model, into, seen);
+        inherit(by_name, &mixin.bases, uri, model_uri, model, into, seen);
     }
 }
 
@@ -431,5 +904,217 @@ mod tests {
             "String(120)"
         );
         assert_eq!(MappedType::Unknown("Any".to_string()).to_string(), "Any");
+    }
+    fn index_src(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .expect("load python grammar");
+        let tree = parser.parse(src, None).expect("parse");
+        let (models, mixins) =
+            crate::parsing::extractor::extract_classes(src, &tree, &DashMap::new());
+        let uri = make_uri(path);
+        state.file_sources.insert(uri.clone(), src.to_string());
+        state.update_file(&uri, models);
+        state.update_mixins(&uri, mixins);
+        state.update_facts(&uri, crate::parsing::facts::extract_file_facts(src, &tree));
+        uri
+    }
+
+    const BASE_PY: &str =
+        "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase):\n    pass\n";
+    const EMP_PY: &str = "from sqlalchemy.orm import Mapped, mapped_column\nfrom base import Base\n\
+        class Employee(Base):\n    __tablename__ = 'employees'\n    id: Mapped[int] = mapped_column('emp_id', primary_key=True)\n";
+
+    #[test]
+    fn duplicate_name_in_two_files_survives_either_changing() {
+        let state = WorkspaceState::new();
+        let a = make_uri("file:///p/a.py");
+        let b = make_uri("file:///p/b.py");
+        state.update_file(&a, vec![make_model("User", "users")]);
+        state.update_file(&b, vec![make_model("User", "users")]);
+        assert_eq!(
+            state.model_index.get("User").map(|l| l.uri.clone()),
+            Some(b.clone())
+        );
+
+        // The owner drops the class: the other definition is restored.
+        state.update_file(&b, vec![]);
+        assert_eq!(
+            state.model_index.get("User").map(|l| l.uri.clone()),
+            Some(a.clone())
+        );
+        assert_eq!(
+            state.table_index.get("users").map(|t| t.value().clone()),
+            Some("User".to_string())
+        );
+
+        // A non-owner changing leaves the entry alone.
+        state.update_file(&b, vec![make_model("Post", "posts")]);
+        state.update_file(&b, vec![]);
+        assert_eq!(
+            state.model_index.get("User").map(|l| l.uri.clone()),
+            Some(a.clone())
+        );
+
+        state.remove_file(&a);
+        assert!(!state.model_index.contains_key("User"));
+        assert!(!state.table_index.contains_key("users"));
+    }
+
+    #[test]
+    fn alias_index_is_pruned_when_a_file_stops_defining_an_alias() {
+        let state = WorkspaceState::new();
+        let a = make_uri("file:///p/a.py");
+        let b = make_uri("file:///p/b.py");
+        let args = ColumnArgs {
+            primary_key: true,
+            nullable: false,
+            explicit_nullable_false: false,
+            explicit_nullable_true: false,
+            unique: false,
+            index: false,
+            default: None,
+            server_default: None,
+            unresolved_alias: false,
+        };
+        let one = |n: &str| HashMap::from([(n.to_string(), args.clone())]);
+        state.update_aliases(&a, one("Pk"));
+        state.update_aliases(&b, one("Pk"));
+        state.update_aliases(&a, HashMap::new());
+        assert!(
+            state.annotated_alias_index.contains_key("Pk"),
+            "b still defines it"
+        );
+        state.remove_file(&b);
+        assert!(!state.annotated_alias_index.contains_key("Pk"));
+    }
+
+    #[test]
+    fn cross_file_subclasses_are_promoted_idempotently_with_origin() {
+        let state = WorkspaceState::new();
+        let mgr = index_src(
+            &state,
+            "file:///p/mgr.py",
+            "from sqlalchemy.orm import Mapped, mapped_column, relationship\nfrom emp import Employee\n\
+             class Manager(Employee):\n    reports: Mapped[list['Report']] = relationship()\n",
+        );
+        let nt = index_src(
+            &state,
+            "file:///p/nt.py",
+            "from sqlalchemy.orm import Mapped, mapped_column\nfrom base import Base\n\
+             class NoTable(Base):\n    id: Mapped[int] = mapped_column(primary_key=True)\n\
+             class Abs(Base):\n    __abstract__ = True\n    x: Mapped[int] = mapped_column()\n",
+        );
+        let emp = index_src(&state, "file:///p/emp.py", EMP_PY);
+        index_src(&state, "file:///p/base.py", BASE_PY);
+
+        for _ in 0..2 {
+            state.link_inheritance();
+            let ms = state.file_models.get(&mgr).expect("mgr");
+            assert_eq!(ms.len(), 1, "promoted exactly once");
+            let m = &ms[0];
+            assert_eq!(m.name, "Manager");
+            assert_eq!(m.table_name, None);
+            assert_eq!(m.declarative_root.as_deref(), Some("Base"));
+            let id = m
+                .inherited
+                .columns
+                .get("id")
+                .expect("parent column inherited");
+            assert_eq!(id.origin.as_ref(), Some(&emp));
+
+            let ns = state.file_models.get(&nt).expect("nt");
+            let names: Vec<&str> = ns.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(names, ["NoTable"], "abstract class is not promoted");
+            assert_eq!(ns[0].table_name, None);
+            assert_eq!(ns[0].declarative_root.as_deref(), Some("Base"));
+            assert!(state.model_index.contains_key("Manager"));
+        }
+
+        // The parent stops being a model: the promotion is undone on the next link.
+        index_src(&state, "file:///p/emp.py", "x = 1\n");
+        state.link_inheritance();
+        assert!(
+            !state
+                .file_models
+                .get(&mgr)
+                .expect("mgr")
+                .iter()
+                .any(|m| m.name == "Manager")
+        );
+        assert!(!state.model_index.contains_key("Manager"));
+    }
+
+    #[test]
+    fn cross_file_mixin_attributes_carry_their_origin() {
+        let state = WorkspaceState::new();
+        let mx = index_src(
+            &state,
+            "file:///p/mx.py",
+            "from sqlalchemy.orm import Mapped, mapped_column\nclass Stamp:\n    created: Mapped[int] = mapped_column()\n",
+        );
+        let m = index_src(
+            &state,
+            "file:///p/m.py",
+            "from sqlalchemy.orm import Mapped, mapped_column\nfrom base import Base\nfrom mx import Stamp\n\
+             class User(Stamp, Base):\n    __tablename__ = 'users'\n    id: Mapped[int] = mapped_column(primary_key=True)\n",
+        );
+        index_src(&state, "file:///p/base.py", BASE_PY);
+        state.link_inheritance();
+        let ms = state.file_models.get(&m).expect("m");
+        let created = ms[0].inherited.columns.get("created").expect("inherited");
+        assert_eq!(created.origin.as_ref(), Some(&mx));
+        assert_eq!(ms[0].declarative_root.as_deref(), Some("Base"));
+    }
+
+    #[test]
+    fn resolve_fk_target_handles_table_schema_class_and_db_names() {
+        let state = WorkspaceState::new();
+        index_src(&state, "file:///p/emp.py", EMP_PY);
+        let fk = |table: &str, column: &str| ForeignKeyRef {
+            table: table.to_string(),
+            column: column.to_string(),
+            raw_text: format!("{table}.{column}"),
+            range: Range::default(),
+        };
+        // table.col, matched by DB name
+        let (_, model, col) = state
+            .resolve_fk_target(&fk("employees", "emp_id"))
+            .expect("t.c");
+        assert_eq!(model.name, "Employee");
+        assert_eq!(col.expect("column").name, "id");
+        // schema.table.col
+        let (_, model, col) = state
+            .resolve_fk_target(&fk("public.employees", "emp_id"))
+            .expect("s.t.c");
+        assert_eq!(model.name, "Employee");
+        assert!(col.is_some());
+        // Model.attribute
+        let (_, model, col) = state
+            .resolve_fk_target(&fk("Employee", "id"))
+            .expect("Model.col");
+        assert_eq!(model.name, "Employee");
+        assert_eq!(col.expect("column").name, "id");
+        // known table, unknown column
+        let (_, _, col) = state
+            .resolve_fk_target(&fk("employees", "nope"))
+            .expect("table known");
+        assert!(col.is_none());
+        assert!(state.resolve_fk_target(&fk("ghosts", "id")).is_none());
+    }
+
+    #[test]
+    fn table_exists_includes_core_tables() {
+        let state = WorkspaceState::new();
+        index_src(&state, "file:///p/emp.py", EMP_PY);
+        index_src(
+            &state,
+            "file:///p/core.py",
+            "import sqlalchemy as sa\nmeta = sa.MetaData()\nlinks = sa.Table('links', meta, sa.Column('id', sa.Integer))\n",
+        );
+        assert!(state.table_exists("employees"));
+        assert!(state.table_exists("links"));
+        assert!(!state.table_exists("ghosts"));
     }
 }

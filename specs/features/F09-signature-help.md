@@ -71,7 +71,7 @@ The popover bolds the parameter you're on; the index is computed from where the 
 
 **REQ-SIG-03 — The active parameter is the count of top-level commas before the cursor.**
 
-The handler reads the call's argument-list node, takes the text from the list's start to the cursor, and counts commas that are not nested inside parentheses, brackets, or string literals. That count is the active-parameter index. When the cursor is on a continuation line below the argument list's start, the count is taken over the current line's text before the cursor. An index past the last parameter clamps to the last one (variadic and trailing-kwargs cases stay highlighted on the final parameter).
+The handler scans the source text before the cursor across lines, tracking brackets, braces, parentheses, string literals (including triple-quoted) and comments, finds the innermost named call, and counts the commas that sit directly at that call's nesting level. That count is the active-parameter index, so multi-line `Model(`/`mapped_column(`/`relationship(` calls work on continuation lines, and `foreign_keys=[a, b], |` yields index 2. An index past the last parameter clamps to the last one (variadic and trailing-kwargs cases stay highlighted on the final parameter).
 
 ### 5.3 `ForeignKey` signature
 
@@ -105,9 +105,13 @@ This is the feature's centerpiece: `User(…)` gets a signature built from the m
 
 When the enclosing call's base name resolves to an indexed model, the handler builds one parameter per column, in declaration order. Each parameter's label is `name: type`, taken from the column's Python attribute name and its `MappedType` rendered for display (`int`, `Optional[str]`, `String(120)`). The signature label is `Model(col1: t1, col2: t2, …)`. The documentation names the model and notes that the constructor is synthesized from its mapped columns.
 
+Columns inherited from a base or mixin (`Model::inherited`) are included, base columns first; a column the model redeclares keeps its own position.
+
 **REQ-SIG-08 — Nullable or defaulted columns are marked optional; required columns are not.**
 
 A column that is `nullable` or carries a `default`/`server_default` is rendered as an optional parameter — `name: Optional[str] = …` in the label and "optional" in its documentation. A non-nullable column with no default is a required parameter. This mirrors how SQLAlchemy's generated `__init__` treats them and tells the author which keywords they must supply. Nullability and default come straight from the column fact's `ColumnArgs` ([E07 REQ-DATA-03](../foundations/E07-data-model.md)).
+
+When a column's type is already `Optional[...]` the label is not wrapped a second time (`bio: Optional[str] = …`, never `Optional[Optional[str]]`).
 
 **REQ-SIG-09 — Constructor active-parameter highlighting tracks keyword arguments.**
 
@@ -442,5 +446,6 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft. Specified curated signatures for `ForeignKey`, `relationship`, `mapped_column`, and the Alembic `op.*` operations, the statically-synthesized model-constructor signature (columns → typed parameters, nullable/default → optional, keyword-aware highlighting), the active-parameter comma count, and the companion-gate negative contract (REQ-SIG-11); ported the signature templates from the legacy signature-help handler; added the §6 popover mockups and the §7 dispatch decision tree.
+- **2026-12-01** — Signature-help review fixes: the active parameter is computed over the whole call across continuation lines, ignoring commas inside brackets, braces, nested calls, strings and comments (REQ-SIG-03); no `Optional[Optional[…]]` in constructor labels (REQ-SIG-08); kwarg-based active parameter is clamped and exact-matched, also for `mapped_column` (REQ-SIG-09); `alter_column` gains `server_default=` (REQ-SIG-10); the constructor includes inherited columns, base columns first (REQ-SIG-07).
 </content>
 </invoke>

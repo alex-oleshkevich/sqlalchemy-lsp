@@ -8,18 +8,12 @@ use super::{ColumnRef, DownRevision, MigrationFile, OpCall, TableRef};
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
-/// Extract migration metadata from a parsed Alembic migration file, without a filename.
-/// See [`extract_migration_at`].
-pub fn extract_migration(source: &str, tree: &Tree) -> Option<MigrationFile> {
-    extract_migration_at(source, tree, None)
-}
-
 /// Extract migration metadata from a parsed Alembic migration file.
 ///
 /// `file_stem` is the file name without extension (`abc123_add_users`); when the module has no
 /// docstring as its first statement the message falls back to its slug (`add users`).
 /// Returns `None` only if the file has no recognisable Alembic content.
-pub fn extract_migration_at(
+pub fn extract_migration(
     source: &str,
     tree: &Tree,
     file_stem: Option<&str>,
@@ -561,7 +555,7 @@ def downgrade() -> None:
     #[test]
     fn extract_revision_and_message() {
         let tree = parse(MIGRATION_A);
-        let mf = extract_migration(MIGRATION_A, &tree).expect("migration extracted");
+        let mf = extract_migration(MIGRATION_A, &tree, None).expect("migration extracted");
         assert_eq!(mf.revision.as_deref(), Some("a1b2c3d4"));
         assert_eq!(mf.message.as_deref(), Some("initial schema"));
     }
@@ -569,14 +563,14 @@ def downgrade() -> None:
     #[test]
     fn extract_down_revision_none() {
         let tree = parse(MIGRATION_A);
-        let mf = extract_migration(MIGRATION_A, &tree).unwrap();
+        let mf = extract_migration(MIGRATION_A, &tree, None).unwrap();
         assert!(matches!(mf.down_revision, DownRevision::None));
     }
 
     #[test]
     fn extract_down_revision_single() {
         let tree = parse(MIGRATION_B);
-        let mf = extract_migration(MIGRATION_B, &tree).unwrap();
+        let mf = extract_migration(MIGRATION_B, &tree, None).unwrap();
         assert!(matches!(
             mf.down_revision,
             DownRevision::Single(ref s) if s == "a1b2c3d4"
@@ -586,14 +580,14 @@ def downgrade() -> None:
     #[test]
     fn extract_down_revision_multiple() {
         let tree = parse(MERGE_MIGRATION);
-        let mf = extract_migration(MERGE_MIGRATION, &tree).unwrap();
+        let mf = extract_migration(MERGE_MIGRATION, &tree, None).unwrap();
         assert!(matches!(mf.down_revision, DownRevision::Multiple(ref v) if v.len() == 2));
     }
 
     #[test]
     fn extract_op_calls() {
         let tree = parse(MIGRATION_A);
-        let mf = extract_migration(MIGRATION_A, &tree).unwrap();
+        let mf = extract_migration(MIGRATION_A, &tree, None).unwrap();
         assert!(!mf.op_calls.is_empty());
         let create = mf.op_calls.iter().find(|o| o.operation == "create_table");
         assert!(create.is_some());
@@ -606,7 +600,7 @@ def downgrade() -> None:
     #[test]
     fn extract_drop_table() {
         let tree = parse(MIGRATION_A);
-        let mf = extract_migration(MIGRATION_A, &tree).unwrap();
+        let mf = extract_migration(MIGRATION_A, &tree, None).unwrap();
         let drop = mf.op_calls.iter().find(|o| o.operation == "drop_table");
         assert!(drop.is_some());
         assert_eq!(
@@ -618,7 +612,7 @@ def downgrade() -> None:
     #[test]
     fn message_first_line_only() {
         let tree = parse(MIGRATION_B);
-        let mf = extract_migration(MIGRATION_B, &tree).unwrap();
+        let mf = extract_migration(MIGRATION_B, &tree, None).unwrap();
         assert_eq!(mf.message.as_deref(), Some("add posts"));
     }
 
@@ -626,7 +620,7 @@ def downgrade() -> None:
     fn none_returns_for_plain_python() {
         let src = "x = 1\ndef foo(): pass\n";
         let tree = parse(src);
-        assert!(extract_migration(src, &tree).is_none());
+        assert!(extract_migration(src, &tree, None).is_none());
     }
 
     #[test]
@@ -641,7 +635,7 @@ def downgrade() -> None:
     pass
 "#;
         let tree = parse(src);
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         let exec = mf.op_calls.iter().find(|o| o.operation == "execute");
         assert!(exec.is_some(), "execute op should be recorded");
         assert!(
@@ -662,7 +656,7 @@ def downgrade() -> None:
     pass
 "#;
         let tree = parse(src);
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         let idx = mf.op_calls.iter().find(|o| o.operation == "create_index");
         assert!(idx.is_some(), "create_index op should be recorded");
         assert!(
@@ -676,7 +670,7 @@ def downgrade() -> None:
             "from alembic import op\nimport sqlalchemy as sa\nrevision = \"r1\"\ndown_revision = None\n{body}"
         );
         let tree = parse(&src);
-        extract_migration(&src, &tree).expect("migration")
+        extract_migration(&src, &tree, None).expect("migration")
     }
 
     fn find<'a>(mf: &'a MigrationFile, op: &str) -> &'a OpCall {
@@ -751,7 +745,7 @@ def downgrade() -> None:
     fn keyword_none_constraint_name_ranges_over_none_literal() {
         let src = "from alembic import op\nrevision = \"r1\"\ndef upgrade():\n    op.drop_constraint(constraint_name=None, table_name=\"users\")\n";
         let tree = parse(src);
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         let r = find(&mf, "drop_constraint")
             .null_constraint_name_range
             .expect("range");
@@ -764,7 +758,7 @@ def downgrade() -> None:
     fn list_down_revision_is_multiple() {
         let src = "revision = \"m1\"\ndown_revision = [\"a1\", \"a1x\"]\n";
         let tree = parse(src);
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         match &mf.down_revision {
             DownRevision::Multiple(v) => assert_eq!(v, &["a1", "a1x"]),
             other => panic!("expected Multiple, got {other:?}"),
@@ -801,9 +795,9 @@ def downgrade() -> None:
     fn message_requires_first_statement_docstring() {
         let src = "from alembic import op\n\"\"\"not a docstring\"\"\"\nrevision = \"r1\"\n";
         let tree = parse(src);
-        let mf = extract_migration_at(src, &tree, Some("abc123_add_users")).unwrap();
+        let mf = extract_migration(src, &tree, Some("abc123_add_users")).unwrap();
         assert_eq!(mf.message.as_deref(), Some("add users"));
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         assert_eq!(mf.message, None);
     }
 
@@ -811,7 +805,7 @@ def downgrade() -> None:
     fn message_prefers_docstring_over_slug() {
         let src = "\"\"\"real msg\"\"\"\nrevision = \"r1\"\n";
         let tree = parse(src);
-        let mf = extract_migration_at(src, &tree, Some("abc123_add_users")).unwrap();
+        let mf = extract_migration(src, &tree, Some("abc123_add_users")).unwrap();
         assert_eq!(mf.message.as_deref(), Some("real msg"));
     }
 
@@ -819,12 +813,12 @@ def downgrade() -> None:
     fn branch_labels_and_depends_on_are_extracted() {
         let src = "revision = \"r1\"\nbranch_labels = (\"x\", \"y\")\ndepends_on = \"z\"\n";
         let tree = parse(src);
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         assert_eq!(mf.branch_labels, ["x", "y"]);
         assert_eq!(mf.depends_on, ["z"]);
         let src = "revision = \"r1\"\nbranch_labels = None\ndepends_on = None\n";
         let tree = parse(src);
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         assert!(mf.branch_labels.is_empty() && mf.depends_on.is_empty());
     }
 

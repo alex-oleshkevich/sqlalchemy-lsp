@@ -19,7 +19,7 @@ pub fn provide_inlay_hints(uri: &Uri, range: &Range, state: &WorkspaceState) -> 
     let mut hints = Vec::new();
 
     let file_models = match state.file_models.get(uri) {
-        Some(m) => m,
+        Some(m) => m.clone(),
         None => return hints,
     };
 
@@ -33,13 +33,14 @@ pub fn provide_inlay_hints(uri: &Uri, range: &Range, state: &WorkspaceState) -> 
             if !in_range(range, col.full_range.start_line) {
                 continue;
             }
-            // Resolve table → model name via table_index
-            let model_name = match state.table_index.get(&fk.table) {
-                Some(m) => m.clone(),
-                None => continue,
+            // Resolve the FK target (table string or `Model.col` attribute form); a hint
+            // is shown only when the target column exists.
+            let (target_model, target_col) = match state.resolve_fk_target(&fk) {
+                Some((_, m, Some(c))) => (m.name, c.name),
+                _ => continue,
             };
-            let label = format!("→ {}.{}", model_name, fk.column);
-            let tooltip = format!("Foreign key to {}.{}", model_name, fk.column);
+            let label = format!("→ {}.{}", target_model, target_col);
+            let tooltip = format!("Foreign key to {}.{}", target_model, target_col);
             hints.push(InlayHint {
                 position: lsp_pos(col.full_range.end_line, col.full_range.end_col),
                 label: InlayHintLabel::String(label),
@@ -85,6 +86,7 @@ pub fn provide_inlay_hints(uri: &Uri, range: &Range, state: &WorkspaceState) -> 
         }
     }
 
+    hints.sort_by_key(|h| (h.position.line, h.position.character));
     hints
 }
 
@@ -201,6 +203,14 @@ mod tests {
         state.update_file(uri, vec![model]);
     }
 
+    /// `User` (table `users`) with an `id` column.
+    fn user_with_id() -> Model {
+        let mut user = base_model("User", "users", 0);
+        user.columns
+            .insert("id".into(), plain_col("id", rng(1, 4, 1, 6)));
+        user
+    }
+
     fn base_model(name: &str, table: &str, line: u32) -> Model {
         Model {
             name: name.to_string(),
@@ -231,7 +241,7 @@ mod tests {
 
         // Seed User model so FK resolves
         let user_uri = uri("file:///user.py");
-        let user = base_model("User", "users", 0);
+        let user = user_with_id();
         seed_model(&state, &user_uri, user);
 
         let mut post = base_model("Post", "posts", 0);
@@ -276,7 +286,7 @@ mod tests {
         let u = uri("file:///post.py");
 
         let user_uri = uri("file:///user.py");
-        let user = base_model("User", "users", 0);
+        let user = user_with_id();
         seed_model(&state, &user_uri, user);
 
         let mut post = base_model("Post", "posts", 0);
@@ -359,7 +369,7 @@ mod tests {
         let u = uri("file:///post.py");
 
         let user_uri = uri("file:///user.py");
-        seed_model(&state, &user_uri, base_model("User", "users", 0));
+        seed_model(&state, &user_uri, user_with_id());
 
         let mut post = base_model("Post", "posts", 0);
         post.columns.insert(
@@ -413,5 +423,110 @@ mod tests {
 
         let hints = provide_inlay_hints(&u, &lsp_range(0, 0, 100, 0), &state);
         assert!(hints.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fk_target_tests {
+    use super::*;
+    use crate::model::types::{
+        Column, ColumnArgs, ForeignKeyRef, MappedType, Model, Range as MRange,
+    };
+    use std::collections::HashMap;
+
+    fn rng(sl: u32, sc: u32, el: u32, ec: u32) -> MRange {
+        MRange {
+            start_line: sl,
+            start_col: sc,
+            end_line: el,
+            end_col: ec,
+        }
+    }
+
+    fn model(name: &str, table: &str) -> Model {
+        Model {
+            name: name.to_string(),
+            table_name: Some(table.to_string()),
+            bases: vec![],
+            inherited: Default::default(),
+            columns: HashMap::new(),
+            relationships: HashMap::new(),
+            table_args: vec![],
+            duplicate_columns: vec![],
+            docstring: None,
+            name_range: rng(0, 6, 0, 10),
+            full_range: rng(0, 0, 10, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
+        }
+    }
+
+    fn col(name: &str, fk: Option<(&str, &str)>, r: MRange) -> Column {
+        Column {
+            name: name.to_string(),
+            key: None,
+            mapped_type: MappedType::Int,
+            args: ColumnArgs::default(),
+            foreign_key: fk.map(|(t, c)| ForeignKeyRef {
+                table: t.to_string(),
+                column: c.to_string(),
+                raw_text: format!("{t}.{c}"),
+                range: r,
+            }),
+            doc: None,
+            name_range: r,
+            full_range: r,
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
+        }
+    }
+
+    fn hints_for(user_cols: &[&str], fk: (&str, &str)) -> Vec<InlayHint> {
+        let state = WorkspaceState::new();
+        let user_uri: Uri = "file:///user.py".parse().unwrap();
+        let post_uri: Uri = "file:///post.py".parse().unwrap();
+        let mut user = model("User", "users");
+        for c in user_cols {
+            user.columns
+                .insert((*c).into(), col(c, None, rng(1, 4, 1, 10)));
+        }
+        state.update_file(&user_uri, vec![user]);
+        let mut post = model("Post", "posts");
+        post.columns.insert(
+            "author_id".into(),
+            col("author_id", Some(fk), rng(3, 0, 3, 60)),
+        );
+        state.update_file(&post_uri, vec![post]);
+        let range = Range {
+            start: Position {
+                line: 0,
+                character: 0,
+            },
+            end: Position {
+                line: 100,
+                character: 0,
+            },
+        };
+        provide_inlay_hints(&post_uri, &range, &state)
+    }
+
+    #[test]
+    fn no_hint_when_target_column_missing() {
+        assert!(hints_for(&["id"], ("users", "nope")).is_empty());
+    }
+
+    #[test]
+    fn attribute_fk_gets_hint() {
+        let hints = hints_for(&["id"], ("User", "id"));
+        assert_eq!(hints.len(), 1);
+        match &hints[0].label {
+            InlayHintLabel::String(s) => assert_eq!(s, "→ User.id"),
+            _ => panic!("expected string label"),
+        }
     }
 }

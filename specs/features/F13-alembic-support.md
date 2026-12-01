@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-06-18
+> **Version:** 0.5   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The Alembic half of the server — it reads migration files into facts, diagnoses a broken or forked migration history, completes and signs `op.*` calls, and jumps from a migration's table or column reference to the model it touches.
 >
@@ -24,6 +24,8 @@ This spec covers:
 - **Four diagnostics** — `SQLA-W701` broken-migration-chain, `SQLA-W702` multiple-heads, `SQLA-H703` unknown-migration-table, and `SQLA-W704` null-constraint-name.
 - **`op.*` completions and signature help** — the Alembic slice of [F03](F03-completions.md) and [F09](F09-signature-help.md).
 - **Go-to-definition** — from a migration's table or column reference to the model that defines it ([F05](F05-go-to-definition.md)).
+- **`create_table` column extraction and two opt-in history checks** — `OpCall` records the columns a `create_table` declares ([REQ-ALM-12](#56-extraction-additions-and-new-navigation-surfaces)), feeding `SQLA-I705`/`SQLA-I706` ([F20](F20-model-migration-consistency.md), default off).
+- **Navigation surfaces added in later specs** — revision and `op.*` navigation ([F17](F17-alembic-navigation.md)), code lens ([F18](F18-code-lens.md)), document links ([F19](F19-document-links.md)), the migration graph ([F12](F12-schema-visualization.md)).
 
 ## 2. Non-Goals / Out of Scope
 
@@ -205,6 +207,22 @@ When the operation also names a column (`op.drop_column("posts", "title")`), go-
 
 > **Note:** All five non-diagnostic behaviors (REQ-ALM-06..10) are *consumers* of the model features. They add Alembic trigger sites and reuse the existing completion, signature, and definition engines — they introduce no second engine. When a target can't be resolved, every one of them returns nothing rather than guessing (P4).
 
+### 5.6 Extraction additions and new navigation surfaces
+
+The Alembic facts gained fields that later specs read. This subsection is the Alembic-side requirement for them; the mechanics are [E30 REQ-EXTRACT-12](../foundations/E30-extraction-and-indexing.md).
+
+**REQ-ALM-12 — `op.create_table` columns, `new_column_name`, and revision-string ranges are extracted.**
+
+Beyond [REQ-ALM-02](#51-migration-extraction-consuming-e30--e07), an `OpCall` records: for `op.create_table("t", …)`, `columns: Vec<OpColumn { name, range }>` — the first string argument of each positional `sa.Column(...)` / `Column(...)` (resolved through the symbol table, aliases included); `opaque_columns: bool`, true when any positional argument is not a recognizable `Column(...)` or constraint constructor (`*cols`, a variable, a helper call) or a `Column` name is not a string literal; `new_column_name` for `op.alter_column(..., new_column_name="c")` when literal; and, for `batch_alter_table("t")` bodies, the same per-op columns attributed to `t`. `MigrationFile` records each `down_revision` / `depends_on` member as `RevisionRef { id, range }` ([F17 REQ-ARN-01](F17-alembic-navigation.md#51-revision-string-sites)). Non-literal values are skipped, never guessed (P4). Constraint constructors (`PrimaryKeyConstraint`, `ForeignKeyConstraint`, `UniqueConstraint`, `Index`, `CheckConstraint`) are recognized and ignored, not opaque.
+
+**REQ-ALM-13 — `SQLA-I705` and `SQLA-I706` are `7xx` rules owned by F20, off by default.**
+
+The catalog below lists them for completeness. Their rules, silence conditions, and rationale (why they do not breach [ADR-004](../decisions/ADR-004-exclude-rawsql-and-drift.md)) are in [F20](F20-model-migration-consistency.md); they are off by default per [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md) and appear in `codes::REGISTRY` as such ([E15 REQ-CFG-07](../foundations/E15-app-config.md)).
+
+**REQ-ALM-14 — Navigation, hover, lens, links, hints, and graph over migrations live in their own specs.**
+
+Revision go-to-definition/references/hover, `op.*` hover and references: [F17](F17-alembic-navigation.md). `head` / `N children` lens: [F18](F18-code-lens.md). `op.*` table document links: [F19](F19-document-links.md). `→ Model` hints after table strings: [F10 REQ-HINT-07](F10-inlay-hints.md). The Mermaid revision graph: [F12 REQ-SCHEMA-09](F12-schema-visualization.md#57-the-migration-graph-command). Those specs consume the facts defined here and reuse the P5 gate (Alembic-candidate files only).
+
 ## 7. Visualizations
 
 The migration chain is a graph, and the two chain diagnostics are facts about its shape. The first diagram shows `clean-blog`'s healthy history — a single line ending in one head. The second shows the [multiple-heads](../foundations/E17-testing.md#multiple-heads) fixture, where the history forks after `0002` and `SQLA-W702` fires on both tips.
@@ -252,7 +270,7 @@ flowchart RL
     linkStyle 2 stroke:#28A745,stroke-width:2px
 ```
 
-The catalog of the four rules, for quick scanning:
+The catalog of the six rules, for quick scanning (the last two are opt-in, [F20](F20-model-migration-consistency.md)):
 
 | Code | Default | Slug | Reads | Range |
 |---|---|---|---|---|
@@ -260,6 +278,8 @@ The catalog of the four rules, for quick scanning:
 | `SQLA-W702` | warning | multiple-heads | head set across `migration_files` | the `revision` literal |
 | `SQLA-H703` | hint | unknown-migration-table | `OpCall.table_name` + `table_index` | the table string |
 | `SQLA-W704` | warning | null-constraint-name | `OpCall` constraint-name arg | the `None` literal (or the call) |
+| `SQLA-I705` | info, **off by default** | model-table-never-migrated | model `table_name` vs migration ledger | the `__tablename__` literal |
+| `SQLA-I706` | info, **off by default** | model-column-never-migrated | model column vs migration ledger | the column attribute name |
 
 ## 8. Data Shapes
 
@@ -297,6 +317,8 @@ Now you delete `0001_init.py` while keeping `0002`. On the next re-index, `revis
 - A migration file with `ERROR` nodes mid-edit → the well-formed assignments and `op.*` calls extract; the broken statement is skipped; no crash (P3).
 - Go-to-definition on a table whose model lives in a not-yet-indexed file → returns nothing until the scan settles; never a phantom location (P4).
 - `op.` typed in an ordinary Python module (no Alembic indicator) → no completions from us; the Python LSP owns that position (P5).
+- `op.create_table("t", *cols)` or a non-literal `Column` name → `opaque_columns`; `SQLA-I705`/`I706` stay silent for `t` (REQ-ALM-12, [F20 REQ-MMC-05](F20-model-migration-consistency.md#53-silence-conditions)).
+- A `down_revision` / `depends_on` tuple containing a variable → that member is skipped, the literal members still become `RevisionRef`s (REQ-ALM-12).
 
 ## 11. Testing
 
@@ -326,6 +348,8 @@ Each row is a behavior under test. The chain rules use multi-file fixtures so th
 | Definition on an `op.*` column string → the column's attribute range; unresolved → null | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-ALM-10 |
 | A base migration / valid merge → no `SQLA-W701`/`W702` | unit | [clean-blog](../foundations/E17-testing.md#clean-blog) | §10 |
 | A migration with `ERROR` nodes → partial facts, no crash | unit | [broken-migration-chain](../foundations/E17-testing.md#broken-migration-chain) | §10 |
+| `create_table` columns extracted (incl. aliased `Column`); constraints ignored; `*cols` / non-literal name → `opaque_columns`; `alter_column(new_column_name=)`; `RevisionRef`s from str/tuple/list | unit | [opaque-history](F20-model-migration-consistency.md#113-fixtures), [fork-history](F17-alembic-navigation.md#113-fixtures) | REQ-ALM-12 |
+| `SQLA-I705`/`I706` absent under default config and listed off-by-default in the registry | integration | [model-never-migrated](F20-model-migration-consistency.md#113-fixtures) | REQ-ALM-13 |
 
 ### 11.3 Fixtures
 
@@ -348,6 +372,9 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-ALM-08 | `req_alm_08_op_signature_help_highlights_active_param` |
 | REQ-ALM-09 | `req_alm_09_table_ref_jumps_to_model` |
 | REQ-ALM-10 | `req_alm_10_column_ref_jumps_to_attribute`, `req_alm_10_unresolved_column_is_silent` |
+| REQ-ALM-12 | `req_alm_12_create_table_columns_and_revision_refs` |
+| REQ-ALM-13 | `req_alm_13_history_rules_default_off` |
+| REQ-ALM-14 | (pointer requirement — covered by [F17](F17-alembic-navigation.md#114-requirement-coverage), [F18](F18-code-lens.md#114-requirement-coverage), [F19](F19-document-links.md#114-requirement-coverage)) |
 
 ## 12. End-to-End Test Plan
 
@@ -374,6 +401,7 @@ Each scenario opens the relevant fixture workspace against the built server and 
 | E2E-09 | Request signature help inside an `op.add_column(…)` call | happy | A `SignatureHelp` returns with the active parameter highlighted. |
 | E2E-10 | Go-to-definition on an `op.*` table string | happy | Resolves to the owning model's class range in its file. |
 | E2E-11 | Go-to-definition on an `op.*` column string | happy | Resolves to the column's attribute range; an unresolved column returns null. |
+| E2E-12 | Select `SQLA-I706` in config on the `model-never-migrated` fixture | happy | Finding published on the column; absent with default config ([F20](F20-model-migration-consistency.md)) |
 
 ### 12.3 Acceptance criteria & Definition of Done
 
@@ -417,6 +445,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.5: added §5.6 — `create_table` column / `new_column_name` / `RevisionRef` extraction (REQ-ALM-12), the opt-in `SQLA-I705`/`SQLA-I706` catalog rows (default off, [F20](F20-model-migration-consistency.md), [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md)) (REQ-ALM-13), and pointers to the new Alembic navigation specs (REQ-ALM-14). Beads `njq.1`, `njq.11`.
 - **2026-12-01** — v0.4: extraction collects `op.*` calls in assignments, nested blocks, and `batch_alter_table` bodies; reads keyword arguments, list `down_revision`, `branch_labels`/`depends_on`, and `add_column`'s `Column("name")`; `create_primary_key`/`create_exclude_constraint` join the constraint ops; `SQLA-W704` on `constraint_name=None` ranges over the `None` literal (REQ-ALM-01, -02, -11).
 - **2026-12-01** — v0.3: `SQLA-W702` groups heads by the directory of the base revision they descend from, so separate Alembic environments with one head each no longer fire (REQ-ALM-04).
 - **2026-06-18** — Approved.

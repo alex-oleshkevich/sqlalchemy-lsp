@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.1   ·   **Last updated:** 2026-06-18
+> **Version:** 0.3   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** Context-aware completions that fire only inside SQLAlchemy and Alembic constructs — foreign-key strings, `relationship()`/`mapped_column()` kwargs and values, `__table_args__` column names, model-constructor keywords, Alembic op names and arguments, plus a small set of code snippets. In plain-Python positions it returns nothing.
 >
@@ -73,11 +73,11 @@ Inside a migration, the server completes both the operation name and its argumen
 
 **REQ-CMP-03 — `op.` completes the Alembic operation names.**
 
-When the text before the cursor ends in `op.`, the handler offers the Alembic operations as method snippets — `add_column`, `drop_column`, `alter_column`, `create_table`, `drop_table`, `create_index`, `drop_index`, `create_unique_constraint`, `drop_constraint`, `create_foreign_key`, `rename_table`, `execute`, `bulk_insert`. Each carries a one-line detail and a snippet body with tab stops.
+When the text before the cursor ends in `op.` **at a word boundary** — the character before `op` is neither an identifier character nor `.`, so `loop.` and `x.op.` do not qualify — the handler offers the Alembic operations as method snippets — `add_column`, `drop_column`, `alter_column`, `create_table`, `drop_table`, `create_index`, `drop_index`, `create_unique_constraint`, `drop_constraint`, `create_foreign_key`, `rename_table`, `execute`, `bulk_insert`. Each carries a one-line detail and a snippet body with tab stops.
 
 **REQ-CMP-04 — Op string arguments complete table and column names from the index.**
 
-Inside an `op.*` call, when the cursor is in a string literal at the position that names a table, the handler offers the workspace table names (from `table_index`, [E07](../foundations/E07-data-model.md)). When it names a column of an already-named table — `op.drop_column("posts", "$cursor")` — it resolves that table to its model and offers that model's columns. The argument position is counted by top-level commas, ignoring commas inside nested parens and strings. Operations and their completing positions: `create_table`/`drop_table`/`rename_table` → table at arg 0; `add_column`/`drop_column`/`alter_column` → table at arg 0, column (for drop/alter) once the table is known; `create_index`/`create_unique_constraint` → table at arg 1; `create_foreign_key` → tables at args 1 and 2. Outside a string, op arguments get no completions (the signature in [F09](F09-signature-help.md) guides them instead).
+Inside a call whose callee is exactly `op.<name>` or `batch_op.<name>` (any other call — `sa.Column("x")`, `foo(...)` — gets nothing from this rule), when the cursor is in a string literal at the position that names a table, the handler offers the workspace table names (from `table_index`, [E07](../foundations/E07-data-model.md)). When it names a column of an already-named table — `op.drop_column("posts", "$cursor")` — it resolves that table to its model and offers that model's columns by **database name** (`Column::db_name()`), inherited columns included. The argument position is counted by top-level commas, ignoring commas inside nested parens and strings; a `table_name=` / `column_name=` (and, for `create_foreign_key`, `source_table=` / `referent_table=`) keyword selects the slot directly. Operations and their completing positions: `create_table`/`drop_table`/`rename_table` → table at arg 0; `add_column`/`drop_column`/`alter_column` → table at arg 0, column (for drop/alter) at arg 1; `create_index`/`create_unique_constraint` → table at arg 1; `create_foreign_key` → tables at args 1 and 2. For `batch_op.drop_column`/`alter_column` the column is at arg 0 and the table is the first argument of the enclosing `with op.batch_alter_table("t")`. Every other op (`execute`, …) and every other position (an index/constraint name) completes nothing. Outside a string, op arguments get no completions (the signature in [F09](F09-signature-help.md) guides them instead).
 
 ### 5.3 Foreign-key string completions
 
@@ -85,7 +85,7 @@ Inside a `ForeignKey("…")` string, the server completes the `table.column` tar
 
 **REQ-CMP-05 — `ForeignKey("…")` completes `table.column` targets.**
 
-For every indexed model that has a `__tablename__`, the handler offers one item per column, labelled `table.column` (e.g. `users.id`), with a detail showing the owning model and the column's type (`User.id (int)`). The inserted text is the quoted string. The list is filtered by the prefix already typed inside the quotes and sorted alphabetically. A model without a resolved table name contributes nothing (there is no table to name).
+For every indexed model that has a `__tablename__`, the handler offers one item per column — declared **and inherited** from mixins/bases — labelled `table.column` with the column's **database name** (`Column::db_name()`, e.g. `users.id`, `users.email_addr` for `email = mapped_column("email_addr")`), with a detail showing the owning model, the attribute and the column's type (`User.id (int)`). The inserted text is the quoted string. The list is filtered by the prefix already typed inside the quotes and sorted deterministically (`sortText` = label, alphabetical, duplicates dropped). A model without a resolved table name contributes nothing (there is no table to name).
 
 ### 5.4 Relationship completions
 
@@ -93,7 +93,7 @@ For every indexed model that has a `__tablename__`, the handler offers one item 
 
 **REQ-CMP-06 — Relationship kwargs complete as keyword snippets.**
 
-When the cursor is at an argument position that isn't inside a string and isn't immediately after a `=`, the handler offers the relationship kwargs: `back_populates=`, `lazy=`, `uselist=`, `secondary=`, `cascade=`, `order_by=`, `foreign_keys=`, `viewonly=`. Each inserts a snippet (`back_populates="$1"`, `uselist=$1`, `foreign_keys=[$1]`). The list is filtered by the partial kwarg already typed.
+When the cursor is at an argument-key position that isn't inside a string and isn't immediately after a `=`, the handler offers the relationship kwargs: `back_populates=`, `lazy=`, `uselist=`, `secondary=`, `cascade=`, `order_by=`, `foreign_keys=`, `viewonly=`. Each inserts a snippet (`back_populates="$1"`, `uselist=$1`, `foreign_keys=[$1]`). The list is filtered by the partial kwarg already typed. Right after `kw=` (optionally with a partially typed bare value) the kwarg list is never offered: `lazy=` offers the lazy vocabulary, `cascade=` the cascade tokens and `back_populates=` the target's relationship names — each inserted as a quoted string (`"selectin"`) — and any other kwarg offers nothing. The same rule applies to `mapped_column(...)`: after `default=` / `nullable=` / … nothing is offered.
 
 **REQ-CMP-07 — `lazy=` completes the loading-strategy vocabulary.**
 
@@ -105,7 +105,7 @@ For `cascade=`, the handler offers the individual cascade tokens — `save-updat
 
 **REQ-CMP-09 — `back_populates=` completes the reverse relationship names on the *target* model.**
 
-This is the cross-file case. The handler reads the relationship's target — taken from the `Mapped["Target"]` annotation on the same line — resolves it through the index ([E30](../foundations/E30-extraction-and-indexing.md)), and offers that target model's relationship names, each detailed as `Target.name`. So in `Post.author: Mapped["User"] = relationship(back_populates="$cursor")`, the list is `User`'s relationships (`posts`, `profile`, …). When the target can't be resolved, the handler stays silent ([P4](../constitution.md)).
+This is the cross-file case. The handler finds the enclosing `relationship(...)` call through the parse tree (so multi-line calls work) and takes its target from the first positional argument (`relationship("User", …)`), else from the `Mapped[...]` annotation of the assignment the call is the value of — `Mapped["User"]`, `Mapped[List["User"]]`, `Mapped[list["User"]]`, `Mapped[Optional["User"]]`, … When the tree is too broken to find the call (unterminated source), the same annotation is read from the cursor line or the line that opened the enclosing call. It resolves the target through the index ([E30](../foundations/E30-extraction-and-indexing.md)) and offers that target model's relationship names — declared and inherited — each detailed as `Target.name`. So in `Post.author: Mapped["User"] = relationship(back_populates="$cursor")`, the list is `User`'s relationships (`posts`, `profile`, …). When the target can't be resolved, the handler stays silent ([P4](../constitution.md)).
 
 **REQ-CMP-10 — The relationship's positional/string target completes model names.**
 
@@ -125,7 +125,7 @@ Inside the constraint constructs in `__table_args__`, string positions that name
 
 **REQ-CMP-12 — Column strings in `Index`/`UniqueConstraint`/`PrimaryKeyConstraint` complete the model's columns.**
 
-When the cursor sits inside a string argument of one of these constructs, the handler finds the enclosing class, resolves it to its model, and offers that model's column names (each detailed with its type), filtered by prefix. Outside a string — at the constraint's name argument, say — these constructs get no completions.
+When the cursor sits inside a **positional** string argument of one of these constructs that names a column — every positional of `UniqueConstraint`/`PrimaryKeyConstraint`, every positional after the name for `Index` (`Index("ix", "$cursor")`) — the handler finds the enclosing class, resolves it to its model, and offers that model's columns (declared and inherited) by database name, each detailed with its type, filtered by prefix and sorted. Outside such a string — at `Index`'s name argument, a `name=` keyword — these constructs get no completions.
 
 ### 5.7 Model-constructor keyword completions
 
@@ -133,7 +133,7 @@ Constructing a model — `User($cursor)` — completes the columns and relations
 
 **REQ-CMP-13 — `Model(…)` completes the model's columns and relationships as keywords.**
 
-When the enclosing call's base name resolves to an indexed model, the handler offers one `name=` item per column (detail: the column type) and one per relationship (detail: `Target` or `list[Target]`). Columns sort before relationships. The list filters by the partial keyword typed; once the cursor is past an `=` (typing a value), the handler returns nothing — value completion belongs to the Python LSP.
+When the enclosing call's base name resolves to an indexed model, the handler offers one `name=` item per column (declared and inherited; detail: the column type) and one per relationship (declared and inherited; detail: `Target` or `list[Target]`). Constructor keywords are attribute names. Columns sort before relationships, each group alphabetical. The list filters by the partial keyword typed; once the cursor is past an `=` (typing a value), the handler returns nothing — value completion belongs to the Python LSP.
 
 ### 5.8 Snippets
 
@@ -141,7 +141,7 @@ When the cursor is *not* inside any call, the server offers a small library of S
 
 **REQ-CMP-14 — Snippets complete by prefix, scoped to root vs. class body.**
 
-When there is no enclosing call and the current word is non-empty, the handler offers snippets filtered by that word. At file root the set is import/scaffolding: `sa` (`import sqlalchemy as sa`), `saorm`, `saimport`, `sabase`, `samodel`. Inside a class body the set is member scaffolding: `satable`, `sapk`, `sacol`, `saopt`, `safk`, `sarel`, `sarelmany`, `sam2m`, `saidx`. Each is a `SNIPPET`-kind item whose body uses LSP tab stops (`${1:Model}`, `$0`). When the word matches no snippet, the result is empty — and, since there is no other context, the overall result is `None`.
+When there is no enclosing call and the current word is non-empty, the handler offers snippets filtered by that word — but only at **module or class-body statement level**: the word must be the first token on its line, and the cursor must not be inside a comment, a string, a function body or an expression (`x = sa|` offers nothing). At file root the set is import/scaffolding: `sa` (`import sqlalchemy as sa`), `saorm` (`from sqlalchemy.orm import …`), `saimport`, `sabase`, `samodel`. Inside a class body the set is member scaffolding: `satable`, `sapk`, `sacol`, `saopt`, `safk`, `sarel`, `sarelmany`, `sam2m`, `saidx`. Each is a `SNIPPET`-kind item whose body uses LSP tab stops (`${1:Model}`, `$0`). When the word matches no snippet, the result is empty — and, since there is no other context, the overall result is `None`.
 
 ### 5.9 The negative contract — plain Python yields nothing
 
@@ -158,6 +158,13 @@ The server advertises a small set of completion trigger characters so the editor
 **REQ-CMP-16 — The advertised trigger characters are `.`, `"`, `'`, `(`, and `,`.**
 
 `.` drives `op.` member completion; `"`/`'` drive string-argument completion (FK targets, cascade tokens, `back_populates`); `(` and `,` drive kwarg and positional-argument completion. The editor also re-requests on ordinary identifier typing, which drives prefix filtering.
+
+### 5.11 String-evaluated relationship kwargs
+
+**REQ-CMP-17 — `secondary="…"` and the expression kwargs (`foreign_keys`, `order_by`, `remote_side`, `primaryjoin`, `secondaryjoin`) complete inside their strings.**
+
+Inside the string value of these `relationship(...)` kwargs the handler offers: for `secondary`, every table name from `table_index` plus Core `Table(...)` names; for the expression kwargs, indexed model names at head positions and the model's columns after `Model.` (`foreign_keys="[Post.` → `Post`'s columns). Triggers are the existing `"`/`'`/`.` characters ([REQ-CMP-16](#510-trigger-characters)); the enclosing call is resolved by [REQ-CMP-02](#51-trigger-classification--the-companion-gate). The normative rules — tokenizing, head/after-dot/second-dot classification, Core-table sources, silence on unresolved heads — are [F21 REQ-SEK-02/03](F21-relationship-string-expressions.md#52-secondary-completion); this spec owns only the trigger registration and the items' LSP shape (`CompletionItemKind::Field` for columns, `Class` for models, `Struct` for tables).
+
 
 ## 6. UI Mockups
 
@@ -369,6 +376,7 @@ The cursor is inside no SQLAlchemy construct, so the handler returns `None` and 
 - **Op-argument position outside a string** → no completions (the [F09](F09-signature-help.md) signature guides instead).
 - **A recognized call name that is actually a user function shadowing `relationship`** → still completes as a relationship; we resolve by base name, accepting this rare false positive over re-running type inference ([P4](../constitution.md) keeps it silent only on unresolvable input, not on shadowing).
 - **Multi-line call where the cursor is on a continuation line** → argument index is counted from the line text before the cursor; nested-paren and string awareness keeps the count correct.
+- Cursor inside `secondary="` / `foreign_keys="[Post.` of a relationship string → completes per F21; inside an f-string value or a lookalike `relationship` → nothing (REQ-CMP-17, P4/P5).
 
 ## 11. Testing
 
@@ -401,6 +409,7 @@ Each row is a behavior under test. Shared fixtures link to the registry in [E17]
 | Unrecognized enclosing call → `None` | unit | [clean-blog](../foundations/E17-testing.md#5-fixtures-registry) | REQ-CMP-02, REQ-CMP-15 |
 | Trigger characters advertised at `initialize` | integration | [clean-blog](../foundations/E17-testing.md#5-fixtures-registry) | REQ-CMP-16 |
 | Unparsed tree near cursor → no crash, graceful fallthrough | unit | [clean-blog](../foundations/E17-testing.md#5-fixtures-registry) | REQ-CMP-01, REQ-CMP-15 |
+| `secondary="` completes model and Core tables; `foreign_keys="[` model names; `Post.` columns; second dot none | integration | [string-kwargs](F21-relationship-string-expressions.md#113-fixtures) | REQ-CMP-17 |
 
 ### 11.3 Fixtures
 
@@ -428,6 +437,7 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-CMP-14 | root vs class-body snippets |
 | REQ-CMP-15 | plain-Python → None; unrecognized call → None |
 | REQ-CMP-16 | trigger characters advertised |
+| REQ-CMP-17 | `req_cmp_17_string_kwarg_completions` (cases owned by [F21](F21-relationship-string-expressions.md) REQ-SEK-02/03) |
 
 ## 12. End-to-End Test Plan
 
@@ -489,6 +499,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.3: added §5.11 / REQ-CMP-17 — completion inside string-evaluated relationship kwargs (`secondary`, `foreign_keys`, `order_by`, `remote_side`, `primaryjoin`, `secondaryjoin`), normative rules in [F21](F21-relationship-string-expressions.md). Bead `njq.3`.
+- **2026-12-01** — Fixes from review: `op.` requires a word boundary (`loop.` no longer offers ops); op string completion is limited to `op.*`/`batch_op.*` calls at their table/column positions and offers database names incl. inherited columns; after `kw=` the kwarg list is replaced by that kwarg's quoted value vocabulary (or nothing); `Index("ix", "|")`/`UniqueConstraint("|")`/`PrimaryKeyConstraint("|")` complete columns (off-by-one fixed); `back_populates` resolves its target through the tree (multi-line, `List`/`list`/`Optional` wrappers, positional target); snippets only at module/class-body statement level, plus the `sa` and `saorm` snippets; FK/constructor/table-args/op lists use database names or attribute names consistently, include inherited attributes, and are sorted deterministically.
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft. Specified the context-aware completion sets (Alembic ops + args, FK strings, relationship kwargs/values, `mapped_column` kwargs, `__table_args__` columns, model-constructor keywords) and the file-root/class-body snippets, all ported from the legacy completion handler; pinned the companion-gate negative contract (REQ-CMP-15) and the trigger-character set; added the §6 completion-list mockups and the §7 trigger decision tree.
 </content>

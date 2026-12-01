@@ -239,8 +239,7 @@ fn e301_unknown_fk_table(model: &Model, state: &WorkspaceState, out: &mut Vec<Di
         let Some(ref fk) = col.foreign_key else {
             continue;
         };
-        if !state.table_index.contains_key(&fk.table) && !state.model_index.contains_key(&fk.table)
-        {
+        if !state.table_exists(&fk.table) && !state.model_index.contains_key(&fk.table) {
             out.push(d(
                 "SQLA-E301",
                 DiagnosticSeverity::ERROR,

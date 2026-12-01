@@ -1,6 +1,10 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use tokio::task;
@@ -11,23 +15,31 @@ use tower_lsp_server::{
 
 use crate::{
     alembic::{MigrationFile, extractor::extract_migration},
-    config::{apply_noqa_to_diagnostics, filter_diagnostics},
+    config::{Config, apply_noqa_with_config, filter_diagnostics},
     features::{alembic_diag, f01, f02},
-    model::types::{ColumnArgs, Mixin, Model},
+    model::types::{ColumnArgs, FileFacts, Mixin, Model},
     parsing::{
         extractor::{extract_annotated_aliases, extract_classes},
+        facts::extract_file_facts,
         python::{has_alembic_indicators, has_sqlalchemy_indicators},
     },
     state::WorkspaceState,
 };
 
-type AliasMap = std::collections::HashMap<String, ColumnArgs>;
+type AliasMap = HashMap<String, ColumnArgs>;
 type Pass1Result = Option<(
     tree_sitter::Tree,
     (Vec<Model>, Vec<Mixin>),
     Option<MigrationFile>,
     AliasMap,
+    FileFacts,
 )>;
+
+/// File name without extension of a `file:` URI (`abc123_add_users` for `.../abc123_add_users.py`).
+fn uri_file_stem(uri: &Uri) -> Option<String> {
+    let path = uri.to_file_path()?;
+    path.file_stem().map(|s| s.to_string_lossy().into_owned())
+}
 
 // ── CLI headless scan ─────────────────────────────────────────────────────────
 
@@ -56,9 +68,10 @@ pub fn build_workspace_index(root: &Path) -> Arc<WorkspaceState> {
         let Some(tree) = parser.parse(&source, None) else {
             continue;
         };
-        for (name, args) in extract_annotated_aliases(&source, &tree) {
-            state.annotated_alias_index.insert(name, args);
-        }
+        let Some(uri) = Uri::from_file_path(path) else {
+            continue;
+        };
+        state.update_aliases(&uri, extract_annotated_aliases(&source, &tree));
     }
 
     // Pass B: extract models (with global aliases resolved) and migration metadata.
@@ -82,48 +95,31 @@ pub fn build_workspace_index(root: &Path) -> Arc<WorkspaceState> {
             (vec![], vec![])
         };
         let migration = if has_alembic_indicators(&source) {
-            extract_migration(&source, &tree)
+            extract_migration(
+                &source,
+                &tree,
+                path.file_stem().map(|s| s.to_string_lossy()).as_deref(),
+            )
         } else {
             None
         };
+        let facts = extract_file_facts(&source, &tree);
 
         state.file_sources.insert(uri.clone(), source);
         state.parse_trees.insert(uri.clone(), tree);
         state.update_file(&uri, models);
         state.update_mixins(&uri, mixins);
+        state.update_facts(&uri, facts);
         if let Some(mf) = migration {
             state.update_migration(&uri, mf);
         }
     }
 
-    // Cross-file inheritance, then diagnostics (no client.publish_diagnostics needed for CLI)
-    state.link_inheritance();
-    let model_uris: Vec<Uri> = state.file_models.iter().map(|e| e.key().clone()).collect();
-    for uri in &model_uris {
-        // Clone out before check_file re-locks file_models (same shard) — see run_pass2.
-        if let Some(models) = state.file_models.get(uri).map(|m| m.clone()) {
-            let mut d = f01::check_file(&models, &state);
-            d.extend(f02::check_file(&models, &state));
-            state.diagnostics.insert(uri.clone(), d);
-        }
-    }
-
-    let heads = alembic_diag::compute_head_set(&state);
-    let migration_uris: Vec<Uri> = state
-        .migration_files
-        .iter()
-        .map(|e| e.key().clone())
-        .collect();
-    for uri in &migration_uris {
-        if let Some(mf) = state.migration_files.get(uri) {
-            let alembic_diags = alembic_diag::check_migration(&mf, &state, &heads);
-            let mut diags = state
-                .diagnostics
-                .get(uri)
-                .map(|d| d.clone())
-                .unwrap_or_default();
-            diags.extend(alembic_diags);
-            state.diagnostics.insert(uri.clone(), diags);
+    // Cross-file inheritance, then diagnostics (no client.publish_diagnostics needed for CLI).
+    // Filtering and `# noqa` are applied by the caller, per file.
+    if let Some(all) = compute_raw_diagnostics(&state, &|| false) {
+        for (uri, diags) in all {
+            state.diagnostics.insert(uri, diags);
         }
     }
 
@@ -164,13 +160,7 @@ pub fn collect_py_files(root: &Path) -> Vec<PathBuf> {
 /// The source must already be stored in `state.file_sources` by the caller
 /// before invoking this function (so concurrent reads see the latest text).
 /// CPU-bound work runs in a blocking thread via `spawn_blocking`.
-pub async fn run_pass1(
-    uri: Uri,
-    source: String,
-    state: &Arc<WorkspaceState>,
-    client: &Client,
-    encoding: &PositionEncodingKind,
-) {
+pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, client: &Client) {
     let src = source;
     let alias_snapshot: AliasMap = state
         .annotated_alias_index
@@ -178,6 +168,7 @@ pub async fn run_pass1(
         .map(|e| (e.key().clone(), e.value().clone()))
         .collect();
 
+    let stem = uri_file_stem(&uri);
     let result = task::spawn_blocking(move || -> Pass1Result {
         let mut parser = tree_sitter::Parser::new();
         parser
@@ -207,44 +198,41 @@ pub async fn run_pass1(
         };
 
         let migration = if has_alembic_indicators(&src) {
-            extract_migration(&src, &tree)
+            extract_migration(&src, &tree, stem.as_deref())
         } else {
             None
         };
+        let facts = extract_file_facts(&src, &tree);
 
-        Some((tree, classes, migration, local_aliases))
+        Some((tree, classes, migration, local_aliases, facts))
     })
     .await;
 
     match result {
-        Ok(Some((tree, (models, mixins), migration, local_aliases))) => {
+        Ok(Some((tree, (models, mixins), migration, local_aliases, facts))) => {
             tracing::debug!(
                 uri = uri.as_str(),
                 models = models.len(),
                 migration = migration.is_some(),
                 "pass1 complete"
             );
-            // Update global alias index with any new aliases defined in this file.
-            for (name, args) in local_aliases {
-                state.annotated_alias_index.insert(name, args);
-            }
+            // Replace this file's aliases in the global index (pruning ones it dropped).
+            state.update_aliases(&uri, local_aliases);
             state.parse_trees.insert(uri.clone(), tree);
             state.update_file(&uri, models);
             state.update_mixins(&uri, mixins);
+            state.update_facts(&uri, facts);
             if let Some(mf) = migration {
                 state.update_migration(&uri, mf);
             }
-            // Publish the last Pass 2 results for this URI; Pass 2 will recompute shortly.
-            let diags = state
-                .diagnostics
-                .get(&uri)
-                .map(|d| d.clone())
-                .unwrap_or_default();
-            publish(state, client, uri, diags, encoding).await;
+            // The stored diagnostics carry ranges of the previous text: forget them rather than
+            // republish them. Pass 2 recomputes and publishes this file (always, as its entry is gone).
+            state.diagnostics.remove(&uri);
         }
         Ok(None) | Err(_) => {
             tracing::debug!(uri = uri.as_str(), "pass1 parse error");
             // Parse failed — push empty diagnostics so stale squiggles disappear.
+            state.diagnostics.insert(uri.clone(), vec![]);
             client.publish_diagnostics(uri, vec![], None).await;
         }
     }
@@ -267,85 +255,72 @@ async fn publish(
 
 // ── Pass 2: debounced cross-file relink and publish ───────────────────────────
 
-/// Rebuild cross-file references, publish diagnostics for every indexed file,
-/// and fire `inlayHint/refresh` when the client supports it.
+/// Everything a pass-2 run needs besides the workspace state.
+pub struct Pass2Ctx<'a> {
+    pub client: &'a Client,
+    /// Workspace folders, to resolve per-path config overrides.
+    pub roots: &'a [Uri],
+    pub inlay_refresh: bool,
+    pub diag_refresh: bool,
+    pub encoding: &'a PositionEncodingKind,
+    /// The server's generation counter and the value this run was scheduled for.
+    pub generation: &'a Arc<AtomicU64>,
+    pub expected: u64,
+}
+
+/// Link every indexed file's class hierarchy, recompute diagnostics (model + Alembic, merged
+/// per URI), publish those that changed since the last run, and fire `inlayHint/refresh` /
+/// `workspace/diagnostic/refresh` when the client supports them.
 ///
-/// Called by the debounce task spawned in `schedule_relink`.  The caller has
-/// already verified that the workspace generation matches before calling here.
-pub async fn run_pass2(
-    state: &Arc<WorkspaceState>,
-    client: &Client,
-    supports_inlay_hint_refresh: bool,
-    supports_diagnostic_refresh: bool,
-    encoding: &PositionEncodingKind,
-) {
-    // Snapshot the diagnostic filter config once so the whole pass is consistent.
-    let diag_config = {
-        let guard = state.config.read().await;
-        guard.diagnostics.clone()
+/// The CPU-bound link and diagnostic computation runs on a blocking thread and abandons itself
+/// when `generation` no longer equals `expected` (a newer edit superseded this run); a
+/// superseded run publishes nothing. `roots` are the workspace folders, used to resolve each
+/// file's path for per-path config overrides.
+pub async fn run_pass2(state: &Arc<WorkspaceState>, ctx: &Pass2Ctx<'_>) {
+    let Pass2Ctx {
+        client,
+        roots,
+        inlay_refresh: supports_inlay_hint_refresh,
+        diag_refresh: supports_diagnostic_refresh,
+        encoding,
+        generation,
+        expected,
+    } = *ctx;
+    // Snapshot the config once so the whole pass is consistent.
+    let config = state.config.read().await.clone();
+    let root_paths: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|r| r.to_file_path().map(|p| p.into_owned()))
+        .collect();
+    let computed = {
+        let state = Arc::clone(state);
+        let generation = Arc::clone(generation);
+        task::spawn_blocking(move || {
+            compute_pass2(&state, &config, &root_paths, &|| {
+                generation.load(Ordering::SeqCst) != expected
+            })
+        })
+        .await
     };
-    // Link cross-file inheritance, then run F01/F02 diagnostics for every indexed SA model
-    // file, filter, store, then publish.
-    state.link_inheritance();
-    let model_uris: Vec<Uri> = state.file_models.iter().map(|e| e.key().clone()).collect();
+    let Ok(Some(all)) = computed else {
+        tracing::debug!("pass2 superseded or failed; nothing published");
+        return;
+    };
     tracing::info!(
-        sa_files = model_uris.len(),
+        files = all.len(),
         models = state.model_index.len(),
         "pass2 relink"
     );
-    for uri in &model_uris {
-        // Clone out of the DashMap and drop the guard before f01/f02::check_file,
-        // which re-lock file_models via get()/iter() on the same shard — holding
-        // this Ref across them deadlocks under a concurrent writer (write-preferring
-        // RwLock). Mirrors the safe clone pattern in hover.rs.
-        let raw = if let Some(models) = state.file_models.get(uri).map(|m| m.clone()) {
-            let mut d = f01::check_file(&models, state);
-            d.extend(f02::check_file(&models, state));
-            d
-        } else {
-            vec![]
-        };
-        let diags = filter_diagnostics(raw, &diag_config);
-        let diags = if let Some(source) = state.file_sources.get(uri) {
-            apply_noqa_to_diagnostics(diags, &source)
-        } else {
-            diags
-        };
-        state.diagnostics.insert(uri.clone(), diags.clone());
-        publish(state, client, uri.clone(), diags, encoding).await;
-    }
 
-    // Run Alembic diagnostics for every migration file, filter, merge with SA diags, publish.
-    let heads = alembic_diag::compute_head_set(state);
-    let migration_uris: Vec<Uri> = state
-        .migration_files
-        .iter()
-        .map(|e| e.key().clone())
-        .collect();
-    for uri in &migration_uris {
-        let alembic_raw = if let Some(mf) = state.migration_files.get(uri) {
-            alembic_diag::check_migration(&mf, state, &heads)
-        } else {
-            vec![]
-        };
-        let alembic_diags = filter_diagnostics(alembic_raw, &diag_config);
-        // Merge with any SA model diagnostics already stored for this URI.
-        let mut diags = state
-            .diagnostics
-            .get(uri)
-            .map(|d| d.clone())
-            .unwrap_or_default();
-        diags.extend(alembic_diags);
-        let diags = if let Some(source) = state.file_sources.get(uri) {
-            apply_noqa_to_diagnostics(diags, &source)
-        } else {
-            diags
-        };
-        state.diagnostics.insert(uri.clone(), diags.clone());
-        // Only publish if not already published by the SA model loop above.
-        if !state.file_models.contains_key(uri) {
-            publish(state, client, uri.clone(), diags, encoding).await;
+    for (uri, diags) in all {
+        if generation.load(Ordering::SeqCst) != expected {
+            return;
         }
+        if state.diagnostics.get(&uri).is_some_and(|old| *old == diags) {
+            continue;
+        }
+        state.diagnostics.insert(uri.clone(), diags.clone());
+        publish(state, client, uri, diags, encoding).await;
     }
 
     if supports_inlay_hint_refresh {
@@ -354,5 +329,204 @@ pub async fn run_pass2(
     // Pull-diagnostic clients only re-request when told to.
     if supports_diagnostic_refresh {
         let _ = client.workspace_diagnostic_refresh().await;
+    }
+}
+
+/// Link the workspace and return the final diagnostics of every indexed file (model files and
+/// migrations), after the per-path config filter and `# noqa` handling. `None` when `cancelled`
+/// turned true midway.
+fn compute_pass2(
+    state: &WorkspaceState,
+    config: &Config,
+    roots: &[PathBuf],
+    cancelled: &dyn Fn() -> bool,
+) -> Option<HashMap<Uri, Vec<Diagnostic>>> {
+    let mut all = compute_raw_diagnostics(state, cancelled)?;
+    for (uri, diags) in all.iter_mut() {
+        if cancelled() {
+            return None;
+        }
+        let diag_config = config.diagnostics_for(&relative_path(uri, roots));
+        let filtered = filter_diagnostics(std::mem::take(diags), &diag_config);
+        *diags = match state.file_sources.get(uri) {
+            Some(source) => apply_noqa_with_config(filtered, &source, &diag_config),
+            None => filtered,
+        };
+    }
+    Some(all)
+}
+
+/// Link cross-file inheritance, then run F01/F02 on every model file and the Alembic rules on
+/// every migration, merged into one unfiltered diagnostics list per URI. `None` when
+/// `cancelled` turned true midway.
+fn compute_raw_diagnostics(
+    state: &WorkspaceState,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<HashMap<Uri, Vec<Diagnostic>>> {
+    state.link_inheritance();
+    let mut all: HashMap<Uri, Vec<Diagnostic>> = HashMap::new();
+    let model_uris: Vec<Uri> = state.file_models.iter().map(|e| e.key().clone()).collect();
+    for uri in model_uris {
+        if cancelled() {
+            return None;
+        }
+        // Clone out of the DashMap and drop the guard before f01/f02::check_file,
+        // which re-lock file_models via get()/iter() on the same shard — holding
+        // this Ref across them deadlocks under a concurrent writer (write-preferring
+        // RwLock). Mirrors the safe clone pattern in hover.rs.
+        let diags = match state.file_models.get(&uri).map(|m| m.clone()) {
+            Some(models) => {
+                let mut d = f01::check_file(&models, state);
+                d.extend(f02::check_file(&models, state));
+                d
+            }
+            None => vec![],
+        };
+        all.insert(uri, diags);
+    }
+
+    let heads = alembic_diag::compute_head_set(state);
+    let migration_uris: Vec<Uri> = state
+        .migration_files
+        .iter()
+        .map(|e| e.key().clone())
+        .collect();
+    for uri in migration_uris {
+        if cancelled() {
+            return None;
+        }
+        let alembic = state
+            .migration_files
+            .get(&uri)
+            .map(|mf| alembic_diag::check_migration(&mf, state, &heads))
+            .unwrap_or_default();
+        all.entry(uri).or_default().extend(alembic);
+    }
+    Some(all)
+}
+
+/// `uri`'s path relative to the workspace root containing it (the path itself outside every
+/// root), with the separators of the host platform.
+fn relative_path(uri: &Uri, roots: &[PathBuf]) -> String {
+    let Some(path) = uri.to_file_path() else {
+        return uri.path().as_str().to_string();
+    };
+    roots
+        .iter()
+        .find_map(|r| path.strip_prefix(r).ok())
+        .unwrap_or(path.as_ref())
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .expect("load python grammar");
+        let tree = parser.parse(src, None).expect("parse");
+        let uri: Uri = path.parse().expect("uri");
+        let (models, mixins) = extract_classes(src, &tree, &dashmap::DashMap::new());
+        state.file_sources.insert(uri.clone(), src.to_string());
+        state.update_file(&uri, models);
+        state.update_mixins(&uri, mixins);
+        state.update_facts(&uri, extract_file_facts(src, &tree));
+        if let Some(mf) = extract_migration(src, &tree, uri_file_stem(&uri).as_deref()) {
+            state.update_migration(&uri, mf);
+        }
+        uri
+    }
+
+    fn codes(diags: &[Diagnostic]) -> Vec<String> {
+        diags
+            .iter()
+            .filter_map(|d| match &d.code {
+                Some(tower_lsp_server::ls_types::NumberOrString::String(s)) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn migration_uri_gets_its_alembic_diagnostics_merged_in_one_entry() {
+        let state = WorkspaceState::new();
+        // A migration whose down_revision points nowhere (W701), indexed as a file with no models.
+        let uri = index(
+            &state,
+            "file:///p/versions/abc_add.py",
+            "from alembic import op
+revision = 'abc'
+down_revision = 'missing'
+             def upgrade():
+    pass
+",
+        );
+        assert!(
+            state.file_models.contains_key(&uri),
+            "empty models entry exists"
+        );
+        let all = compute_pass2(&state, &Config::default(), &[], &|| false).expect("computed");
+        assert!(
+            codes(&all[&uri]).contains(&"SQLA-W701".to_string()),
+            "{:?}",
+            codes(&all[&uri])
+        );
+    }
+
+    #[test]
+    fn cancelled_compute_yields_nothing() {
+        let state = WorkspaceState::new();
+        index(
+            &state,
+            "file:///p/a.py",
+            "x = 1
+",
+        );
+        assert!(compute_pass2(&state, &Config::default(), &[], &|| true).is_none());
+    }
+
+    #[test]
+    fn promoted_cross_file_model_without_tablename_gets_w101() {
+        let state = WorkspaceState::new();
+        index(
+            &state,
+            "file:///p/base.py",
+            "from sqlalchemy.orm import DeclarativeBase
+class Base(DeclarativeBase):
+    pass
+",
+        );
+        let uri = index(
+            &state,
+            "file:///p/m.py",
+            "from sqlalchemy.orm import Mapped, mapped_column
+from base import Base
+             class NoTable(Base):
+    id: Mapped[int] = mapped_column(primary_key=True)
+",
+        );
+        let all = compute_pass2(&state, &Config::default(), &[], &|| false).expect("computed");
+        assert!(codes(&all[&uri]).contains(&"SQLA-W101".to_string()));
+        // A second run neither duplicates the model nor the finding.
+        let again = compute_pass2(&state, &Config::default(), &[], &|| false).expect("computed");
+        assert_eq!(
+            codes(&again[&uri])
+                .iter()
+                .filter(|c| *c == "SQLA-W101")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn relative_path_strips_the_containing_root() {
+        let uri: Uri = "file:///w/app/models.py".parse().expect("uri");
+        let roots = [PathBuf::from("/other"), PathBuf::from("/w")];
+        assert_eq!(relative_path(&uri, &roots), "app/models.py");
+        assert_eq!(relative_path(&uri, &[]), "/w/app/models.py");
     }
 }

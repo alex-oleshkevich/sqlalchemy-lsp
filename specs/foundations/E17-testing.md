@@ -216,6 +216,14 @@ The constitution's example cast as a fully consistent, lint-clean SQLAlchemy 2.0
 
 `clean-blog` with a migration that drops a constraint without naming it — `op.drop_constraint(None, "posts", type_="foreignkey")` (the shape Alembic's autogenerate emits when it can't determine the name), plus an `op.create_foreign_key(None, ...)` to cover the create side — triggers `SQLA-W704`. Reused by [F13](../features/F13-alembic-support.md).
 
+### model-never-migrated
+
+`clean-blog` with a `Post.subtitle` column no migration creates and a new `Badge` model (`badges`) no migration creates — triggers `SQLA-I706` and `SQLA-I705` (both off by default; tests enable them via `diagnostics.select`). Reused by [F20](../features/F20-model-migration-consistency.md), [F13](../features/F13-alembic-support.md). Defined in [F20 §11.3](../features/F20-model-migration-consistency.md#113-fixtures).
+
+### fork-history, column-db-name, opaque-history, string-kwargs
+
+Feature-local `clean-blog` variants defined with their features: [fork-history](../features/F17-alembic-navigation.md#113-fixtures) (fork + merge + `depends_on`) and [column-db-name](../features/F17-alembic-navigation.md#113-fixtures) in F17; [opaque-history](../features/F20-model-migration-consistency.md#113-fixtures) in F20; [string-kwargs](../features/F21-relationship-string-expressions.md#113-fixtures) in F21. Listed here so the registry stays the one place to find every shared workspace.
+
 #### Alias resolution fixtures
 
 These back the [E30 §11 alias matrix](E30-extraction-and-indexing.md#11-testing). Each is a `clean-blog` variant that re-spells one construct through an import alias; the test asserts the resolved fact is **identical** to the plain form. All are reused by [E30](E30-extraction-and-indexing.md#11-testing); several also by [F04](../features/F04-hover.md)/[F05](../features/F05-go-to-definition.md) to prove features see through aliases.
@@ -330,6 +338,7 @@ The rule extends to fixes. `sqlalchemy-lsp check --fix` must produce **byte-iden
 
 ## 9. Changelog
 
+- **2026-12-01** — Registered the `model-never-migrated` fixture (`SQLA-I705`/`I706`, default off) and indexed the feature-local `fork-history`, `column-db-name`, `opaque-history`, and `string-kwargs` fixtures (F17/F20/F21).
 - **2026-06-18** — v0.3: added the **null-constraint-name** Alembic fixture — a `clean-blog` migration variant that passes `None` as a constraint name (`op.drop_constraint(None, ...)`, `op.create_foreign_key(None, ...)`) to trigger `SQLA-W704` ([F13](../features/F13-alembic-support.md)).
 - **2026-06-18** — Approved.
 - **2026-06-18** — v0.2: added the **alias resolution fixtures** family (17 `clean-blog` variants — module/submodule/construct/type/base/cross-file/model-symbol/string-by-classname/typing/Annotated/fake-symbol/star-import/complex/mixed/shadow/type-checking) backing the [E30 §11 alias matrix](E30-extraction-and-indexing.md#11-testing), each asserting the aliased spelling resolves to the same fact as the plain one.

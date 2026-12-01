@@ -41,7 +41,7 @@ use crate::{
         signature_help, symbols,
     },
     parsing::python::{has_alembic_indicators, has_sqlalchemy_indicators},
-    pipeline::{run_pass1, run_pass2},
+    pipeline::{Pass2Ctx, run_pass1, run_pass2},
     state::WorkspaceState,
     util::positions::{apply_changes, position_to_utf8, range_from_utf8, range_to_utf8},
 };
@@ -219,11 +219,13 @@ struct Env {
     inlay_refresh: bool,
     diag_refresh: bool,
     encoding: PositionEncodingKind,
+    /// Workspace roots, for per-path config overrides in Pass 2.
+    roots: Arc<Mutex<Vec<Uri>>>,
 }
 
 impl Env {
     async fn pass1(&self, uri: Uri, source: String) {
-        run_pass1(uri, source, &self.state, &self.client, &self.encoding).await;
+        run_pass1(uri, source, &self.state, &self.client).await;
     }
 
     /// Bump the generation counter and schedule a debounced Pass 2 (~300 ms). Any
@@ -243,12 +245,18 @@ impl Env {
             if env.generation.load(Ordering::SeqCst) != target {
                 return;
             }
+            let roots = lock(&env.roots).clone();
             run_pass2(
                 &env.state,
-                &env.client,
-                env.inlay_refresh,
-                env.diag_refresh,
-                &env.encoding,
+                &Pass2Ctx {
+                    client: &env.client,
+                    roots: &roots,
+                    inlay_refresh: env.inlay_refresh,
+                    diag_refresh: env.diag_refresh,
+                    encoding: &env.encoding,
+                    generation: &env.generation,
+                    expected: target,
+                },
             )
             .await;
         });
@@ -316,6 +324,7 @@ impl Backend {
             inlay_refresh: self.supports_inlay_hint_refresh.load(Ordering::Relaxed),
             diag_refresh: self.supports_diagnostic_refresh.load(Ordering::Relaxed),
             encoding: self.encoding(),
+            roots: Arc::clone(&self.roots),
         }
     }
 
@@ -1193,14 +1202,20 @@ async fn scan_workspace(env: Env, roots: Vec<Uri>, load_cfg: bool) {
     // Bump generation first so any editor Pass-2 tasks already queued (but scheduled
     // before this scan's Pass-2 ran) are superseded.  Tasks queued *after* this bump
     // have a higher target and will run as normal.
-    env.generation.fetch_add(1, Ordering::SeqCst);
+    let expected = env.generation.fetch_add(1, Ordering::SeqCst) + 1;
     // Single Pass 2 after the full scan.
+    let roots = lock(&env.roots).clone();
     run_pass2(
         &env.state,
-        &env.client,
-        env.inlay_refresh,
-        env.diag_refresh,
-        &env.encoding,
+        &Pass2Ctx {
+            client: &env.client,
+            roots: &roots,
+            inlay_refresh: env.inlay_refresh,
+            diag_refresh: env.diag_refresh,
+            encoding: &env.encoding,
+            generation: &env.generation,
+            expected,
+        },
     )
     .await;
 }

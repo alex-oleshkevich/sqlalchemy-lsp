@@ -308,8 +308,8 @@ impl NoqaMarker {
 
 // ── Config loading ────────────────────────────────────────────────────────────
 
-/// Load and merge config from `pyproject.toml` (lower precedence) and
-/// `sqlalchemy-lsp.toml` (higher precedence) found at `workspace_root`.
+/// Load and merge config from `sqlalchemy-lsp.toml` (lower precedence) and
+/// `pyproject.toml` (higher precedence) found at `workspace_root`.
 /// Missing files are silently skipped; parse errors and unknown codes are
 /// logged (once) and skipped.
 pub fn load_config(workspace_root: &Path) -> Config {
@@ -337,7 +337,16 @@ fn load_layers(workspace_root: &Path) -> (Config, Vec<String>) {
     let mut config = Config::default();
     let mut errors = Vec::new();
 
-    // Layer 1: pyproject.toml → [tool.sqlalchemy-lsp]
+    // Layer 1: sqlalchemy-lsp.toml (lower precedence)
+    let lsp_toml = workspace_root.join("sqlalchemy-lsp.toml");
+    if let Ok(text) = std::fs::read_to_string(&lsp_toml) {
+        match toml::from_str::<Config>(&text) {
+            Ok(layer) => config = config.merge(layer),
+            Err(e) => errors.push(format!("sqlalchemy-lsp.toml parse error: {e}")),
+        }
+    }
+
+    // Layer 2: pyproject.toml → [tool.sqlalchemy-lsp] (wins per key, REQ-CFG-01)
     let pyproject = workspace_root.join("pyproject.toml");
     if let Ok(text) = std::fs::read_to_string(&pyproject) {
         match text.parse::<toml::Value>() {
@@ -352,15 +361,6 @@ fn load_layers(workspace_root: &Path) -> (Config, Vec<String>) {
                 }
             }
             Err(e) => errors.push(format!("pyproject.toml TOML parse error: {e}")),
-        }
-    }
-
-    // Layer 2: sqlalchemy-lsp.toml (wins over pyproject.toml per key)
-    let lsp_toml = workspace_root.join("sqlalchemy-lsp.toml");
-    if let Ok(text) = std::fs::read_to_string(&lsp_toml) {
-        match toml::from_str::<Config>(&text) {
-            Ok(layer) => config = config.merge(layer),
-            Err(e) => errors.push(format!("sqlalchemy-lsp.toml parse error: {e}")),
         }
     }
 
@@ -503,19 +503,19 @@ fn diag_code(d: &Diagnostic) -> Option<&str> {
     }
 }
 
-/// Remove diagnostics suppressed by `# noqa` comments in `source`, and report
-/// unused markers as `SQLA-W901` (REQ-CFG-10). Equivalent to
 /// [`apply_noqa_with_config`] under the default diagnostics config.
+#[cfg(test)]
+fn apply_noqa_to_diagnostics(diags: Vec<Diagnostic>, source: &str) -> Vec<Diagnostic> {
+    apply_noqa_with_config(diags, source, &DiagnosticsConfig::default())
+}
+
+/// Remove diagnostics suppressed by `# noqa` comments in `source`, and report
+/// unused markers as `SQLA-W901` (REQ-CFG-10), itself subject to `diag_config`'s
+/// select/ignore/severity.
 ///
 /// - `# noqa: SQLA-W303` on the diagnostic's start line suppresses that code.
 /// - `# noqa` (bare) on the start line suppresses all `SQLA-*` codes on that line.
 /// - `# noqa: file` on any line in the file suppresses all `SQLA-*` findings.
-pub fn apply_noqa_to_diagnostics(diags: Vec<Diagnostic>, source: &str) -> Vec<Diagnostic> {
-    apply_noqa_with_config(diags, source, &DiagnosticsConfig::default())
-}
-
-/// [`apply_noqa_to_diagnostics`], with the emitted `SQLA-W901` findings
-/// themselves subject to `diag_config`'s select/ignore/severity.
 pub fn apply_noqa_with_config(
     diags: Vec<Diagnostic>,
     source: &str,
@@ -953,20 +953,22 @@ mod tests {
     }
 
     #[test]
-    fn load_config_layers_lsp_toml_over_pyproject() {
+    fn load_config_layers_pyproject_over_lsp_toml() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
-            dir.path().join("pyproject.toml"),
-            "[tool.sqlalchemy-lsp.diagnostics]\nselect = [\"all\"]\n",
+            dir.path().join("sqlalchemy-lsp.toml"),
+            "target_dialect = \"sqlite\"\nmodel_paths = [\"a\"]\n[diagnostics]\nselect = [\"all\"]\n",
         )
         .unwrap();
         std::fs::write(
-            dir.path().join("sqlalchemy-lsp.toml"),
-            "[diagnostics]\nselect = [\"recommended\"]\n",
+            dir.path().join("pyproject.toml"),
+            "[tool.sqlalchemy-lsp]\ntarget_dialect = \"postgresql\"\n[tool.sqlalchemy-lsp.diagnostics]\nselect = [\"recommended\"]\n",
         )
         .unwrap();
         let cfg = load_config(dir.path());
         assert_eq!(cfg.diagnostics.select, s(&["recommended"]));
+        assert_eq!(cfg.target_dialect.as_deref(), Some("postgresql"));
+        assert_eq!(cfg.model_paths, s(&["a"]));
     }
 
     #[test]

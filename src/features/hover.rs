@@ -6,7 +6,10 @@ use tower_lsp_server::ls_types::{
     Hover, HoverContents, MarkupContent, MarkupKind, Position, Range, Uri,
 };
 
-use crate::{model::types::Model, state::WorkspaceState};
+use crate::{
+    model::types::{Column, ForeignKeyRef, Model, Relationship},
+    state::WorkspaceState,
+};
 
 // ── Range helpers ─────────────────────────────────────────────────────────────
 
@@ -53,8 +56,45 @@ fn cascade_doc(token: &str) -> Option<&'static str> {
 
 // ── Card renderers ─────────────────────────────────────────────────────────────
 
+fn attr_key<'a>(r: &crate::model::types::Range, name: &'a str) -> (u32, u32, &'a str) {
+    (r.start_line, r.start_col, name)
+}
+
+/// Every column of `model` (inherited first, then its own) in declaration order:
+/// by source range, then by name. A declared column shadows an inherited one.
+fn ordered_columns(model: &Model) -> Vec<&Column> {
+    let mut inherited: Vec<&Column> = model
+        .inherited
+        .columns
+        .values()
+        .filter(|c| !model.columns.contains_key(&c.name))
+        .collect();
+    inherited
+        .sort_by(|a, b| attr_key(&a.name_range, &a.name).cmp(&attr_key(&b.name_range, &b.name)));
+    let mut own: Vec<&Column> = model.columns.values().collect();
+    own.sort_by(|a, b| attr_key(&a.name_range, &a.name).cmp(&attr_key(&b.name_range, &b.name)));
+    inherited.extend(own);
+    inherited
+}
+
+/// Every relationship of `model` (inherited first, then its own) in declaration order.
+fn ordered_relationships(model: &Model) -> Vec<&Relationship> {
+    let mut inherited: Vec<&Relationship> = model
+        .inherited
+        .relationships
+        .values()
+        .filter(|r| !model.relationships.contains_key(&r.name))
+        .collect();
+    inherited
+        .sort_by(|a, b| attr_key(&a.name_range, &a.name).cmp(&attr_key(&b.name_range, &b.name)));
+    let mut own: Vec<&Relationship> = model.relationships.values().collect();
+    own.sort_by(|a, b| attr_key(&a.name_range, &a.name).cmp(&attr_key(&b.name_range, &b.name)));
+    inherited.extend(own);
+    inherited
+}
+
 fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String {
-    let col = match model.columns.get(col_name) {
+    let col = match model.column(col_name) {
         Some(c) => c,
         None => return String::new(),
     };
@@ -73,7 +113,7 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
     md.push_str("| | |\n|---|---|\n");
     md.push_str(&format!("| table | `{}` |\n", table));
 
-    // DB-column alias
+    // DB-column alias (`Column.key` is the database name when it differs from the attribute)
     if let Some(alias) = &col.key {
         if alias != col_name {
             md.push_str(&format!(
@@ -99,6 +139,12 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
     } else {
         md.push_str("| default | — |\n");
     }
+    if let Some(sd) = &col.args.server_default {
+        md.push_str(&format!("| server_default | `{}` |\n", sd));
+    }
+    if let Some(comment) = &col.comment {
+        md.push_str(&format!("| comment | {} |\n", comment));
+    }
 
     // Index/constraint membership from __table_args__
     let in_index: Vec<String> = model
@@ -116,71 +162,97 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
         md.push_str(&format!("| doc | {} |\n", doc));
     }
 
-    // Cross-file FK target
+    // Cross-file FK target (table string or `Model.col` attribute form)
     if let Some(ref fk) = col.foreign_key {
-        let fk_target_model = state.table_index.get(&fk.table).map(|r| r.value().clone());
-        let target_line = if let Some(ref mn) = fk_target_model {
-            format!("→ `{}.{}` ({}.{})", fk.table, fk.column, mn, fk.column)
-        } else {
-            format!("→ `{}.{}` *(target not in workspace)*", fk.table, fk.column)
+        let resolved = state.resolve_fk_target(fk);
+        let target_line = match &resolved {
+            Some((_, tm, tc)) => {
+                let tbl = tm.table_name.as_deref().unwrap_or(&tm.name);
+                let (db, attr) = match tc {
+                    Some(c) => (c.db_name().to_string(), c.name.clone()),
+                    None => (fk.column.clone(), fk.column.clone()),
+                };
+                let missing = if tc.is_none() {
+                    " *(column not found)*"
+                } else {
+                    ""
+                };
+                format!("→ `{}.{}` ({}.{}){}", tbl, db, tm.name, attr, missing)
+            }
+            None => format!("→ `{}.{}` *(target not in workspace)*", fk.table, fk.column),
         };
         md.push_str(&format!("| foreign | {} |\n", target_line));
 
         // Relationships that ride on this FK
-        let backing: Vec<String> = model
-            .relationships
-            .values()
-            .filter(|rel| fk_target_model.as_deref() == Some(rel.target_model.as_str()))
-            .map(|rel| {
-                let counterpart = rel.back_populates.as_deref().unwrap_or("?");
-                format!(
-                    "`{}.{}` ↔ `{}.{}`",
-                    model.name, rel.name, rel.target_model, counterpart
-                )
-            })
-            .collect();
-        if !backing.is_empty() {
-            md.push_str(&format!("| backs | {} |\n", backing.join(", ")));
+        if let Some((_, tm, _)) = &resolved {
+            let backing: Vec<String> = ordered_relationships(model)
+                .into_iter()
+                .filter(|rel| rel.target_model == tm.name)
+                .map(|rel| {
+                    let counterpart = rel.back_populates.as_deref().unwrap_or("?");
+                    format!(
+                        "`{}.{}` ↔ `{}.{}`",
+                        model.name, rel.name, rel.target_model, counterpart
+                    )
+                })
+                .collect();
+            if !backing.is_empty() {
+                md.push_str(&format!("| backs | {} |\n", backing.join(", ")));
+            }
         }
     }
 
-    // Used-by: FKs from other models pointing at this column + relationships they back
-    let col_is_pk = col.args.primary_key;
-    if col_is_pk || col.args.unique {
-        let mut used_by: Vec<String> = Vec::new();
+    // Used-by: FKs from models (including this one) pointing at this column, plus the
+    // relationships that target this model. Sorted and de-duplicated.
+    if col.args.primary_key || col.args.unique {
+        let db_name = col.db_name();
+        let mut fk_lines: Vec<String> = Vec::new();
+        let mut rel_lines: Vec<String> = Vec::new();
         for entry in state.file_models.iter() {
             for other_model in entry.value().iter() {
-                if other_model.name == model.name {
-                    continue;
+                let mut points_here = false;
+                for other_col in other_model.all_columns() {
+                    if other_model.name == model.name && other_col.name == col_name {
+                        continue;
+                    }
+                    let Some(fk) = &other_col.foreign_key else {
+                        continue;
+                    };
+                    let fk_table = fk.table.rsplit('.').next().unwrap_or(&fk.table);
+                    if (fk_table == table || fk_table == model.name)
+                        && (fk.column == col_name || fk.column == db_name)
+                    {
+                        points_here = true;
+                        fk_lines.push(format!(
+                            "FK  `{}.{}` → `{}.{}`",
+                            other_model
+                                .table_name
+                                .as_deref()
+                                .unwrap_or(&other_model.name),
+                            other_col.db_name(),
+                            table,
+                            db_name
+                        ));
+                    }
                 }
-                for (other_col_name, other_col) in &other_model.columns {
-                    if let Some(ref fk) = other_col.foreign_key {
-                        if fk.table == table && fk.column == col_name {
-                            used_by.push(format!(
-                                "FK  `{}.{}` → `{}.{}`",
-                                other_model
-                                    .table_name
-                                    .as_deref()
-                                    .unwrap_or(&other_model.name),
-                                other_col_name,
-                                table,
-                                col_name
+                if points_here {
+                    for rel in ordered_relationships(other_model) {
+                        if rel.target_model == model.name {
+                            let bp = rel.back_populates.as_deref().unwrap_or("?");
+                            rel_lines.push(format!(
+                                "rel `{}.{}` ↔ `{}.{}`",
+                                other_model.name, rel.name, model.name, bp
                             ));
-                            // Find relationship that rides on this FK
-                            for rel in other_model.relationships.values() {
-                                if rel.target_model == model.name {
-                                    let bp = rel.back_populates.as_deref().unwrap_or("?");
-                                    used_by.push(format!(
-                                        "rel `{}.{}` ↔ `{}.{}`",
-                                        other_model.name, rel.name, model.name, bp
-                                    ));
-                                }
-                            }
                         }
                     }
                 }
             }
         }
+        fk_lines.sort();
+        fk_lines.dedup();
+        rel_lines.sort();
+        rel_lines.dedup();
+        let used_by: Vec<String> = fk_lines.into_iter().chain(rel_lines).collect();
         if used_by.is_empty() {
             md.push_str("| used by | — *(no relationship references this column)* |\n");
         } else {
@@ -199,29 +271,47 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
     md
 }
 
-fn fk_string_card(table: &str, column: &str, state: &WorkspaceState) -> String {
+fn fk_string_card(fk: &ForeignKeyRef, state: &WorkspaceState) -> String {
+    let (table, column) = (&fk.table, &fk.column);
     let mut md = format!("**ForeignKey(`\"{}.{}\"`)**\n\n---\n", table, column);
-    if let Some(model_name) = state.table_index.get(table) {
-        let model_name = model_name.clone();
-        md.push_str(&format!(
-            "→ `{}.{}` ({}. {})\n",
-            table, column, model_name, column
-        ));
-        if let Some(loc) = state.model_index.get(&model_name) {
-            let uri_str = loc.uri.to_string();
-            md.push_str(&format!("\nDefined in `{}`", uri_str));
+    match state.resolve_fk_target(fk) {
+        Some((target_uri, tm, tc)) => {
+            let tbl = tm.table_name.as_deref().unwrap_or(&tm.name);
+            let (db, attr) = match &tc {
+                Some(c) => (c.db_name().to_string(), c.name.clone()),
+                None => (column.clone(), column.clone()),
+            };
+            md.push_str(&format!("→ `{}.{}` ({}.{})\n", tbl, db, tm.name, attr));
+            if tc.is_none() {
+                md.push_str(&format!(
+                    "\n*Column `{}` not found on `{}`.*\n",
+                    column, tm.name
+                ));
+            }
+            md.push_str(&format!("\nDefined in `{}`", target_uri.as_str()));
         }
-    } else {
-        md.push_str(&format!(
-            "→ `{}.{}` *(target table not in workspace)*\n",
-            table, column
-        ));
+        None => {
+            md.push_str(&format!(
+                "→ `{}.{}` *(target table not in workspace)*\n",
+                table, column
+            ));
+        }
     }
     md
 }
 
+fn cardinality(rel: &Relationship) -> String {
+    if let Some(ref sec) = rel.secondary {
+        format!("list[{}] (m2m via `{}`)", rel.target_model, sec)
+    } else if rel.is_list {
+        format!("list[{}]", rel.target_model)
+    } else {
+        format!("→ {}", rel.target_model)
+    }
+}
+
 fn relationship_card(model: &Model, rel_name: &str, state: &WorkspaceState) -> String {
-    let rel = match model.relationships.get(rel_name) {
+    let rel = match model.relationship(rel_name) {
         Some(r) => r,
         None => return String::new(),
     };
@@ -230,13 +320,7 @@ fn relationship_card(model: &Model, rel_name: &str, state: &WorkspaceState) -> S
     md.push_str("| | |\n|---|---|\n");
 
     // Target + cardinality
-    let cardinality = if let Some(ref sec) = rel.secondary {
-        format!("list[{}] (m2m via `{}`)", rel.target_model, sec)
-    } else if rel.is_list {
-        format!("list[{}]", rel.target_model)
-    } else {
-        format!("→ {}", rel.target_model)
-    };
+    let cardinality = cardinality(rel);
     // Verify target exists in index
     if state.model_index.contains_key(&rel.target_model) {
         md.push_str(&format!("| target | {} |\n", cardinality));
@@ -249,6 +333,9 @@ fn relationship_card(model: &Model, rel_name: &str, state: &WorkspaceState) -> S
 
     if let Some(ref bp) = rel.back_populates {
         md.push_str(&format!("| back_populates | `{}` |\n", bp));
+    }
+    if let Some(uselist) = rel.uselist {
+        md.push_str(&format!("| uselist | `{}` |\n", uselist));
     }
     if let Some(ref lazy) = rel.lazy {
         md.push_str(&format!("| lazy | `{}` |\n", lazy));
@@ -264,46 +351,26 @@ fn relationship_card(model: &Model, rel_name: &str, state: &WorkspaceState) -> S
 }
 
 fn back_populates_card(target_model: &str, counterpart: &str, state: &WorkspaceState) -> String {
-    let loc = match state.model_index.get(target_model) {
-        Some(l) => l.clone(),
-        None => {
-            return format!(
-                "**back_populates** `\"{}\"`\n\n*Target model `{}` not found in workspace.*",
-                counterpart, target_model
-            );
-        }
+    let not_found = || {
+        format!(
+            "**back_populates** `\"{}\"`\n\n*Target model `{}` not found in workspace.*",
+            counterpart, target_model
+        )
     };
-    let file_models = match state.file_models.get(&loc.uri) {
-        Some(m) => m.clone(),
-        None => {
-            return format!(
-                "**back_populates** `\"{}\"`\n\n*Target model `{}` not found in workspace.*",
-                counterpart, target_model
-            );
-        }
+    let Some((_, target)) = state.find_model(target_model) else {
+        return not_found();
     };
-    let target = match file_models.iter().find(|m| m.name == target_model) {
-        Some(m) => m.clone(),
-        None => {
-            return format!(
-                "**back_populates** `\"{}\"`\n\n*Target model `{}` not found in workspace.*",
-                counterpart, target_model
-            );
-        }
-    };
-    if let Some(rel) = target.relationships.get(counterpart) {
+    if let Some(rel) = target.relationship(counterpart) {
         // Render the counterpart relationship card
         let mut md = format!(
             "**back_populates** `\"{}\"` → **{}.{}**\n\n---\n",
             counterpart, target_model, counterpart
         );
         md.push_str("| | |\n|---|---|\n");
-        let cardinality = if rel.is_list {
-            format!("list[{}]", rel.target_model)
-        } else {
-            format!("→ {}", rel.target_model)
-        };
-        md.push_str(&format!("| target | {} |\n", cardinality));
+        md.push_str(&format!("| target | {} |\n", cardinality(rel)));
+        if let Some(ref sec) = rel.secondary {
+            md.push_str(&format!("| secondary | `{}` |\n", sec));
+        }
         if let Some(ref lazy) = rel.lazy {
             md.push_str(&format!("| lazy | `{}` |\n", lazy));
         }
@@ -334,7 +401,12 @@ fn cascade_card(cascade_str: &str) -> String {
 fn model_card(model: &Model, state: &WorkspaceState) -> String {
     let table = model.table_name.as_deref().unwrap_or("—");
 
-    let mut md = format!("**class {}(Base)** *(model)*\n\n---\n", model.name);
+    let title = if model.bases.is_empty() {
+        format!("class {}", model.name)
+    } else {
+        format!("class {}({})", model.name, model.bases.join(", "))
+    };
+    let mut md = format!("**{}** *(model)*\n\n---\n", title);
     md.push_str("| | |\n|---|---|\n");
 
     if model.table_name.is_some() {
@@ -343,25 +415,20 @@ fn model_card(model: &Model, state: &WorkspaceState) -> String {
         md.push_str("| table | — *(no __tablename__)* |\n");
     }
 
-    // Column summary: count + highlights + capped preview
-    let n_cols = model.columns.len();
-    let pk_names: Vec<&str> = model
-        .columns
+    // Column summary (declared + inherited): count + highlights + capped preview
+    let cols = ordered_columns(model);
+    let n_cols = cols.len();
+    let pk_names: Vec<&str> = cols
         .iter()
-        .filter(|(_, c)| c.args.primary_key)
-        .map(|(n, _)| n.as_str())
+        .filter(|c| c.args.primary_key)
+        .map(|c| c.name.as_str())
         .collect();
-    let unique_names: Vec<&str> = model
-        .columns
+    let unique_names: Vec<&str> = cols
         .iter()
-        .filter(|(_, c)| c.args.unique && !c.args.primary_key)
-        .map(|(n, _)| n.as_str())
+        .filter(|c| c.args.unique && !c.args.primary_key)
+        .map(|c| c.name.as_str())
         .collect();
-    let fk_count = model
-        .columns
-        .values()
-        .filter(|c| c.foreign_key.is_some())
-        .count();
+    let fk_count = cols.iter().filter(|c| c.foreign_key.is_some()).count();
 
     let mut highlights = Vec::new();
     for pk in &pk_names {
@@ -374,8 +441,8 @@ fn model_card(model: &Model, state: &WorkspaceState) -> String {
         highlights.push(format!("{} fk", fk_count));
     }
 
-    let col_names: Vec<&str> = model.columns.keys().map(|s| s.as_str()).collect();
-    let preview_cap = 12usize;
+    let col_names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+    let preview_cap = 6usize;
     let preview = if col_names.len() <= preview_cap {
         col_names.join(", ")
     } else {
@@ -397,15 +464,15 @@ fn model_card(model: &Model, state: &WorkspaceState) -> String {
     };
     md.push_str(&format!("| columns | {} |\n", col_cell));
 
-    // Relationship summary
-    let n_rels = model.relationships.len();
+    // Relationship summary (declared + inherited)
+    let rels = ordered_relationships(model);
+    let n_rels = rels.len();
     if n_rels > 0 {
         let rel_cap = 3usize;
-        let rel_previews: Vec<String> = model
-            .relationships
+        let rel_previews: Vec<String> = rels
             .iter()
             .take(rel_cap)
-            .map(|(name, rel)| {
+            .map(|rel| {
                 let resolved = if state.model_index.contains_key(&rel.target_model) {
                     rel.target_model.clone()
                 } else {
@@ -416,7 +483,7 @@ fn model_card(model: &Model, state: &WorkspaceState) -> String {
                 } else {
                     format!("→ {}", resolved)
                 };
-                format!("`{}` {}", name, kind)
+                format!("`{}` {}", rel.name, kind)
             })
             .collect();
         let rel_summary = if n_rels > rel_cap {
@@ -480,6 +547,126 @@ fn word_at(source: &str, pos: Position) -> Option<(String, crate::model::types::
     ))
 }
 
+/// Byte offset of the start of `line` in `source`.
+fn line_start_offset(source: &str, line: u32) -> Option<usize> {
+    let mut offset = 0usize;
+    let mut lines = source.split_inclusive('\n');
+    for _ in 0..line {
+        offset += lines.next()?.len();
+    }
+    Some(offset)
+}
+
+/// Lexical context of a source offset.
+enum Lex {
+    Code,
+    Comment,
+    /// Inside a string literal: byte offset of the opening quote and of the content span.
+    Str {
+        quote_start: usize,
+        content: (usize, usize),
+    },
+}
+
+/// Classify `offset` as code, comment or string literal by scanning `source` from the start.
+fn classify(source: &str, offset: usize) -> Lex {
+    let b = source.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && i <= offset {
+        match b[i] {
+            b'#' => {
+                let start = i;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                if offset >= start && offset < i {
+                    return Lex::Comment;
+                }
+            }
+            q @ (b'"' | b'\'') => {
+                let start = i;
+                let triple = b[i..].starts_with(&[q, q, q]);
+                i += if triple { 3 } else { 1 };
+                let content_start = i.min(b.len());
+                let mut content_end = b.len();
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if triple {
+                        if b[i..].starts_with(&[q, q, q]) {
+                            content_end = i;
+                            i += 3;
+                            break;
+                        }
+                    } else if b[i] == q {
+                        content_end = i;
+                        i += 1;
+                        break;
+                    } else if b[i] == b'\n' {
+                        content_end = i;
+                        break;
+                    }
+                    i += 1;
+                }
+                let end = i.min(b.len());
+                if offset >= start && offset < end.max(content_end) {
+                    return Lex::Str {
+                        quote_start: start,
+                        content: (content_start, content_end.max(content_start)),
+                    };
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Lex::Code
+}
+
+/// Openers after which a whole-string model name is a forward reference to that model.
+const FORWARD_REF_OPENERS: &[&str] = &[
+    "relationship(",
+    "Mapped[",
+    "WriteOnlyMapped[",
+    "DynamicMapped[",
+    "List[",
+    "list[",
+    "Optional[",
+    "target=",
+    "argument=",
+];
+
+/// True when `ident` at `offset` may name a model in this file's context: ordinary code, or a
+/// string literal that consists of exactly the model name used as a forward reference
+/// (`relationship("User")`, `Mapped["User"]`). Comments and other strings never qualify.
+fn identifier_may_name_model(source: &str, ident: &str, offset: usize) -> bool {
+    match classify(source, offset) {
+        Lex::Code => true,
+        Lex::Comment => false,
+        Lex::Str {
+            quote_start,
+            content,
+        } => {
+            if source.get(content.0..content.1) != Some(ident) {
+                return false;
+            }
+            let before = source[..quote_start].trim_end();
+            FORWARD_REF_OPENERS.iter().any(|o| before.ends_with(o))
+        }
+    }
+}
+
+fn hover_response(md: String, range: crate::model::types::Range) -> Hover {
+    Hover {
+        contents: HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: md,
+        }),
+        range: Some(model_range(range)),
+    }
+}
+
 /// Return a hover card for the construct at `pos`, or `None` (REQ-HOV-09).
 pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<Hover> {
     // ── Model-file dispatch: sub-ranges take precedence over model name ─────
@@ -493,41 +680,28 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
                 {
                     if pos_in(pos, *bp_range) {
                         let md = back_populates_card(&rel.target_model, bp, state);
-                        return Some(Hover {
-                            contents: HoverContents::Markup(MarkupContent {
-                                kind: MarkupKind::Markdown,
-                                value: md,
-                            }),
-                            range: Some(model_range(*bp_range)),
-                        });
+                        return Some(hover_response(md, *bp_range));
                     }
                 }
                 if let (Some(cas), Some(cas_range)) = (&rel.cascade, &rel.cascade_range) {
                     if pos_in(pos, *cas_range) {
-                        let md = cascade_card(cas);
-                        return Some(Hover {
-                            contents: HoverContents::Markup(MarkupContent {
-                                kind: MarkupKind::Markdown,
-                                value: md,
-                            }),
-                            range: Some(model_range(*cas_range)),
-                        });
+                        return Some(hover_response(cascade_card(cas), *cas_range));
                     }
                 }
             }
 
-            // 2. Test FK-string ranges inside columns (more specific than column name)
+            // 2. Test FK-string ranges inside columns (more specific than column name).
+            // Attribute-form FKs (`ForeignKey(User.id)`) are left to the identifier
+            // dispatch below, which shows the model / column card for the word under the cursor.
             for col in model.columns.values() {
                 if let Some(ref fk) = col.foreign_key {
                     if pos_in(pos, fk.range) {
-                        let md = fk_string_card(&fk.table, &fk.column, state);
-                        return Some(Hover {
-                            contents: HoverContents::Markup(MarkupContent {
-                                kind: MarkupKind::Markdown,
-                                value: md,
-                            }),
-                            range: Some(model_range(fk.range)),
-                        });
+                        if !state.table_index.contains_key(&fk.table)
+                            && state.find_model(&fk.table).is_some()
+                        {
+                            continue;
+                        }
+                        return Some(hover_response(fk_string_card(fk, state), fk.range));
                     }
                 }
             }
@@ -539,13 +713,7 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
                     if md.is_empty() {
                         continue;
                     }
-                    return Some(Hover {
-                        contents: HoverContents::Markup(MarkupContent {
-                            kind: MarkupKind::Markdown,
-                            value: md,
-                        }),
-                        range: Some(model_range(col.name_range)),
-                    });
+                    return Some(hover_response(md, col.name_range));
                 }
             }
 
@@ -556,52 +724,58 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
                     if md.is_empty() {
                         continue;
                     }
-                    return Some(Hover {
-                        contents: HoverContents::Markup(MarkupContent {
-                            kind: MarkupKind::Markdown,
-                            value: md,
-                        }),
-                        range: Some(model_range(rel.name_range)),
-                    });
+                    return Some(hover_response(md, rel.name_range));
                 }
             }
 
             // 5. Test model name range (least specific)
             if pos_in(pos, model.name_range) {
-                let md = model_card(model, state);
-                return Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: md,
-                    }),
-                    range: Some(model_range(model.name_range)),
-                });
+                return Some(hover_response(model_card(model, state), model.name_range));
             }
         }
     }
 
-    // ── Fallback: identifier at cursor → model_index lookup ────────────────────
-    // Fires in any file (model files, routers, services, tests) that has a
-    // source indexed. If the identifier under the cursor is a known SA model,
-    // return its model card. Otherwise return None so the companion Python LSP
-    // can provide type hover (P5).
+    // ── Fallback: identifier at cursor → model / attribute card ──────────────
+    // Fires in any indexed file (model files, routers, services, tests), but only on an
+    // identifier in code or a whole-string forward reference — never on words inside
+    // comments or other strings. `Model.attr` shows the column/relationship card.
+    // Otherwise return None so the companion Python LSP can provide type hover (P5).
     let source = state.file_sources.get(uri)?;
     let (ident, ident_range) = word_at(&source, pos)?;
-    let model_uri = {
-        let loc = state.model_index.get(&ident)?;
-        loc.uri.clone()
-    };
-    let model = {
-        let file_models = state.file_models.get(&model_uri)?;
-        file_models.iter().find(|m| m.name == ident)?.clone()
-    };
-    Some(Hover {
-        contents: HoverContents::Markup(MarkupContent {
-            kind: MarkupKind::Markdown,
-            value: model_card(&model, state),
-        }),
-        range: Some(model_range(ident_range)),
-    })
+    let line_start = line_start_offset(&source, pos.line)?;
+    let word_offset = line_start + ident_range.start_col as usize;
+    if !identifier_may_name_model(&source, &ident, word_offset) {
+        return None;
+    }
+
+    // `Owner.attr`: owner must be a model with that attribute.
+    let line = source.lines().nth(pos.line as usize)?;
+    let before = &line[..ident_range.start_col as usize];
+    if let Some(owner_prefix) = before.strip_suffix('.') {
+        let owner_start = owner_prefix
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !c.is_alphanumeric() && c != '_')
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        let owner = &owner_prefix[owner_start..];
+        if !owner.is_empty() {
+            if let Some((_, owner_model)) = state.find_model(owner) {
+                let md = if owner_model.column(&ident).is_some() {
+                    column_card(&owner_model, &ident, state)
+                } else {
+                    relationship_card(&owner_model, &ident, state)
+                };
+                if md.is_empty() {
+                    return None;
+                }
+                return Some(hover_response(md, ident_range));
+            }
+        }
+    }
+
+    let (_, model) = state.find_model(&ident)?;
+    Some(hover_response(model_card(&model, state), ident_range))
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────────────
@@ -1294,5 +1468,217 @@ mod tests {
         // `€` is three bytes (4..7); the word after it starts at byte 7, not inside `€`.
         let (word, _) = word_at("x = €abc", pos(0, 8)).expect("word after separator");
         assert_eq!(word, "abc");
+    }
+
+    // ── 95p.6 / 95p.7 / 95p.10 regression tests ──────────────────────────────
+
+    fn mk_rel(name: &str, target: &str, line: u32) -> Relationship {
+        Relationship {
+            name: name.to_string(),
+            target_model: target.to_string(),
+            explicit_target: None,
+            annotation_target: None,
+            back_populates: None,
+            lazy: None,
+            uselist: None,
+            secondary: None,
+            cascade: None,
+            is_list: true,
+            backref: None,
+            remote_side: false,
+            has_foreign_keys: false,
+            string_fk_refs: vec![],
+            viewonly: None,
+            name_range: rng(line, 4, line, 10),
+            full_range: rng(line, 0, line, 50),
+            target_range: None,
+            back_populates_range: None,
+            cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
+        }
+    }
+
+    fn mk_col(name: &str, line: u32) -> Column {
+        Column {
+            name: name.to_string(),
+            key: None,
+            mapped_type: MappedType::Int,
+            args: ColumnArgs::default(),
+            foreign_key: None,
+            doc: None,
+            name_range: rng(line, 4, line, 4 + name.len() as u32),
+            full_range: rng(line, 4, line, 40),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
+        }
+    }
+
+    fn hover_md(h: Hover) -> String {
+        match h.contents {
+            HoverContents::Markup(mc) => mc.value,
+            _ => panic!("expected markup"),
+        }
+    }
+
+    #[test]
+    fn hov_attribute_fk_hover_shows_column_card() {
+        let state = WorkspaceState::new();
+        state.update_file(
+            &uri("file:///user.py"),
+            vec![simple_model("User", "users", "id")],
+        );
+        let post_uri = uri("file:///post.py");
+        let mut post = simple_model("Post", "posts", "author_id");
+        post.columns.get_mut("author_id").unwrap().foreign_key = Some(ForeignKeyRef {
+            table: "User".to_string(),
+            column: "id".to_string(),
+            raw_text: "User.id".to_string(),
+            range: rng(0, 15, 0, 22),
+        });
+        state.update_file(&post_uri, vec![post]);
+        state
+            .file_sources
+            .insert(post_uri.clone(), "x = ForeignKey(User.id)\n".to_string());
+        let md = hover_md(provide_hover(&post_uri, pos(0, 21), &state).unwrap());
+        assert!(md.starts_with("**User.id**"), "{md}");
+        let md = hover_md(provide_hover(&post_uri, pos(0, 16), &state).unwrap());
+        assert!(md.contains("(model)"), "{md}");
+    }
+
+    #[test]
+    fn hov_attribute_expr_in_order_by_shows_column_card() {
+        let state = WorkspaceState::new();
+        let mut user = simple_model("User", "users", "id");
+        user.inherited
+            .columns
+            .insert("created_at".into(), mk_col("created_at", 1));
+        state.update_file(&uri("file:///user.py"), vec![user]);
+        let u = uri("file:///other.py");
+        state.file_sources.insert(
+            u.clone(),
+            "posts = relationship(order_by=User.created_at)\n".to_string(),
+        );
+        let md = hover_md(provide_hover(&u, pos(0, 38), &state).unwrap());
+        assert!(md.starts_with("**User.created_at**"), "{md}");
+    }
+
+    #[test]
+    fn hov_fk_target_not_in_workspace_vs_resolved_attribute() {
+        let state = WorkspaceState::new();
+        state.update_file(
+            &uri("file:///user.py"),
+            vec![simple_model("User", "users", "id")],
+        );
+        let mut post = simple_model("Post", "posts", "author_id");
+        post.columns.get_mut("author_id").unwrap().foreign_key = Some(ForeignKeyRef {
+            table: "User".to_string(),
+            column: "id".to_string(),
+            raw_text: "User.id".to_string(),
+            range: rng(0, 15, 0, 22),
+        });
+        let md = column_card(&post, "author_id", &state);
+        assert!(!md.contains("not in workspace"), "{md}");
+        assert!(md.contains("User.id"), "{md}");
+    }
+
+    #[test]
+    fn hov_word_in_comment_or_string_does_not_hover() {
+        let state = WorkspaceState::new();
+        state.update_file(
+            &uri("file:///user.py"),
+            vec![simple_model("User", "users", "id")],
+        );
+        let u = uri("file:///svc.py");
+        state.file_sources.insert(
+            u.clone(),
+            "# User is great\nmsg = \"hello User\"\nx: Mapped[\"User\"] = 1\n".to_string(),
+        );
+        assert!(provide_hover(&u, pos(0, 3), &state).is_none());
+        assert!(provide_hover(&u, pos(1, 14), &state).is_none());
+        // whole-string forward reference still resolves
+        assert!(provide_hover(&u, pos(2, 13), &state).is_some());
+    }
+
+    #[test]
+    fn hov_model_card_real_bases_order_cap_and_inherited() {
+        let mut model = simple_model("User", "users", "c0");
+        model.bases = vec!["Subject".into()];
+        model.columns.clear();
+        for (i, n) in ["h", "g", "f", "e", "d", "c", "b"].iter().enumerate() {
+            model.columns.insert((*n).into(), mk_col(n, 10 + i as u32));
+        }
+        let mut pk = mk_col("id", 1);
+        pk.args.primary_key = true;
+        model.inherited.columns.insert("id".into(), pk);
+        let state = WorkspaceState::new();
+        let md = model_card(&model, &state);
+        assert!(md.contains("class User(Subject)"), "{md}");
+        assert!(md.contains("8 "), "{md}");
+        assert!(md.contains("pk id"), "{md}");
+        assert!(md.contains("id, h, g, f, e, d … +2 more"), "{md}");
+    }
+
+    #[test]
+    fn hov_used_by_includes_self_reference_without_duplicates() {
+        let mut node = simple_model("Node", "nodes", "id");
+        node.columns.get_mut("id").unwrap().args.primary_key = true;
+        for (n, line) in [("parent_id", 6), ("alt_id", 7)] {
+            let mut c = mk_col(n, line);
+            c.foreign_key = Some(ForeignKeyRef {
+                table: "nodes".into(),
+                column: "id".into(),
+                raw_text: "nodes.id".into(),
+                range: rng(line, 20, line, 30),
+            });
+            node.columns.insert(n.into(), c);
+        }
+        let mut rel = mk_rel("children", "Node", 8);
+        rel.back_populates = Some("parent".into());
+        node.relationships.insert("children".into(), rel);
+        let state = WorkspaceState::new();
+        state.update_file(&uri("file:///node.py"), vec![node.clone()]);
+        let md = column_card(&node, "id", &state);
+        assert!(md.contains("`nodes.parent_id` → `nodes.id`"), "{md}");
+        assert!(md.contains("`nodes.alt_id` → `nodes.id`"), "{md}");
+        assert_eq!(md.matches("rel `Node.children`").count(), 1, "{md}");
+    }
+
+    #[test]
+    fn hov_column_card_rows_comment_server_default_and_relationship_uselist() {
+        let state = WorkspaceState::new();
+        let mut model = simple_model("User", "users", "email");
+        {
+            let c = model.columns.get_mut("email").unwrap();
+            c.key = Some("email_addr".into());
+            c.comment = Some("login address".into());
+            c.args.server_default = Some("''".into());
+        }
+        let mut rel = mk_rel("profile", "Profile", 8);
+        rel.uselist = Some(false);
+        model.relationships.insert("profile".into(), rel);
+        let md = column_card(&model, "email", &state);
+        assert!(md.contains("`email_addr` ← aliased"), "{md}");
+        assert!(md.contains("| comment | login address |"), "{md}");
+        assert!(md.contains("| server_default | `''` |"), "{md}");
+        let md = relationship_card(&model, "profile", &state);
+        assert!(md.contains("| uselist | `false` |"), "{md}");
+    }
+
+    #[test]
+    fn hov_back_populates_counterpart_inherited_with_secondary() {
+        let state = WorkspaceState::new();
+        let mut tag = simple_model("Tag", "tags", "id");
+        let mut rel = mk_rel("posts", "Post", 9);
+        rel.secondary = Some("post_tags".into());
+        tag.inherited.relationships.insert("posts".into(), rel);
+        state.update_file(&uri("file:///tag.py"), vec![tag]);
+        let md = back_populates_card("Tag", "posts", &state);
+        assert!(md.contains("m2m via `post_tags`"), "{md}");
+        assert!(md.contains("| secondary | `post_tags` |"), "{md}");
     }
 }

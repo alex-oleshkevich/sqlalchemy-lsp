@@ -2,7 +2,7 @@
 
 > **Status:** Living (continuously maintained)
 >
-> **Last updated:** 2026-06-17
+> **Last updated:** 2026-12-01
 >
 > **Purpose:** The order we build in — milestones, foundation-first, each linked to the spec that defines it.
 
@@ -60,11 +60,25 @@ The groundwork every feature stands on.
 
 - [ ] [F16-release-ci](features/F16-release-ci.md) — cross-compile matrix, AUR, Homebrew, version gate.
 
+## M10 — Navigation, insight & history checks
+
+Eleven capabilities layered on the finished M0–M9 surface (beads `sqlalchemy-lsp-njq.1`–`.11`). Extraction (E07/E30 REQ-EXTRACT-12) first, then the features that read it.
+
+- [ ] [E30](foundations/E30-extraction-and-indexing.md) / [E07](foundations/E07-data-model.md) — `create_table` columns, `RevisionRef`s, relationship string kwargs (REQ-EXTRACT-12).
+- [ ] [F17-alembic-navigation](features/F17-alembic-navigation.md) — revision definition/references/hover, `op.*` hover, `op.*` mentions in references; rename keeps skipping migrations (`njq.1`, `.4`, `.5`).
+- [ ] [F21-relationship-string-expressions](features/F21-relationship-string-expressions.md) — completion/definition/hover in `secondary=`, `foreign_keys=`, … strings (`njq.3`).
+- [ ] [F11-code-actions](features/F11-code-actions.md) — `source.fixAll.sqlalchemy` (`njq.2`).
+- [ ] [F18-code-lens](features/F18-code-lens.md) — model and migration lenses, `workspace/codeLens/refresh` (`njq.6`).
+- [ ] [F19-document-links](features/F19-document-links.md) — FK / relationship / `op.*` table links (`njq.8`).
+- [ ] [F10-inlay-hints](features/F10-inlay-hints.md) — `→ db:` column names, `→ Model` in migrations (`njq.9`).
+- [ ] [F12-schema-visualization](features/F12-schema-visualization.md) — `sqlalchemy.showMigrationGraph`, scoped `showSchema` (`njq.7`).
+- [ ] [E01-architecture](foundations/E01-architecture.md) — `workspace/diagnostic` pull with `previousResultIds` (`njq.10`).
+- [ ] [F20-model-migration-consistency](features/F20-model-migration-consistency.md) — opt-in `SQLA-I705`/`I706` ([ADR-011](decisions/ADR-011-default-off-migration-history-consistency.md)) (`njq.11`); depends on the `create_table` extraction above.
+
 ## Future / out of current scope
 
 Parked deliberately, not forgotten:
 
-- **Code Lens** (per-model "N relationships / referenced by M") and **Document Links** (FK string → target model) — babel-lsp has analogues; candidate capabilities, not yet specced.
 - **Raw-SQL linting** in `text()`/`execute()` and **schema-drift detection** — explicit Non-Goals; see [ADR-004](decisions/ADR-004-exclude-rawsql-and-drift.md).
 
 ## Cross-References
@@ -73,5 +87,6 @@ Parked deliberately, not forgotten:
 
 ## Changelog
 
+- **2026-12-01** — Added M10 (F17–F21 plus amendments to F03–F07, F10–F13, F15, E01, E07, E30). Code Lens and Document Links moved out of the parked list into [F18](features/F18-code-lens.md) and [F19](features/F19-document-links.md).
 - **2026-06-18** — Moved [F08-symbols](features/F08-symbols.md) from M2 (navigation/hover/symbols) to M6 (Alembic): it is now an Alembic-revision navigation feature (find a migration by id or message), not a model-symbol feature.
 - **2026-06-17** — Initial roadmap (M0–M9 + future scope).

@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.1   ·   **Last updated:** 2026-06-18
+> **Version:** 0.2   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** From a model, column, or relationship definition, list everywhere across the workspace that points at it — foreign keys, relationship targets, base-class uses, and `back_populates` counterparts.
 >
@@ -68,11 +68,11 @@ A model is referenced three ways: by foreign keys that target its table, by rela
 
 **REQ-REF-02 — Foreign keys targeting this model's table are references.**
 
-The server scans every model's columns across the workspace. A column's foreign key is a reference when its `table` equals this model's `table_name` *or* this model's class name (FKs may be written either way). The recorded `ForeignKeyRef.range` becomes a `Location`. So asking for references on `User` returns the `ForeignKey("users.id")` on `Post.author_id`.
+The server scans every model's declared **and inherited** columns across the workspace. A column's foreign key is a reference when it resolves (string `"users.id"` or attribute `ForeignKey(User.id)`) to a column of this model. The recorded `ForeignKeyRef.range` becomes a `Location` — in the base file for an FK declared on an inherited column. So asking for references on `User` returns the `ForeignKey("users.id")` on `Post.author_id`.
 
 **REQ-REF-03 — Relationships targeting this model are references.**
 
-A relationship whose resolved `target_model` equals this model is a reference; its `target_range` becomes a `Location`. References on `User` therefore include the target of `Post.author`'s `relationship("User", …)`.
+A relationship whose resolved `target_model` equals this model is a reference; its `target_range` becomes a `Location`. An annotation-only relationship (`author: Mapped["User"] = relationship(back_populates="posts")`) has no target string, so its attribute name range is used. References on `User` therefore include the target of `Post.author`'s `relationship("User", …)`.
 
 **REQ-REF-04 — Classes inheriting this model are references.**
 
@@ -84,7 +84,7 @@ A column is referenced by the foreign keys that point at it.
 
 **REQ-REF-05 — Foreign keys whose target column is this column are references.**
 
-The server scans every column's foreign key across the workspace and matches on *both* halves: the FK's `column` must equal this column's name, *and* the FK's `table` must equal this column's model's table name or class name. Both conditions matter — a foreign key to `users.id` is a reference of `User.id`, but a foreign key to `posts.id` is not, even though both name a column called `id`. Asking for references on `User.id` returns the FK on `Post.author_id`.
+The server scans every declared and inherited column's foreign key across the workspace and keeps those that resolve to this column — the target model must be this column's model and the target column is matched by database name. Both conditions matter — a foreign key to `users.id` is a reference of `User.id`, but a foreign key to `posts.id` is not, even though both name a column called `id`. Asking for references on `User.id` returns the FK on `Post.author_id`. When the column is declared on a base/mixin, the cursor on it returns the FKs to that column on every model inheriting it.
 
 When the column's owning model has neither a table name nor a usable class name to match on, the search returns empty rather than over-matching every `id` in the workspace (P4).
 
@@ -109,6 +109,17 @@ LSP lets the client ask whether the definition itself should appear in the resul
 **REQ-REF-08 — Honor the `includeDeclaration` context flag.**
 
 The `textDocument/references` request carries a `context.includeDeclaration` boolean. When it is true, the definition's own range is included in the results alongside the references; when false, only the references are returned. The server respects the flag the client sends.
+
+### 5.7 Reference extensions: revisions and `op.*` mentions
+
+**REQ-REF-09 — Dispatch also classifies a revision string; references list the strings that name it.**
+
+[REQ-REF-01](#51-dispatch-by-whats-under-the-cursor) gains a fourth case: in an Alembic-candidate file, a cursor inside a migration's own `revision` literal or any `down_revision` / `depends_on` string resolves to that revision, and the result is every `down_revision` / `depends_on` string across `migration_files` that names it — the child migrations — per [F17 REQ-ARN-03](F17-alembic-navigation.md#53-references-on-a-revision-id). `includeDeclaration` adds the defining `revision` literal ([REQ-REF-08](#56-including-the-declaration)); a head returns empty ([REQ-REF-07](#55-empty-results-never-guesses)).
+
+**REQ-REF-10 — Model and column references include read-only `op.*` mentions in migrations.**
+
+The model set ([REQ-REF-02/03/04](#52-model-references)) adds every `OpCall` table string equal to the model's `table_name`; the column set ([REQ-REF-05](#53-column-references)) adds every `op.*` column string (including `Column("x")` args of `add_column` / `create_table`) for an op on that model's table, matching the attribute or its database column name ([F17 REQ-ARN-07/08](F17-alembic-navigation.md#56-op-mentions-in-model-and-column-references)). They are plain `Location`s with no edit; [rename never rewrites them](F07-rename.md#57-migrations-are-never-rewritten) ([REQ-RN-10](F07-rename.md#57-migrations-are-never-rewritten)).
+
 
 ## 7. Visualizations
 
@@ -139,6 +150,8 @@ Now move the cursor onto `posts` in `User.posts` and ask again. The server scans
 - **Cursor on plain Python** → empty; the Python LSP owns it (REQ-REF-01).
 - **Partial / `ERROR`-node file** → un-extracted references simply don't appear; no crash (P3).
 - **Self-referential relationship** (`Comment.parent` → `Comment`) → the FK and `back_populates` on the same model are found correctly, in the same file.
+- `op.drop_column("posts", "id")` is not a reference of `User.id` (table must match) (REQ-REF-10).
+- A model without a `table_name` gets no `op.*` mentions rather than every same-named string (REQ-REF-10).
 
 ## 11. Testing
 
@@ -165,6 +178,8 @@ Each row is a behavior under test. Shared fixtures live in [E17-testing](../foun
 | `includeDeclaration` true includes the definition; false omits it | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-REF-08 |
 | Cursor on plain Python → empty list | unit | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-REF-01 |
 | Multi-byte identifiers: reference ranges land on correct UTF positions | integration | [non-ascii](../foundations/E17-testing.md#non-ascii) | REQ-REF-02, REQ-REF-05 |
+| References on a `revision` literal / `down_revision` string → child `down_revision` and `depends_on` strings; head → empty | integration | [fork-history](F17-alembic-navigation.md#113-fixtures) | REQ-REF-09 |
+| References on `Post` / `Post.subtitle` include `op.*` table/column mentions (add_column, create_table, drop_column), only for the matching table; DB-name match | integration | [column-db-name](F17-alembic-navigation.md#113-fixtures), [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-REF-10 |
 
 ### 11.3 Fixtures
 
@@ -185,6 +200,8 @@ All fixtures are the shared ones in [E17-testing](../foundations/E17-testing.md#
 | REQ-REF-06 | "References on `User.posts` include `back_populates`", "self-referential `Comment.parent`" |
 | REQ-REF-07 | "Reference-free column → empty list" |
 | REQ-REF-08 | "`includeDeclaration` true/false" |
+| REQ-REF-09 | "References on a revision string" ([F17](F17-alembic-navigation.md) REQ-ARN-03) |
+| REQ-REF-10 | "References include `op.*` mentions" ([F17](F17-alembic-navigation.md) REQ-ARN-07/08) |
 
 ## 12. End-to-End Test Plan
 
@@ -237,6 +254,9 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 - **Related:** [E01-architecture](../foundations/E01-architecture.md) — the no-stale-data guarantee that keeps reference sets current; [F05-go-to-definition](F05-go-to-definition.md) — the forward direction over the same graph; [F07-rename](F07-rename.md) — rewrites the very references this feature lists; [E17-testing](../foundations/E17-testing.md) / [E29-e2e-testing](../foundations/E29-e2e-testing.md) — the fixtures and harness behind the test plans.
 
 ## 17. Changelog
+
+- **2026-12-01** — v0.2: added §5.7 — references on Alembic revision strings (REQ-REF-09) and read-only `op.*` mentions in model/column references (REQ-REF-10). Beads `njq.1`, `njq.5`.
+- **2026-12-01** — REQ-REF-01/-03/-05: caret at the end of a name matches (end-inclusive); FKs on and to inherited columns are references (located in the base file); annotation-only relationships are model references (name range); references on a base/mixin column include FKs to it through every inheriting model; matching goes through the FK resolver (DB column names, attribute FKs).
 
 - **2026-06-18** — Approved.
 - **2026-06-18** — Removed [F08-symbols](F08-symbols.md) from the Related list: F08 is now narrowed to Alembic-revision workspace symbols and no longer relates to model navigation.

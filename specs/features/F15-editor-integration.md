@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-06-18
+> **Version:** 0.3   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** How `sqlalchemy-lsp` reaches its first-class editors — a Zed extension, plus Helix, Neovim, and VS Code configuration — and the shared launch contract every one of them uses, layered alongside the user's Python language server.
 >
@@ -75,7 +75,7 @@ Our facts live in Python source — models in `models/*.py`, migrations under `m
 
 **REQ-EDIT-03 — Advertise exactly the capabilities the features implement.**
 
-On `initialize`, the server advertises the capability set the `F01`–`F14` features back: incremental text sync (with `save`, no text), push **and** pull diagnostics, completion (trigger characters include `.` for `op.`), hover, signature help (retriggered on `)`), go-to-definition, find-references, rename (with prepare), workspace symbols (Alembic revisions), inlay hints, code actions, the `executeCommand` for the schema view ([F12](F12-schema-visualization.md)), and workspace-folder support with change notifications. Push is the server's model; pull clients are told to re-pull after each relink via `workspace/diagnostic/refresh` when they support it ([E01 REQ-ARCH-13](../foundations/E01-architecture.md#56-protocol-conduct)). It negotiates `positionEncoding`, preferring UTF-8 (REQ-ARCH-10); under UTF-16 every position crossing the protocol is converted. The advertised set is the contract editors bind against; the [E29](../foundations/E29-e2e-testing.md) lifecycle journey pins it.
+On `initialize`, the server advertises the capability set the `F01`–`F21` features back: incremental text sync (with `save`, no text), push **and** pull diagnostics (per-document and workspace-wide, [E01 REQ-ARCH-17](../foundations/E01-architecture.md#58-workspace-pull-diagnostics)), completion (trigger characters include `.` for `op.`), hover, signature help (retriggered on `)`), go-to-definition, find-references, rename (with prepare), workspace symbols (Alembic revisions), inlay hints, code actions (kinds `quickfix`, `refactor`, and `source.fixAll.sqlalchemy`, [F11](F11-code-actions.md)), code lens with `resolveProvider` ([F18](F18-code-lens.md)), document links without resolve ([F19](F19-document-links.md)), the `executeCommand` provider listing `sqlalchemy.showSchema` and `sqlalchemy.showMigrationGraph` ([F12](F12-schema-visualization.md)), and workspace-folder support with change notifications. Push is the server's model; pull clients are told to re-pull after each relink via `workspace/diagnostic/refresh` when they support it, and lens clients via `workspace/codeLens/refresh` ([E01 REQ-ARCH-13](../foundations/E01-architecture.md#56-protocol-conduct)). It negotiates `positionEncoding`, preferring UTF-8 (REQ-ARCH-10); under UTF-16 every position crossing the protocol is converted. The advertised set is the contract editors bind against; the [E29](../foundations/E29-e2e-testing.md) lifecycle journey pins it.
 
 **REQ-EDIT-04 — Coexist with the primary Python language server.**
 
@@ -304,6 +304,8 @@ Each row is a behavior under test. The stdio smoke test is automated ([E29](../f
 |---|---|---|---|
 | `sqlalchemy-lsp lsp --stdio` launches and answers `initialize` with the advertised capabilities | integration (E29 smoke) | automated over stdio | REQ-EDIT-01, REQ-EDIT-03 |
 | `initialize` advertises the full capability set (diagnostics push+pull, completion `.` trigger, hover, signature help, definition, references, rename, symbols, inlay hints, code actions, executeCommand) | integration (E29) | assert each capability in the result | REQ-EDIT-03 |
+| `initialize` advertises `diagnosticProvider.workspaceDiagnostics`, `codeActionKinds` incl. `source.fixAll.sqlalchemy`, `codeLensProvider.resolveProvider`, `documentLinkProvider`, and both `sqlalchemy.show*` commands | integration (E29 smoke) | assert the capability object | REQ-EDIT-03 |
+| Lens clients lacking `editor.action.showReferences` still display lens titles (click is a no-op) | manual | open a model in a client without the command; confirm title renders | REQ-EDIT-03 |
 | The Zed `extension.toml` registers the server for `Python` and carries the exact `repository`/`authors` | integration | parse the shipped `extension.toml`; assert fields | REQ-EDIT-05, REQ-EDIT-07 |
 | The Zed glue resolves the binary via `worktree.which` and ignores `language_server_id` | integration | drive `language_server_command` with PATH states and a mismatched id | REQ-EDIT-05 |
 | `package-zed-extension.sh` builds `wasm32-wasip2`, zips `extension.toml` + `extension.wasm`, and copies the root `LICENSE` into `editors/zed/` | integration | parse the script (mirrors the F16 `release_assets` checks) | REQ-EDIT-07 |
@@ -383,6 +385,7 @@ The trust boundary here is narrow: the extensions and configs only spawn a local
 
 ## 16. Changelog
 
+- **2026-12-01** — v0.3: advertised set extended to `F21`: workspace pull diagnostics, `source.fixAll.sqlalchemy`, code lens (+ `workspace/codeLens/refresh`), document links, and the `sqlalchemy.showMigrationGraph` command; documented that lenses rely on the client's `editor.action.showReferences` for click-through. Beads `njq.2`, `njq.6`, `njq.7`, `njq.8`, `njq.10`.
 - **2026-12-01** — Advertised set now includes `save` sync, workspace-folder change notifications, and signature-help `)` retrigger; `workspace/diagnostic/refresh` documented for pull clients.
 - **2026-06-18** — Approved.
 - **2026-06-18** — v0.2: the advertised-capability set now lists workspace symbols (Alembic revisions) instead of document and workspace symbols — F08 is narrowed to Alembic-revision workspace symbols, so we no longer advertise document symbols.

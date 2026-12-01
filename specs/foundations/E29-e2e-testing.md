@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.1   ·   **Last updated:** 2026-06-18
+> **Version:** 0.2   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** How sqlalchemy-lsp is tested end to end — the coverage policy for full protocol journeys, the `pytest-lsp` harness, and the patterns every feature's E2E plan reuses. Each feature's own journeys live in its spec's §12 and link here.
 >
@@ -74,6 +74,7 @@ Every feature inherits the same protocol-conduct journeys, written once here so 
 - **Ordered `didChange`.** Two rapid edits apply in order; the diagnostics reflect the final text, not a stale intermediate.
 - **`$/cancelRequest`.** An in-flight request (a slow completion or workspace symbol) honors a cancel and returns promptly without crashing.
 - **External write → re-index.** A file changed on disk outside the editor (via the watcher) re-extracts and updates diagnostics — including the cross-file case: editing a model in file A updates a diagnostic in file B without reopening B.
+- **Workspace pull.** `workspace/diagnostic` with no `previousResultIds` returns a full report for every indexed file (empty `items` for clean ones); repeating it with the returned `resultId`s returns only `unchanged` reports; editing one model file then re-pulling returns `full` only for the files whose findings changed; deleting a file returns one empty full report for it; a `partialResultToken` streams the same reports via `$/progress` ([E01 REQ-ARCH-17](E01-architecture.md#58-workspace-pull-diagnostics)). Push publishes for the same files carry identical content.
 - **Non-blocking `initialize`.** `initialize` returns immediately with the advertised capabilities while the workspace scan proceeds in the background; the client is never blocked waiting for the index.
 
 Features reference these rather than re-testing them. A feature's §12 lists only its own scenarios; the shared set is assumed.
@@ -95,5 +96,6 @@ Features reference these rather than re-testing them. A feature's §12 lists onl
 
 ## 9. Changelog
 
+- **2026-12-01** — v0.2: added the workspace-pull conformance journey (REQ-ARCH-17: full → unchanged → changed → deleted → partial).
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft: the E2E coverage policy (happy + every error path), the `pytest-lsp` + `lsprotocol` stdio harness against the built binary (replacing the legacy hand-rolled `LspClient`), per-scenario fixture isolation and teardown, the wait-on-state and dual-encoding patterns, and the shared protocol-conformance journey set (REQ-E2E-03).

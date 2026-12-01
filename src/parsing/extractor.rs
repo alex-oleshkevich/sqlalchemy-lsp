@@ -1,14 +1,15 @@
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
 use dashmap::DashMap;
 use tree_sitter::{Node, Tree};
 
 use super::python::{node_text, ts_range};
 use crate::model::types::{
-    Attributes, Column, ColumnArgs, ForeignKeyRef, MappedType, Mixin, Model, Range, Relationship,
-    StringFkRef, TableArg,
+    AssociationProxy, Attributes, Column, ColumnArgs, DecoratedMethod, ForeignKeyRef, MappedType,
+    Mixin, Model, Range, Relationship, StringFkRef, TableArg,
 };
 
 // ── Symbol table ─────────────────────────────────────────────────────────────
@@ -32,6 +33,11 @@ pub struct SymbolTable {
     pub star_imports: Vec<String>,
     /// Type alias name → column args extracted from `X = Annotated[T, mapped_column(...)]`
     pub annotated_column_args: HashMap<String, ColumnArgs>,
+    /// `type_annotation_map` entries of this file's declarative bases (or a module-level
+    /// `registry(type_annotation_map=...)`): annotation type text → SQL type.
+    pub type_annotation_map: HashMap<String, MappedType>,
+    /// Module-level `NAME = "literal"` constants, so `__tablename__ = NAME` resolves.
+    pub string_constants: HashMap<String, String>,
 }
 
 impl SymbolTable {
@@ -320,7 +326,7 @@ fn collect_annotated_aliases(root: Node, source: &[u8], st: &mut SymbolTable) {
             continue;
         }
         let args = if let Some(mc_args) = find_mapped_column_call_in_subtree(right, source, st) {
-            Some(parse_mapped_column_args(&mc_args, source, st).0)
+            Some(parse_column_call(&mc_args, source, st).args)
         } else {
             // `Annotated[OtherAlias, ...]` inherits the inner alias's column args
             right.child_by_field_name("subscript").and_then(|inner| {
@@ -413,43 +419,48 @@ pub fn extract_classes(
         }
     }
 
-    // First pass: collect declarative bases defined in this file
+    let mut classes = Vec::new();
+    collect_class_nodes(root, &mut classes);
+
+    // First pass: collect declarative bases defined in this file, plus the
+    // `type_annotation_map` their bodies (or a module-level `registry(...)`) declare
     let mut bases = BaseRegistry::default();
-    let mut c = root.walk();
-    for node in root.named_children(&mut c) {
-        if node.kind() == "class_definition" {
-            let name = node
-                .child_by_field_name("name")
-                .map(|n| node_text(n, bytes))
-                .unwrap_or("");
-            if class_is_declarative_base(&node, bytes, &sym) {
-                bases.register(name);
+    let mut type_map = HashMap::new();
+    collect_type_annotation_map(&root, bytes, &sym, &mut type_map);
+    for node in &classes {
+        let name = node
+            .child_by_field_name("name")
+            .map(|n| node_text(n, bytes))
+            .unwrap_or("");
+        if class_is_declarative_base(node, bytes, &sym) {
+            bases.register(name);
+            if let Some(body) = node.child_by_field_name("body") {
+                collect_type_annotation_map(&body, bytes, &sym, &mut type_map);
             }
         }
     }
+    sym.type_annotation_map = type_map;
+    collect_module_constants(root, bytes, &mut sym);
 
     let mut local = LocalClasses::new();
-    let mut c = root.walk();
-    for node in root.named_children(&mut c) {
-        if let Some(n) = node
-            .child_by_field_name("name")
-            .filter(|_| node.kind() == "class_definition")
-        {
-            local.insert(node_text(n, bytes).to_string(), node);
+    for node in &classes {
+        if let Some(n) = node.child_by_field_name("name") {
+            local.insert(node_text(n, bytes).to_string(), *node);
         }
     }
 
     // Second pass: extract ORM models and the table-less classes they may inherit from
     let mut models = Vec::new();
     let mut mixins = Vec::new();
-    let mut c = root.walk();
-    for node in root.named_children(&mut c) {
-        if node.kind() == "class_definition" {
-            if let Some(model) = try_extract_model(&node, bytes, &sym, &bases, &local) {
+    let mut model_names: HashSet<String> = HashSet::new();
+    for node in &classes {
+        if let Some(model) = try_extract_model(node, bytes, &sym, &bases, &local, &model_names) {
+            // A class defined twice (`if`/`else` branches) keeps its first definition.
+            if model_names.insert(model.name.clone()) {
                 models.push(model);
-            } else if let Some(mixin) = try_extract_mixin(&node, bytes, &sym, &local) {
-                mixins.push(mixin);
             }
+        } else if let Some(mixin) = try_extract_mixin(node, bytes, &sym, &local) {
+            mixins.push(mixin);
         }
     }
     (models, mixins)
@@ -478,7 +489,12 @@ fn class_is_declarative_base(class_node: &Node, source: &[u8], sym: &SymbolTable
     false
 }
 
-fn class_is_model(class_node: &Node, source: &[u8], bases: &BaseRegistry) -> bool {
+fn class_is_model(
+    class_node: &Node,
+    source: &[u8],
+    bases: &BaseRegistry,
+    models: &HashSet<String>,
+) -> bool {
     if class_body_has_tablename(class_node, source) {
         return true;
     }
@@ -487,7 +503,9 @@ fn class_is_model(class_node: &Node, source: &[u8], bases: &BaseRegistry) -> boo
     };
     let mut c = args.walk();
     for base_node in args.named_children(&mut c) {
-        if bases.is_base(node_text(base_node, source)) {
+        // A base that is itself a model in this file makes a single-table-inheritance subclass.
+        let text = node_text(base_node, source);
+        if bases.is_base(text) || models.contains(text) {
             return true;
         }
     }
@@ -500,6 +518,17 @@ fn class_body_has_tablename(class_node: &Node, source: &[u8]) -> bool {
     };
     let mut c = body.walk();
     for outer in body.named_children(&mut c) {
+        // `@declared_attr def __tablename__(cls)`
+        if outer.kind() == "decorated_definition" {
+            let name = outer
+                .child_by_field_name("definition")
+                .and_then(|d| d.child_by_field_name("name"))
+                .map(|n| node_text(n, source));
+            if matches!(name, Some("__tablename__" | "__table__")) {
+                return true;
+            }
+            continue;
+        }
         let stmt = unwrap_expr_stmt(outer);
         if stmt.kind() == "assignment" {
             if let Some(left) = stmt.child_by_field_name("left") {
@@ -510,6 +539,126 @@ fn class_body_has_tablename(class_node: &Node, source: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Every class definition reachable without entering a function or class body: module level,
+/// `if`/`try`/`with`/loop blocks (`if TYPE_CHECKING:`), and decorated classes (`@final class X`).
+fn collect_class_nodes<'t>(node: Node<'t>, out: &mut Vec<Node<'t>>) {
+    let mut c = node.walk();
+    for child in node.named_children(&mut c) {
+        match child.kind() {
+            "class_definition" => out.push(child),
+            "decorated_definition" => {
+                if let Some(def) = child
+                    .child_by_field_name("definition")
+                    .filter(|d| d.kind() == "class_definition")
+                {
+                    out.push(def);
+                }
+            }
+            "if_statement"
+            | "elif_clause"
+            | "else_clause"
+            | "try_statement"
+            | "except_clause"
+            | "except_group_clause"
+            | "finally_clause"
+            | "with_statement"
+            | "for_statement"
+            | "while_statement"
+            | "block" => collect_class_nodes(child, out),
+            _ => {}
+        }
+    }
+}
+
+/// Reads `type_annotation_map = {...}` assignments and `registry(type_annotation_map={...})`
+/// calls among the direct statements of `container`.
+fn collect_type_annotation_map(
+    container: &Node,
+    source: &[u8],
+    sym: &SymbolTable,
+    out: &mut HashMap<String, MappedType>,
+) {
+    let mut c = container.walk();
+    for outer in container.named_children(&mut c) {
+        let stmt = unwrap_expr_stmt(outer);
+        if stmt.kind() != "assignment" {
+            continue;
+        }
+        let Some(rhs) = stmt.child_by_field_name("right") else {
+            continue;
+        };
+        let named_map = stmt
+            .child_by_field_name("left")
+            .is_some_and(|l| node_text(l, source) == "type_annotation_map");
+        if named_map && rhs.kind() == "dictionary" {
+            read_type_annotation_dict(&rhs, source, sym, out);
+        } else if rhs.kind() == "call" {
+            let Some(args) = rhs.child_by_field_name("arguments") else {
+                continue;
+            };
+            let mut ac = args.walk();
+            for arg in args.named_children(&mut ac) {
+                if arg.kind() != "keyword_argument" {
+                    continue;
+                }
+                let is_map = arg
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, source) == "type_annotation_map");
+                if let Some(val) = arg
+                    .child_by_field_name("value")
+                    .filter(|v| is_map && v.kind() == "dictionary")
+                {
+                    read_type_annotation_dict(&val, source, sym, out);
+                }
+            }
+        }
+    }
+}
+
+fn read_type_annotation_dict(
+    dict: &Node,
+    source: &[u8],
+    sym: &SymbolTable,
+    out: &mut HashMap<String, MappedType>,
+) {
+    let mut c = dict.walk();
+    for pair in dict.named_children(&mut c).filter(|n| n.kind() == "pair") {
+        let (Some(key), Some(val)) = (
+            pair.child_by_field_name("key"),
+            pair.child_by_field_name("value"),
+        ) else {
+            continue;
+        };
+        if let Some(sql) = resolve_sql_type(&val, source, sym) {
+            out.insert(node_text(key, source).trim().to_string(), sql);
+        }
+    }
+}
+
+/// Module-level `NAME = "literal"` assignments.
+fn collect_module_constants(root: Node, source: &[u8], sym: &mut SymbolTable) {
+    let mut c = root.walk();
+    for outer in root.named_children(&mut c) {
+        let stmt = unwrap_expr_stmt(outer);
+        if stmt.kind() != "assignment" {
+            continue;
+        }
+        let (Some(left), Some(right)) = (
+            stmt.child_by_field_name("left"),
+            stmt.child_by_field_name("right"),
+        ) else {
+            continue;
+        };
+        if left.kind() != "identifier" {
+            continue;
+        }
+        if let Some(value) = plain_string(&right, source) {
+            sym.string_constants
+                .insert(node_text(left, source).to_string(), value);
+        }
+    }
 }
 
 // ── Model extraction ──────────────────────────────────────────────────────────
@@ -523,6 +672,7 @@ fn try_extract_model(
     sym: &SymbolTable,
     bases: &BaseRegistry,
     local: &LocalClasses,
+    models: &HashSet<String>,
 ) -> Option<Model> {
     let name_node = class_node.child_by_field_name("name")?;
     let name = node_text(name_node, source).to_string();
@@ -530,7 +680,7 @@ fn try_extract_model(
     if class_is_declarative_base(class_node, source, sym) {
         return None;
     }
-    if !class_is_model(class_node, source, bases) {
+    if !class_is_model(class_node, source, bases, models) {
         return None;
     }
 
@@ -563,23 +713,111 @@ fn try_extract_model(
         docstring: members.docstring,
         name_range: ts_range(name_node),
         full_range: ts_range(*class_node),
-        schema: None,
+        schema: members.schema,
         declarative_root: None,
-        has_repr: false,
-        methods: Vec::new(),
-        association_proxies: Vec::new(),
+        has_repr: members.has_repr,
+        methods: members.methods,
+        association_proxies: members.association_proxies,
+    })
+}
+
+/// Base classes that mark a class as plainly not SQLAlchemy: pydantic models, enums, typed
+/// dicts, protocols, exceptions.
+const FOREIGN_BASE_NAMES: &[&str] = &[
+    "BaseModel",
+    "TypedDict",
+    "NamedTuple",
+    "Protocol",
+    "Enum",
+    "IntEnum",
+    "StrEnum",
+    "Flag",
+    "IntFlag",
+    "Exception",
+    "BaseException",
+];
+const FOREIGN_BASE_MODULES: &[&str] = &["pydantic", "enum", "typing", "typing_extensions"];
+/// Bases that say nothing about SQLAlchemy either way.
+const NEUTRAL_BASE_NAMES: &[&str] = &["object", "ABC", "Generic"];
+
+fn base_head(base: &str) -> &str {
+    base.split('[').next().unwrap_or(base).trim()
+}
+
+fn base_is_foreign(base: &str, sym: &SymbolTable) -> bool {
+    let head = base_head(base);
+    let last = head.rsplit('.').next().unwrap_or(head);
+    if FOREIGN_BASE_NAMES.contains(&last)
+        || last.ends_with("Error")
+        || last.ends_with("Exception")
+        || last.ends_with("Warning")
+    {
+        return true;
+    }
+    let canonical = sym.resolve(head);
+    let top = canonical
+        .as_deref()
+        .unwrap_or(head)
+        .split('.')
+        .next()
+        .unwrap_or("");
+    FOREIGN_BASE_MODULES.contains(&top)
+}
+
+/// True when the class (or a same-file ancestor) extends a clearly non-SQLAlchemy class.
+fn extends_foreign_class(
+    class_node: &Node,
+    source: &[u8],
+    sym: &SymbolTable,
+    local: &LocalClasses,
+    seen: &mut Vec<String>,
+) -> bool {
+    for base in extract_base_names(class_node, source) {
+        if base_is_foreign(&base, sym) {
+            return true;
+        }
+        if seen.contains(&base) {
+            continue;
+        }
+        if let Some(node) = local.get(&base) {
+            seen.push(base.clone());
+            if extends_foreign_class(node, source, sym, local, seen) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when some base is neither defined in this file nor foreign/neutral: it may be a model
+/// in another file.
+fn has_external_base(bases: &[String], local: &LocalClasses, sym: &SymbolTable) -> bool {
+    bases.iter().any(|b| {
+        !b.contains('=')
+            && !local.contains_key(b)
+            && !base_is_foreign(b, sym)
+            && !sym
+                .resolve(base_head(b))
+                .is_some_and(|c| c.starts_with("sqlalchemy"))
+            && !NEUTRAL_BASE_NAMES.contains(&base_head(b).rsplit('.').next().unwrap_or(""))
     })
 }
 
 /// A top-level class that owns no table but declares columns or relationships (or is marked
-/// `__abstract__`), with its same-file ancestors' attributes merged in.
+/// `__abstract__`), with its same-file ancestors' attributes merged in. An attribute-free class
+/// that extends a class from another file (`class Manager(Employee): pass`) is kept too: its base
+/// may be a model there, which pass 2 promotes it under (single-table inheritance).
 fn try_extract_mixin(
     class_node: &Node,
     source: &[u8],
     sym: &SymbolTable,
     local: &LocalClasses,
 ) -> Option<Mixin> {
-    let name = node_text(class_node.child_by_field_name("name")?, source).to_string();
+    let name_node = class_node.child_by_field_name("name")?;
+    let name = node_text(name_node, source).to_string();
+    if extends_foreign_class(class_node, source, sym, local, &mut vec![name.clone()]) {
+        return None;
+    }
     let mut members = extract_members(&class_node.child_by_field_name("body")?, source, sym);
     let bases = extract_base_names(class_node, source);
     inherit_members(
@@ -590,7 +828,8 @@ fn try_extract_mixin(
         &mut members,
         &mut vec![name.clone()],
     );
-    if members.columns.is_empty() && members.relationships.is_empty() && !members.is_abstract {
+    let attribute_free = members.columns.is_empty() && members.relationships.is_empty();
+    if attribute_free && !members.is_abstract && !has_external_base(&bases, local, sym) {
         return None;
     }
     Some(Mixin {
@@ -600,6 +839,9 @@ fn try_extract_mixin(
             columns: members.columns,
             relationships: members.relationships,
         },
+        is_abstract: members.is_abstract,
+        name_range: ts_range(name_node),
+        full_range: ts_range(*class_node),
     })
 }
 
@@ -608,19 +850,40 @@ fn try_extract_mixin(
 struct Members {
     table_name: Option<String>,
     table_args: Vec<TableArg>,
+    schema: Option<String>,
     columns: HashMap<String, Column>,
     relationships: HashMap<String, Relationship>,
     duplicate_columns: Vec<(String, Range)>,
     docstring: Option<String>,
     is_abstract: bool,
+    has_repr: bool,
+    methods: Vec<DecoratedMethod>,
+    association_proxies: Vec<AssociationProxy>,
 }
 
 fn extract_members(body: &Node, source: &[u8], sym: &SymbolTable) -> Members {
     let mut m = Members::default();
+    let mut mapper_args: Option<Node> = None;
     let mut first_stmt = true;
 
     let mut c = body.walk();
     for outer in body.named_children(&mut c) {
+        match outer.kind() {
+            "decorated_definition" => {
+                first_stmt = false;
+                extract_decorated(&outer, source, sym, &mut m);
+                continue;
+            }
+            "function_definition" => {
+                first_stmt = false;
+                let is_repr = outer
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, source) == "__repr__");
+                m.has_repr |= is_repr;
+                continue;
+            }
+            _ => {}
+        }
         // In tree-sitter-python 0.25, all expressions (including assignments)
         // are wrapped in expression_statement. Unwrap to get the real node.
         let stmt = unwrap_expr_stmt(outer);
@@ -638,40 +901,182 @@ fn extract_members(body: &Node, source: &[u8], sym: &SymbolTable) -> Members {
         if stmt.kind() != "assignment" {
             continue;
         }
-        if stmt.child_by_field_name("type").is_some() {
-            // Annotated assignment: column or relationship
-            if let Some(rel) = try_extract_relationship(&stmt, source, sym) {
-                m.relationships.insert(rel.name.clone(), rel);
-            } else if let Some(col) = try_extract_column(&stmt, source, sym) {
-                insert_column(&mut m, col);
+        let Some(left) = stmt.child_by_field_name("left") else {
+            continue;
+        };
+        let lhs = node_text(left, source);
+        let rhs = stmt.child_by_field_name("right");
+        let annotation = stmt.child_by_field_name("type");
+        match lhs {
+            "__tablename__" => {
+                m.table_name = rhs.and_then(|r| resolve_tablename(&r, source, sym));
             }
-        } else {
-            // Plain assignment: dunder attributes / `x = Column(...)`
-            let lhs = stmt
-                .child_by_field_name("left")
-                .map(|n| node_text(n, source))
-                .unwrap_or("");
-            let rhs = stmt.child_by_field_name("right");
-            if let Some(tn) = try_extract_tablename(&stmt, source) {
-                m.table_name = Some(tn);
-            } else if let Some(args) = try_extract_table_args(&stmt, source) {
-                m.table_args = args;
-            } else if lhs == "__abstract__" {
-                m.is_abstract = rhs.is_some_and(|r| node_text(r, source) == "True");
-            } else if lhs == "__table__" {
+            "__table_args__" => {
+                if let Some(r) = rhs {
+                    let (args, schema) = parse_table_args(&r, source, sym);
+                    m.table_args = args;
+                    m.schema = schema;
+                }
+            }
+            "__abstract__" => m.is_abstract = rhs.is_some_and(|r| node_text(r, source) == "True"),
+            "__table__" => {
                 if let Some(table) = rhs.filter(|r| r.kind() == "call") {
                     extract_imperative_table(&table, source, sym, &mut m);
                 }
-            } else if lhs == "__mapper_args__" {
-                if let Some(dict) = rhs {
-                    mark_mapper_primary_keys(&dict, source, &mut m);
+            }
+            "__mapper_args__" => mapper_args = rhs,
+            _ => {
+                if lhs.starts_with("__") || left.kind() != "identifier" {
+                    continue;
                 }
-            } else if let Some(col) = try_extract_classic_column(&stmt, source, sym) {
-                insert_column(&mut m, col);
+                // `x: ClassVar[int] = 0` is plain class state, never a column
+                if annotation.is_some_and(|a| is_classvar(node_text(a, source))) {
+                    continue;
+                }
+                if let Some(proxy) = try_extract_association_proxy(&stmt, lhs, left, source, sym) {
+                    m.association_proxies.push(proxy);
+                    continue;
+                }
+                insert_member(
+                    lhs,
+                    ts_range(left),
+                    ts_range(stmt),
+                    annotation,
+                    rhs,
+                    source,
+                    sym,
+                    &mut m,
+                );
             }
         }
     }
+    // `__mapper_args__` may precede the columns it names, so it applies after the walk. Columns
+    // inherited from a base in another file are linked in pass 2 and are not marked here.
+    if let Some(dict) = mapper_args {
+        mark_mapper_primary_keys(&dict, source, &mut m);
+    }
     m
+}
+
+/// `x = association_proxy("rel", "attr")`, also `sa.ext.associationproxy.association_proxy`.
+fn try_extract_association_proxy(
+    stmt: &Node,
+    name: &str,
+    name_node: Node,
+    source: &[u8],
+    sym: &SymbolTable,
+) -> Option<AssociationProxy> {
+    let rhs = stmt
+        .child_by_field_name("right")
+        .filter(|r| r.kind() == "call")?;
+    let func = node_text(rhs.child_by_field_name("function")?, source);
+    let is_proxy = match sym.resolve(func) {
+        Some(canonical) => canonical == "sqlalchemy.ext.associationproxy.association_proxy",
+        None => func.rsplit('.').next() == Some("association_proxy"),
+    };
+    if !is_proxy {
+        return None;
+    }
+    let args = rhs.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    let mut positional = args
+        .named_children(&mut c)
+        .filter(|a| a.kind() != "keyword_argument")
+        .map(|a| plain_string(&a, source));
+    let relationship = positional.next()??;
+    let attribute = positional.next()??;
+    Some(AssociationProxy {
+        name: name.to_string(),
+        relationship,
+        attribute,
+        name_range: ts_range(name_node),
+        full_range: ts_range(*stmt),
+    })
+}
+
+/// A decorated method in the class body: recorded in `methods`; a `@declared_attr` one that
+/// returns `mapped_column(...)`/`relationship(...)`/`Column(...)` declares that attribute.
+fn extract_decorated(outer: &Node, source: &[u8], sym: &SymbolTable, m: &mut Members) {
+    let Some(def) = outer
+        .child_by_field_name("definition")
+        .filter(|d| d.kind() == "function_definition")
+    else {
+        return;
+    };
+    let Some(name_node) = def.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_node, source);
+    let mut cursor = outer.walk();
+    let decorators: Vec<String> = outer
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() == "decorator")
+        .map(|n| {
+            node_text(n, source)
+                .trim_start_matches('@')
+                .trim()
+                .to_string()
+        })
+        .collect();
+    m.has_repr |= name == "__repr__";
+    m.methods.push(DecoratedMethod {
+        name: name.to_string(),
+        decorators: decorators.clone(),
+        name_range: ts_range(name_node),
+        full_range: ts_range(*outer),
+    });
+    if !decorators.iter().any(|d| is_declared_attr(d, sym)) {
+        return;
+    }
+    let Some(body) = def.child_by_field_name("body") else {
+        return;
+    };
+    let mut bc = body.walk();
+    let Some(value) = body
+        .named_children(&mut bc)
+        .filter(|s| s.kind() == "return_statement")
+        .last()
+        .and_then(|r| r.named_child(0))
+    else {
+        return;
+    };
+    if name == "__tablename__" {
+        m.table_name = resolve_tablename(&value, source, sym);
+        return;
+    }
+    if name.starts_with("__") {
+        return;
+    }
+    insert_member(
+        name,
+        ts_range(name_node),
+        ts_range(*outer),
+        def.child_by_field_name("return_type"),
+        Some(value),
+        source,
+        sym,
+        m,
+    );
+}
+
+fn is_declared_attr(decorator: &str, sym: &SymbolTable) -> bool {
+    let head = decorator.split('(').next().unwrap_or(decorator).trim();
+    head.split('.').any(|s| s == "declared_attr")
+        || sym
+            .resolve(head)
+            .is_some_and(|c| c.split('.').any(|s| s == "declared_attr"))
+}
+
+/// `ClassVar[int]`, `typing.ClassVar[...]`, bare `ClassVar`.
+fn is_classvar(annotation: &str) -> bool {
+    let head = annotation
+        .trim()
+        .trim_matches(|c: char| c == '"' || c == '\'')
+        .split('[')
+        .next()
+        .unwrap_or("")
+        .trim();
+    head.rsplit('.').next() == Some("ClassVar")
 }
 
 fn insert_column(m: &mut Members, col: Column) {
@@ -688,7 +1093,7 @@ fn extract_imperative_table(call: &Node, source: &[u8], sym: &SymbolTable, m: &m
     let mut c = args.walk();
     for (i, arg) in args.named_children(&mut c).enumerate() {
         if i == 0 && arg.kind() == "string" {
-            m.table_name = Some(strip_string_quotes(node_text(arg, source)).to_string());
+            m.table_name = plain_string(&arg, source);
         }
         if arg.kind() != "call" {
             continue;
@@ -705,20 +1110,25 @@ fn extract_imperative_table(call: &Node, source: &[u8], sym: &SymbolTable, m: &m
         let Some(name_node) = col_args.named_child(0).filter(|n| n.kind() == "string") else {
             continue;
         };
-        let (args, foreign_key) = parse_mapped_column_args(&col_args, source, sym);
+        let Some(name) = plain_string(&name_node, source) else {
+            continue;
+        };
+        let parsed = parse_column_call(&col_args, source, sym);
+        let mut args = parsed.args;
+        resolve_nullable(&mut args, None);
         insert_column(
             m,
             Column {
-                name: strip_string_quotes(node_text(name_node, source)).to_string(),
+                name,
                 key: None,
                 mapped_type: MappedType::Unknown("Column".to_string()),
                 args,
-                foreign_key,
-                doc: None,
+                foreign_key: parsed.foreign_key,
+                doc: parsed.doc,
                 name_range: ts_range(name_node),
                 full_range: ts_range(arg),
-                sql_type: None,
-                comment: None,
+                sql_type: parsed.sql_type,
+                comment: parsed.comment,
                 annotated: false,
                 origin: None,
             },
@@ -735,8 +1145,8 @@ fn mark_mapper_primary_keys(dict: &Node, source: &[u8], m: &mut Members) {
     for pair in dict.named_children(&mut c).filter(|n| n.kind() == "pair") {
         let key = pair
             .child_by_field_name("key")
-            .map(|n| node_text(n, source));
-        if key.map(strip_string_quotes) != Some("primary_key") {
+            .and_then(|n| plain_string(&n, source));
+        if key.as_deref() != Some("primary_key") {
             continue;
         }
         let Some(list) = pair.child_by_field_name("value") else {
@@ -744,9 +1154,19 @@ fn mark_mapper_primary_keys(dict: &Node, source: &[u8], m: &mut Members) {
         };
         let mut lc = list.walk();
         for item in list.named_children(&mut lc) {
-            let col = strip_string_quotes(node_text(item, source));
-            if let Some(col) = m.columns.get_mut(col) {
+            let Some(col) = plain_string(&item, source) else {
+                continue;
+            };
+            let found = if m.columns.contains_key(&col) {
+                m.columns.get_mut(&col)
+            } else {
+                m.columns.values_mut().find(|c| c.db_name() == col)
+            };
+            if let Some(col) = found {
                 col.args.primary_key = true;
+                if !col.args.explicit_nullable_true {
+                    col.args.nullable = false;
+                }
             }
         }
     }
@@ -826,182 +1246,280 @@ fn extract_docstring(stmt: &Node, source: &[u8]) -> Option<String> {
 }
 
 fn strip_string_quotes(s: &str) -> &str {
-    for delim in &["\"\"\"", "'''"] {
-        if s.starts_with(delim) && s.ends_with(delim) {
-            return s[delim.len()..s.len() - delim.len()].trim();
+    for delim in ["\"\"\"", "'''"] {
+        if let Some(inner) = s
+            .strip_prefix(delim)
+            .and_then(|rest| rest.strip_suffix(delim))
+        {
+            return inner.trim();
         }
     }
     s.trim_matches('"').trim_matches('\'')
 }
 
+/// The value of a plain (non-interpolated) string literal node; `None` for f-strings,
+/// implicit concatenations and every other node kind.
+fn plain_string(node: &Node, source: &[u8]) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let mut c = node.walk();
+    if node
+        .named_children(&mut c)
+        .any(|n| n.kind() == "interpolation")
+    {
+        return None;
+    }
+    let raw = node_text(*node, source).trim_start_matches(|c: char| "rRbBuUfF".contains(c));
+    Some(strip_string_quotes(raw).to_string())
+}
+
 // ── __tablename__ and __table_args__ ─────────────────────────────────────────
 
-fn try_extract_tablename(assign: &Node, source: &[u8]) -> Option<String> {
-    let lhs = assign.child_by_field_name("left")?;
-    if node_text(lhs, source) != "__tablename__" {
-        return None;
+/// A string literal, or a module-level `NAME = "literal"` constant of this file; anything else
+/// (an expression, an imported constant) is an unknown table name.
+fn resolve_tablename(rhs: &Node, source: &[u8], sym: &SymbolTable) -> Option<String> {
+    match rhs.kind() {
+        "string" => plain_string(rhs, source),
+        "identifier" => sym.string_constants.get(node_text(*rhs, source)).cloned(),
+        _ => None,
     }
-    let rhs = assign.child_by_field_name("right")?;
-    Some(strip_string_quotes(node_text(rhs, source)).to_string())
 }
 
-fn try_extract_table_args(assign: &Node, source: &[u8]) -> Option<Vec<TableArg>> {
-    let lhs = assign.child_by_field_name("left")?;
-    if node_text(lhs, source) != "__table_args__" {
-        return None;
-    }
-    let rhs = assign.child_by_field_name("right")?;
-    Some(parse_table_args(&rhs, source))
-}
-
-fn parse_table_args(node: &Node, source: &[u8]) -> Vec<TableArg> {
+/// The constraints of a `__table_args__` value and its `{"schema": "x"}` dict, if any.
+fn parse_table_args(
+    node: &Node,
+    source: &[u8],
+    sym: &SymbolTable,
+) -> (Vec<TableArg>, Option<String>) {
     let mut args = Vec::new();
+    let mut schema = None;
+    collect_table_arg(node, source, sym, &mut args, &mut schema);
+    (args, schema)
+}
+
+fn collect_table_arg(
+    node: &Node,
+    source: &[u8],
+    sym: &SymbolTable,
+    args: &mut Vec<TableArg>,
+    schema: &mut Option<String>,
+) {
     match node.kind() {
-        "tuple" => {
+        "tuple" | "list" => {
             let mut c = node.walk();
             for item in node.named_children(&mut c) {
-                if item.kind() == "call" {
-                    if let Some(arg) = parse_constraint_call(&item, source) {
-                        args.push(arg);
+                collect_table_arg(&item, source, sym, args, schema);
+            }
+        }
+        "parenthesized_expression" => {
+            if let Some(inner) = node.named_child(0) {
+                collect_table_arg(&inner, source, sym, args, schema);
+            }
+        }
+        "call" => {
+            if let Some(arg) = parse_constraint_call(node, source, sym) {
+                args.push(arg);
+            }
+        }
+        "dictionary" => {
+            let mut c = node.walk();
+            for pair in node.named_children(&mut c).filter(|n| n.kind() == "pair") {
+                let key = pair
+                    .child_by_field_name("key")
+                    .and_then(|k| plain_string(&k, source));
+                if key.as_deref() == Some("schema") {
+                    if let Some(value) = pair
+                        .child_by_field_name("value")
+                        .and_then(|v| plain_string(&v, source))
+                    {
+                        *schema = Some(value);
                     }
                 }
             }
         }
-        "call" => {
-            if let Some(arg) = parse_constraint_call(node, source) {
-                args.push(arg);
-            }
-        }
         _ => {}
     }
-    args
 }
 
-fn parse_constraint_call(call: &Node, source: &[u8]) -> Option<TableArg> {
-    let func = call.child_by_field_name("function")?;
-    let kind = node_text(func, source);
-    if !matches!(
-        kind,
-        "UniqueConstraint" | "Index" | "PrimaryKeyConstraint" | "CheckConstraint"
-    ) {
-        return None;
+const CONSTRAINT_KINDS: &[&str] = &[
+    "UniqueConstraint",
+    "Index",
+    "PrimaryKeyConstraint",
+    "CheckConstraint",
+    "ForeignKeyConstraint",
+];
+
+/// The bare constraint class a callee names: resolved through the symbol table (`sa.Index`,
+/// `from sqlalchemy import Index as Ix`); an unresolved name falls back to its last segment.
+fn constraint_kind(callee: &str, sym: &SymbolTable) -> Option<&'static str> {
+    let name = match sym.resolve(callee) {
+        Some(canonical) => {
+            if !canonical.starts_with("sqlalchemy") {
+                return None;
+            }
+            canonical.rsplit('.').next().unwrap_or("").to_string()
+        }
+        None => callee.rsplit('.').next().unwrap_or(callee).to_string(),
+    };
+    CONSTRAINT_KINDS.iter().copied().find(|k| *k == name)
+}
+
+/// Plain strings (with ranges) of a list/tuple literal.
+fn string_list(node: &Node, source: &[u8]) -> Vec<(String, Range)> {
+    if !matches!(node.kind(), "list" | "tuple") {
+        return Vec::new();
     }
-    let full_range = ts_range(*call);
+    let mut c = node.walk();
+    let items: Vec<(String, Range)> = node
+        .named_children(&mut c)
+        .filter_map(|n| plain_string(&n, source).map(|s| (s, ts_range(n))))
+        .collect();
+    items
+}
+
+fn parse_constraint_call(call: &Node, source: &[u8], sym: &SymbolTable) -> Option<TableArg> {
+    let func = call.child_by_field_name("function")?;
+    let kind = constraint_kind(node_text(func, source), sym)?;
     let args_node = call.child_by_field_name("arguments")?;
-    let mut column_names = Vec::new();
-    let mut column_ranges = Vec::new();
-    let mut name: Option<String> = None;
+    let mut t = TableArg {
+        kind: kind.to_string(),
+        columns: Vec::new(),
+        column_ranges: Vec::new(),
+        full_range: ts_range(*call),
+        name: None,
+        name_range: None,
+        referred_columns: Vec::new(),
+    };
+    let mut positional = 0usize;
     let mut c = args_node.walk();
     for arg in args_node.named_children(&mut c) {
-        if arg.kind() == "string" {
-            let col = strip_string_quotes(node_text(arg, source)).to_string();
-            column_ranges.push(ts_range(arg));
-            column_names.push(col);
-        } else if arg.kind() == "keyword_argument" {
+        if arg.kind() == "keyword_argument" {
             let key = arg
                 .child_by_field_name("name")
                 .map(|n| node_text(n, source))
                 .unwrap_or("");
-            if key == "name" {
-                let val = arg
-                    .child_by_field_name("value")
-                    .map(|n| node_text(n, source))
-                    .unwrap_or("");
-                name = Some(strip_string_quotes(val).to_string());
+            let Some(val) = arg.child_by_field_name("value") else {
+                continue;
+            };
+            match key {
+                "name" => {
+                    if let Some(n) = plain_string(&val, source) {
+                        t.name = Some(n);
+                        t.name_range = Some(ts_range(val));
+                    }
+                }
+                "columns" if kind == "ForeignKeyConstraint" => {
+                    for (col, range) in string_list(&val, source) {
+                        t.columns.push(col);
+                        t.column_ranges.push(range);
+                    }
+                }
+                "refcolumns" if kind == "ForeignKeyConstraint" => {
+                    t.referred_columns
+                        .extend(string_list(&val, source).into_iter().map(|(s, _)| s));
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match kind {
+            // `Index("name", "col", ...)`: the first positional string is the index name
+            "Index" => {
+                if let Some(s) = plain_string(&arg, source) {
+                    if positional == 0 {
+                        t.name = Some(s);
+                        t.name_range = Some(ts_range(arg));
+                    } else {
+                        t.columns.push(s);
+                        t.column_ranges.push(ts_range(arg));
+                    }
+                }
+            }
+            // `CheckConstraint("expr", name=...)`: the expression is not a column list
+            "CheckConstraint" => {}
+            "ForeignKeyConstraint" => match positional {
+                0 => {
+                    for (col, range) in string_list(&arg, source) {
+                        t.columns.push(col);
+                        t.column_ranges.push(range);
+                    }
+                }
+                1 => {
+                    t.referred_columns
+                        .extend(string_list(&arg, source).into_iter().map(|(s, _)| s));
+                }
+                _ => {}
+            },
+            _ => {
+                if let Some(s) = plain_string(&arg, source) {
+                    t.columns.push(s);
+                    t.column_ranges.push(ts_range(arg));
+                }
             }
         }
+        positional += 1;
     }
-    Some(TableArg {
-        kind: kind.to_string(),
-        columns: column_names,
-        column_ranges,
-        full_range,
-        name,
-        name_range: None,
-        referred_columns: Vec::new(),
-    })
+    Some(t)
 }
 
 // ── Relationship extraction ───────────────────────────────────────────────────
 
-fn try_extract_relationship(
-    assign: &Node,
+fn build_relationship(
+    name: &str,
+    name_range: Range,
+    full_range: Range,
+    annotation: Option<&str>,
+    call: &Node,
     source: &[u8],
     sym: &SymbolTable,
 ) -> Option<Relationship> {
-    let name_node = assign.child_by_field_name("left")?;
-    let name = node_text(name_node, source).to_string();
-    let name_range = ts_range(name_node);
-
-    let rhs = assign.child_by_field_name("right")?;
-    if rhs.kind() != "call" {
-        return None;
-    }
-    let func = rhs.child_by_field_name("function")?;
-    let func_name = node_text(func, source);
-
-    if !sym.is_relationship(func_name) && func_name != "relationship" {
-        return None;
-    }
-
-    let annotation = assign.child_by_field_name("type")?;
-    let ann_text = node_text(annotation, source);
-    let mapped_type = match parse_mapped_type(ann_text, sym) {
-        MappedType::Unknown(t) => keyed_collection_value(&t)
-            .map(|v| MappedType::List(v.to_string()))
-            .unwrap_or(MappedType::Unknown(t)),
-        other => other,
+    let mapped_type = match annotation {
+        Some(text) => match parse_mapped_type(text, sym) {
+            MappedType::Unknown(t) => keyed_collection_value(&t)
+                .map(|v| MappedType::List(v.to_string()))
+                .unwrap_or(MappedType::Unknown(t)),
+            other => other,
+        },
+        None => MappedType::Unknown(String::new()),
     };
-    let is_list = matches!(&mapped_type, MappedType::List(_));
+    let args_node = call.child_by_field_name("arguments")?;
+    let rel = parse_relationship_args(&args_node, source);
+    // Without an annotation (`x = relationship(...)`, `@declared_attr`) only an explicit
+    // `uselist=True` says it is a collection.
+    let is_list = matches!(&mapped_type, MappedType::List(_))
+        || (annotation.is_none() && rel.uselist == Some(true));
 
-    let args_node = rhs.child_by_field_name("arguments")?;
-    let RelArgs {
-        target,
-        explicit_target,
-        target_range,
-        back_populates,
-        back_populates_range,
-        lazy,
-        uselist,
-        secondary,
-        cascade,
-        cascade_range,
-        backref,
-        remote_side,
-        has_foreign_keys,
-        string_fk_refs,
-        viewonly,
-    } = parse_relationship_args(&args_node, source);
-
-    let annotation_target = extract_model_from_mapped_type(&mapped_type);
-    let target_model = target
+    let annotation_target = annotation.and_then(|_| extract_model_from_mapped_type(&mapped_type));
+    let target_model = rel
+        .target
         .or_else(|| annotation_target.clone())
         .unwrap_or_default();
 
     Some(Relationship {
-        name,
+        name: name.to_string(),
         target_model,
-        explicit_target,
+        explicit_target: rel.explicit_target,
         annotation_target,
-        back_populates,
-        lazy,
-        uselist,
-        secondary,
-        cascade,
+        back_populates: rel.back_populates,
+        lazy: rel.lazy,
+        uselist: rel.uselist,
+        secondary: rel.secondary,
+        cascade: rel.cascade,
         is_list,
-        backref,
-        remote_side,
-        has_foreign_keys,
-        string_fk_refs,
-        viewonly,
+        backref: rel.backref,
+        remote_side: rel.remote_side,
+        has_foreign_keys: rel.has_foreign_keys,
+        string_fk_refs: rel.string_fk_refs,
+        viewonly: rel.viewonly,
         name_range,
-        full_range: ts_range(*assign),
-        target_range,
-        back_populates_range,
-        cascade_range,
-        primaryjoin: None,
-        secondaryjoin: None,
-        order_by: None,
+        full_range,
+        target_range: rel.target_range,
+        back_populates_range: rel.back_populates_range,
+        cascade_range: rel.cascade_range,
+        primaryjoin: rel.primaryjoin,
+        secondaryjoin: rel.secondaryjoin,
+        order_by: rel.order_by,
         origin: None,
     })
 }
@@ -1040,6 +1558,9 @@ struct RelArgs {
     has_foreign_keys: bool,
     string_fk_refs: Vec<StringFkRef>,
     viewonly: Option<bool>,
+    primaryjoin: Option<String>,
+    secondaryjoin: Option<String>,
+    order_by: Option<String>,
 }
 
 fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
@@ -1057,6 +1578,9 @@ fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
     let mut has_foreign_keys = false;
     let mut string_fk_refs: Vec<StringFkRef> = vec![];
     let mut viewonly: Option<bool> = None;
+    let mut primaryjoin: Option<String> = None;
+    let mut secondaryjoin: Option<String> = None;
+    let mut order_by: Option<String> = None;
     let mut positional = 0usize;
 
     let mut c = args.walk();
@@ -1083,6 +1607,9 @@ fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
                     }
                     "backref" => backref = Some(strip_string_quotes(val).to_string()),
                     "remote_side" => remote_side = true,
+                    "primaryjoin" => primaryjoin = Some(val.to_string()),
+                    "secondaryjoin" => secondaryjoin = Some(val.to_string()),
+                    "order_by" => order_by = Some(val.to_string()),
                     "foreign_keys" => {
                         has_foreign_keys = true;
                         if let Some(vn) = val_node {
@@ -1112,6 +1639,12 @@ fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
         }
     }
 
+    // `primaryjoin="... remote(...) ..."` also marks the remote side
+    remote_side = remote_side
+        || primaryjoin
+            .as_deref()
+            .is_some_and(|p| p.contains("remote("));
+
     let explicit_target = target.clone();
     RelArgs {
         target,
@@ -1129,6 +1662,9 @@ fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
         has_foreign_keys,
         string_fk_refs,
         viewonly,
+        primaryjoin,
+        secondaryjoin,
+        order_by,
     }
 }
 
@@ -1196,114 +1732,217 @@ fn parse_string_fk_refs(val_node: Node, source: &[u8]) -> Vec<StringFkRef> {
 
 // ── Column extraction ─────────────────────────────────────────────────────────
 
-/// SQLAlchemy 1.x style: `x = Column(...)` with no `Mapped[]` annotation.
-fn try_extract_classic_column(assign: &Node, source: &[u8], sym: &SymbolTable) -> Option<Column> {
-    let name_node = assign.child_by_field_name("left")?;
-    let name = node_text(name_node, source);
-    if name_node.kind() != "identifier" || name.starts_with("__") {
-        return None;
-    }
-    let rhs = assign
-        .child_by_field_name("right")
-        .filter(|r| r.kind() == "call")?;
-    let func_name = node_text(rhs.child_by_field_name("function")?, source);
-    if !sym.is_column(func_name) {
-        return None;
-    }
-    let (args, foreign_key) = rhs
-        .child_by_field_name("arguments")
-        .map(|a| parse_mapped_column_args(&a, source, sym))
-        .unwrap_or_default();
-    Some(Column {
-        name: name.to_string(),
-        key: None,
-        mapped_type: MappedType::Unknown("Column".to_string()),
-        args,
-        foreign_key,
-        doc: None,
-        name_range: ts_range(name_node),
-        full_range: ts_range(*assign),
-        sql_type: None,
-        comment: None,
-        annotated: false,
-        origin: None,
-    })
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallKind {
+    MappedColumn,
+    Column,
+    ColumnProperty,
+    Relationship,
 }
 
-fn try_extract_column(assign: &Node, source: &[u8], sym: &SymbolTable) -> Option<Column> {
-    let name_node = assign.child_by_field_name("left")?;
-    let name = node_text(name_node, source);
+/// Classifies a callee by what it is bound to. An unresolved bare `mapped_column` /
+/// `relationship` is accepted as written; an unresolved bare `Column` only when `lenient`
+/// (the attribute is already known to be a column by its `Mapped[...]` annotation).
+fn call_kind(func: &str, sym: &SymbolTable, lenient: bool) -> Option<CallKind> {
+    match sym.resolve(func).as_deref() {
+        Some("sqlalchemy.orm.mapped_column" | "sqlalchemy.mapped_column") => {
+            Some(CallKind::MappedColumn)
+        }
+        Some("sqlalchemy.Column" | "sqlalchemy.schema.Column" | "sqlalchemy.sql.schema.Column") => {
+            Some(CallKind::Column)
+        }
+        Some("sqlalchemy.orm.column_property" | "sqlalchemy.column_property") => {
+            Some(CallKind::ColumnProperty)
+        }
+        Some(
+            "sqlalchemy.orm.relationship" | "sqlalchemy.orm.relation" | "sqlalchemy.relationship",
+        ) => Some(CallKind::Relationship),
+        Some(_) => None,
+        None => match func {
+            "mapped_column" => Some(CallKind::MappedColumn),
+            "relationship" => Some(CallKind::Relationship),
+            "Column" if lenient => Some(CallKind::Column),
+            _ => None,
+        },
+    }
+}
+
+/// Classifies one class-body attribute (or `@declared_attr` return) as a relationship or a
+/// column and records it. Only a `Mapped[...]`-family annotation, or a value that is a
+/// `mapped_column`/`Column`/`column_property`/`relationship` call, declares anything; plain
+/// annotations (`x: int`) do not.
+#[allow(clippy::too_many_arguments)]
+fn insert_member(
+    name: &str,
+    name_range: Range,
+    full_range: Range,
+    annotation: Option<Node>,
+    value: Option<Node>,
+    source: &[u8],
+    sym: &SymbolTable,
+    m: &mut Members,
+) {
+    if let Some(call) = value.filter(|v| v.kind() == "call") {
+        let func = call
+            .child_by_field_name("function")
+            .map(|f| node_text(f, source))
+            .unwrap_or("");
+        if call_kind(func, sym, true) == Some(CallKind::Relationship) {
+            let ann = annotation.map(|a| node_text(a, source));
+            if let Some(rel) =
+                build_relationship(name, name_range, full_range, ann, &call, source, sym)
+            {
+                m.relationships.insert(rel.name.clone(), rel);
+            }
+            return;
+        }
+    }
+    if let Some(col) = build_column(name, name_range, full_range, annotation, value, source, sym) {
+        insert_column(m, col);
+    }
+}
+
+fn build_column(
+    name: &str,
+    name_range: Range,
+    full_range: Range,
+    annotation: Option<Node>,
+    value: Option<Node>,
+    source: &[u8],
+    sym: &SymbolTable,
+) -> Option<Column> {
     if name.starts_with("__") {
         return None;
     }
-    let name_range = ts_range(name_node);
-    let full_range = ts_range(*assign);
+    let ann_text = annotation.map(|a| node_text(a, source));
+    let mapped_inner = ann_text.and_then(|t| mapped_family(t, sym)).map(|(_, i)| i);
+    let annotated = mapped_inner.is_some();
 
-    let annotation = assign.child_by_field_name("type")?;
-    let ann_text = node_text(annotation, source);
-    let mapped_type = parse_mapped_type(ann_text, sym);
+    let call = value.filter(|v| v.kind() == "call");
+    let kind = call
+        .and_then(|c| c.child_by_field_name("function"))
+        .and_then(|f| call_kind(node_text(f, source), sym, annotated));
+    let column_call = matches!(
+        kind,
+        Some(CallKind::MappedColumn | CallKind::Column | CallKind::ColumnProperty)
+    );
+    if !annotated && !column_call {
+        return None;
+    }
+    let mapped_type = match ann_text {
+        Some(t) => parse_mapped_type(t, sym),
+        None => MappedType::Unknown("Column".to_string()),
+    };
+    // The text an `Annotated[...]` alias would be registered under
+    let alias_key = ann_text.map(|t| mapped_inner.unwrap_or(t).trim());
 
-    let (mut args, fk) = match assign.child_by_field_name("right") {
-        Some(rhs) if rhs.kind() == "call" => {
-            let func_name = rhs
-                .child_by_field_name("function")
-                .map(|n| node_text(n, source))
-                .unwrap_or("");
-            if sym.is_mapped_column(func_name) || func_name == "mapped_column" {
-                let (rhs_args, fk) = rhs
-                    .child_by_field_name("arguments")
-                    .map(|a| parse_mapped_column_args(&a, source, sym))
-                    .unwrap_or_default();
-                // SQLAlchemy merges `Mapped[Alias] = mapped_column(...)` with the alias's own
-                // `mapped_column(...)`; the RHS wins where it sets a value.
-                match sym
-                    .annotated_column_args
-                    .get(strip_mapped_wrapper(ann_text).trim())
-                {
-                    Some(alias_args) => (rhs_args.over(alias_args), fk),
-                    None => (rhs_args, fk),
-                }
-            } else {
-                (ColumnArgs::default(), None)
+    let mut parsed = match (call, kind) {
+        (Some(c), Some(CallKind::MappedColumn | CallKind::Column)) => {
+            let mut p = c
+                .child_by_field_name("arguments")
+                .map(|a| parse_column_call(&a, source, sym))
+                .unwrap_or_default();
+            // SQLAlchemy merges `Mapped[Alias] = mapped_column(...)` with the alias's own
+            // `mapped_column(...)`; the RHS wins where it sets a value.
+            if let Some(alias_args) = alias_key.and_then(|k| sym.annotated_column_args.get(k)) {
+                p.args = p.args.over(alias_args);
             }
+            p
         }
+        (Some(_), _) => ColumnCall::default(),
         _ => {
             // No RHS or non-call RHS: look for mapped_column metadata in the annotation itself
-            // (handles `id: Mapped[Annotated[T, mapped_column(...)]]` inline)
-            // or fall back to the type-alias table (handles `id: Mapped[UUIDPk]` where
-            // `UUIDPk = Annotated[T, mapped_column(...)]` is a module-level alias).
-            if let Some(mc_args) = find_mapped_column_call_in_subtree(annotation, source, sym) {
-                parse_mapped_column_args(&mc_args, source, sym)
-            } else {
-                let inner = strip_mapped_wrapper(ann_text).trim();
-                let mut alias_args = sym
-                    .annotated_column_args
-                    .get(inner)
-                    .cloned()
-                    .unwrap_or_default();
-                alias_args.unresolved_alias = !sym.annotated_column_args.contains_key(inner)
-                    && is_imported_alias_candidate(inner, sym);
-                (alias_args, None)
+            // (`id: Mapped[Annotated[T, mapped_column(...)]]` inline) or fall back to the
+            // type-alias table (`id: Mapped[UUIDPk]`, `UUIDPk = Annotated[T, mapped_column(...)]`).
+            match annotation.and_then(|a| find_mapped_column_call_in_subtree(a, source, sym)) {
+                Some(mc_args) => parse_column_call(&mc_args, source, sym),
+                None => {
+                    let inner = alias_key.unwrap_or("");
+                    let mut args = sym
+                        .annotated_column_args
+                        .get(inner)
+                        .cloned()
+                        .unwrap_or_default();
+                    args.unresolved_alias = !sym.annotated_column_args.contains_key(inner)
+                        && is_imported_alias_candidate(inner, sym);
+                    ColumnCall {
+                        args,
+                        ..ColumnCall::default()
+                    }
+                }
             }
         }
     };
 
-    args.nullable = infer_nullable(&mapped_type, args.nullable);
+    let optional = annotated.then_some(matches!(mapped_type, MappedType::Optional(_)));
+    resolve_nullable(&mut parsed.args, optional);
+
+    // `type_annotation_map`: an annotated column with no explicit SQL type gets the one its
+    // Python type maps to.
+    if parsed.sql_type.is_none() && annotated {
+        if let Some(inner) = mapped_inner {
+            parsed.sql_type = sym
+                .type_annotation_map
+                .get(annotation_type_key(inner, sym))
+                .cloned();
+        }
+    }
 
     Some(Column {
         name: name.to_string(),
-        key: None,
+        key: parsed.key.filter(|k| k != name),
         mapped_type,
-        args,
-        foreign_key: fk,
-        doc: None,
+        args: parsed.args,
+        foreign_key: parsed.foreign_key,
+        doc: parsed.doc,
         name_range,
         full_range,
-        sql_type: None,
-        comment: None,
-        annotated: false,
+        sql_type: parsed.sql_type,
+        comment: parsed.comment,
+        annotated,
         origin: None,
     })
+}
+
+/// Nullability: an explicit `nullable=` always wins; otherwise a primary key is not nullable;
+/// otherwise an annotated column is nullable exactly when its annotation is Optional (any
+/// type), and an unannotated column keeps SQLAlchemy's default (nullable). `explicit_nullable_*`
+/// keep meaning "written in source". A bare alias we cannot see keeps the default.
+fn resolve_nullable(args: &mut ColumnArgs, annotation_optional: Option<bool>) {
+    args.nullable = if args.explicit_nullable_true {
+        true
+    } else if args.explicit_nullable_false || args.primary_key {
+        false
+    } else if args.unresolved_alias {
+        args.nullable
+    } else {
+        annotation_optional.unwrap_or(true)
+    };
+}
+
+/// The Python type `type_annotation_map` is keyed by: the annotation without `Optional[...]`,
+/// `| None`, `Annotated[...]` or quotes.
+fn annotation_type_key<'a>(annotation: &'a str, sym: &SymbolTable) -> &'a str {
+    let mut s = annotation.trim();
+    loop {
+        if let Some(inner) = strip_generic_wrapper(s, &["Optional", "Opt"]) {
+            s = inner.trim();
+            continue;
+        }
+        if let Some(inner) = strip_annotated(s, sym) {
+            s = inner.trim();
+            continue;
+        }
+        let parts = split_top_level(s, '|');
+        if parts.len() == 2 && parts.iter().any(|p| p.trim() == "None") {
+            if let Some(&other) = parts.iter().find(|p| p.trim() != "None") {
+                s = other.trim();
+                continue;
+            }
+        }
+        break;
+    }
+    strip_quotes(s)
 }
 
 /// Stdlib modules whose imported names are plain column types, never `Annotated` aliases.
@@ -1329,13 +1968,22 @@ fn is_imported_alias_candidate(annotation: &str, sym: &SymbolTable) -> bool {
     })
 }
 
-fn parse_mapped_column_args(
-    args: &Node,
-    source: &[u8],
-    sym: &SymbolTable,
-) -> (ColumnArgs, Option<ForeignKeyRef>) {
-    let mut ca = ColumnArgs::default();
-    let mut fk: Option<ForeignKeyRef> = None;
+/// What one `mapped_column(...)` / `Column(...)` call states.
+#[derive(Default)]
+struct ColumnCall {
+    args: ColumnArgs,
+    foreign_key: Option<ForeignKeyRef>,
+    /// The database column name: first positional string, or `name=`.
+    key: Option<String>,
+    doc: Option<String>,
+    comment: Option<String>,
+    sql_type: Option<MappedType>,
+}
+
+fn parse_column_call(args: &Node, source: &[u8], sym: &SymbolTable) -> ColumnCall {
+    let mut cc = ColumnCall::default();
+    let mut keyword_name: Option<String> = None;
+    let mut positional = 0usize;
 
     let mut c = args.walk();
     for arg in args.named_children(&mut c) {
@@ -1345,24 +1993,28 @@ fn parse_mapped_column_args(
                     .child_by_field_name("name")
                     .map(|n| node_text(n, source))
                     .unwrap_or("");
-                let val = arg
-                    .child_by_field_name("value")
-                    .map(|n| node_text(n, source))
-                    .unwrap_or("");
+                let val_node = arg.child_by_field_name("value");
+                let val = val_node.map(|n| node_text(n, source)).unwrap_or("");
                 match key {
-                    "primary_key" => ca.primary_key = val == "True",
+                    "primary_key" => cc.args.primary_key = val == "True",
                     "nullable" => {
-                        ca.nullable = val == "True";
+                        cc.args.nullable = val == "True";
                         match val {
-                            "False" => ca.explicit_nullable_false = true,
-                            "True" => ca.explicit_nullable_true = true,
+                            "False" => cc.args.explicit_nullable_false = true,
+                            "True" => cc.args.explicit_nullable_true = true,
                             _ => {}
                         }
                     }
-                    "unique" => ca.unique = val == "True",
-                    "index" => ca.index = val == "True",
-                    "default" => ca.default = Some(val.to_string()),
-                    "server_default" => ca.server_default = Some(val.to_string()),
+                    "unique" => cc.args.unique = val == "True",
+                    "index" => cc.args.index = val == "True",
+                    "default" => cc.args.default = Some(val.to_string()),
+                    "server_default" => cc.args.server_default = Some(val.to_string()),
+                    "name" => keyword_name = val_node.and_then(|n| plain_string(&n, source)),
+                    "doc" => cc.doc = val_node.and_then(|n| plain_string(&n, source)),
+                    "comment" => cc.comment = val_node.and_then(|n| plain_string(&n, source)),
+                    "type_" if cc.sql_type.is_none() => {
+                        cc.sql_type = val_node.and_then(|n| resolve_sql_type(&n, source, sym));
+                    }
                     _ => {}
                 }
             }
@@ -1373,22 +2025,108 @@ fn parse_mapped_column_args(
                     .unwrap_or("");
                 if sym.is_foreign_key(func_name) || func_name == "ForeignKey" {
                     if let Some(fkr) = parse_foreign_key(&arg, source) {
-                        fk = Some(fkr);
+                        cc.foreign_key = Some(fkr);
                     }
+                } else if cc.sql_type.is_none() {
+                    cc.sql_type = resolve_sql_type(&arg, source, sym);
                 }
+                positional += 1;
             }
-            _ => {}
+            "string" => {
+                if positional == 0 {
+                    cc.key = plain_string(&arg, source);
+                }
+                positional += 1;
+            }
+            "identifier" | "attribute" => {
+                if cc.sql_type.is_none() {
+                    cc.sql_type = resolve_sql_type(&arg, source, sym);
+                }
+                positional += 1;
+            }
+            _ => positional += 1,
         }
     }
-    (ca, fk)
+    if keyword_name.is_some() {
+        cc.key = keyword_name;
+    }
+    cc
 }
 
+/// Names under `sqlalchemy` that are capitalised but not column types.
+const NON_TYPE_NAMES: &[&str] = &[
+    "ForeignKey",
+    "ForeignKeyConstraint",
+    "Identity",
+    "Sequence",
+    "Computed",
+    "FetchedValue",
+    "DefaultClause",
+    "Index",
+    "UniqueConstraint",
+    "CheckConstraint",
+    "PrimaryKeyConstraint",
+    "Column",
+    "Table",
+    "MetaData",
+    "Mapped",
+    "TypeDecorator",
+];
+
+fn call_arg_texts(call: &Node, source: &[u8]) -> Vec<String> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut c = args.walk();
+    let texts: Vec<String> = args
+        .named_children(&mut c)
+        .map(|n| node_text(n, source).trim().to_string())
+        .collect();
+    texts
+}
+
+/// A SQLAlchemy column type written as `DateTime(timezone=True)`, `sa.String(255)` or bare
+/// `Text`, resolved by binding to its canonical class name. `args` are the argument source
+/// texts. A callable not bound to SQLAlchemy is `None`.
+fn resolve_sql_type(node: &Node, source: &[u8], sym: &SymbolTable) -> Option<MappedType> {
+    let callee = if node.kind() == "call" {
+        node.child_by_field_name("function")?
+    } else {
+        *node
+    };
+    if !matches!(callee.kind(), "identifier" | "attribute") {
+        return None;
+    }
+    let canonical = sym.resolve(node_text(callee, source))?;
+    if !canonical.starts_with("sqlalchemy") {
+        return None;
+    }
+    let name = canonical.rsplit('.').next()?;
+    if !name.starts_with(|c: char| c.is_ascii_uppercase()) || NON_TYPE_NAMES.contains(&name) {
+        return None;
+    }
+    let args = if node.kind() == "call" {
+        call_arg_texts(node, source)
+    } else {
+        Vec::new()
+    };
+    Some(MappedType::SqlType {
+        name: name.to_string(),
+        args,
+    })
+}
+
+/// `ForeignKey("table.col")` or the attribute form `ForeignKey(User.id)`. An interpolated
+/// string names no column statically.
 fn parse_foreign_key(fk_call: &Node, source: &[u8]) -> Option<ForeignKeyRef> {
     let args = fk_call.child_by_field_name("arguments")?;
     let mut c = args.walk();
     let first = args.named_children(&mut c).next()?;
-    let raw = node_text(first, source);
-    let raw_text = strip_string_quotes(raw);
+    let raw_text = match first.kind() {
+        "string" => plain_string(&first, source)?,
+        "attribute" => node_text(first, source).to_string(),
+        _ => return None,
+    };
     let dot = raw_text.rfind('.')?;
     let table = raw_text[..dot].to_string();
     let column = raw_text[dot + 1..].to_string();
@@ -1396,41 +2134,36 @@ fn parse_foreign_key(fk_call: &Node, source: &[u8]) -> Option<ForeignKeyRef> {
     Some(ForeignKeyRef {
         table,
         column,
-        raw_text: raw_text.to_string(),
+        raw_text,
         range,
     })
-}
-
-fn infer_nullable(mt: &MappedType, explicit: bool) -> bool {
-    match mt {
-        MappedType::Optional(_) => true,
-        MappedType::Int
-        | MappedType::Str
-        | MappedType::Float
-        | MappedType::Bool
-        | MappedType::DateTime
-        | MappedType::SqlType { .. } => false,
-        _ => explicit,
-    }
 }
 
 // ── Type annotation parsing ───────────────────────────────────────────────────
 
 /// Parse a `Mapped[...]` annotation text into a `MappedType`.
 pub fn parse_mapped_type(annotation: &str, sym: &SymbolTable) -> MappedType {
-    let inner = strip_mapped_wrapper(annotation);
-    parse_inner_type(inner.trim(), sym)
+    match mapped_family(annotation, sym) {
+        // `WriteOnlyMapped[...]` / `DynamicMapped[...]` are collections of their element
+        Some((true, inner)) => MappedType::List(strip_quotes(inner.trim()).to_string()),
+        Some((false, inner)) => parse_inner_type(inner.trim(), sym),
+        None => parse_inner_type(annotation.trim(), sym),
+    }
 }
 
-fn strip_mapped_wrapper(annotation: &str) -> &str {
-    if let Some(open) = annotation.find('[') {
-        let name = annotation[..open].trim();
-        if name == "Mapped" || name.ends_with(".Mapped") {
-            let close = annotation.rfind(']').unwrap_or(annotation.len());
-            return &annotation[open + 1..close];
-        }
+/// `Mapped[X]` / `WriteOnlyMapped[X]` / `DynamicMapped[X]` (also qualified or aliased) →
+/// (is_collection, `X`). A missing closing bracket (mid-keystroke) is tolerated.
+fn mapped_family<'a>(annotation: &'a str, sym: &SymbolTable) -> Option<(bool, &'a str)> {
+    let s = annotation.trim();
+    let open = s.find('[')?;
+    let head = s[..open].trim();
+    let last = head.rsplit('.').next().unwrap_or(head);
+    let collection = matches!(last, "WriteOnlyMapped" | "DynamicMapped");
+    if !(collection || last == "Mapped" || sym.is_mapped(head)) {
+        return None;
     }
-    annotation
+    let rest = &s[open + 1..];
+    Some((collection, rest.strip_suffix(']').unwrap_or(rest)))
 }
 
 pub fn parse_inner_type(type_str: &str, sym: &SymbolTable) -> MappedType {
@@ -1439,8 +2172,8 @@ pub fn parse_inner_type(type_str: &str, sym: &SymbolTable) -> MappedType {
     if let Some(inner) = strip_generic_wrapper(s, &["Optional", "Opt"]) {
         return MappedType::Optional(Box::new(parse_inner_type(inner, sym)));
     }
-    if let Some(inner) = strip_union_none(s) {
-        return MappedType::Optional(Box::new(parse_inner_type(inner, sym)));
+    if let Some(inner) = split_optional(s) {
+        return MappedType::Optional(Box::new(parse_inner_type(&inner, sym)));
     }
     if let Some(inner) = strip_generic_wrapper(s, &["List", "list"]) {
         let model = strip_quotes(inner.trim());
@@ -1464,14 +2197,13 @@ pub fn parse_inner_type(type_str: &str, sym: &SymbolTable) -> MappedType {
         "bool" => MappedType::Bool,
         "datetime" | "datetime.datetime" => MappedType::DateTime,
         _ => {
-            if let Some(paren) = s.find('(') {
-                let type_name = &s[..paren];
-                let args_text = &s[paren + 1..s.rfind(')').unwrap_or(s.len())];
-                let type_args: Vec<String> = if args_text.trim().is_empty() {
-                    vec![]
-                } else {
-                    args_text.split(',').map(|a| a.trim().to_string()).collect()
-                };
+            if let Some((type_name, args_text)) = split_call(s) {
+                let type_args: Vec<String> = split_top_level(args_text, ',')
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|a| !a.is_empty())
+                    .map(str::to_string)
+                    .collect();
                 MappedType::SqlType {
                     name: type_name.to_string(),
                     args: type_args,
@@ -1522,22 +2254,107 @@ fn strip_generic_wrapper<'a>(s: &'a str, names: &[&str]) -> Option<&'a str> {
     let open = s.find('[')?;
     let head = s[..open].trim();
     let head = head.rsplit('.').next().unwrap_or(head);
-    (names.contains(&head) && s.ends_with(']')).then(|| &s[open + 1..s.len() - 1])
+    if !names.contains(&head) {
+        return None;
+    }
+    // `List[A] | List[B]` is a union, not one list: the brackets must close at the end
+    let inner = s[open + 1..].strip_suffix(']')?;
+    brackets_balanced(inner).then_some(inner)
 }
 
-fn strip_union_none(s: &str) -> Option<&str> {
-    for suffix in &[" | None]", " | None"] {
-        if let Some(idx) = s.rfind(suffix) {
-            let remainder = &s[idx + suffix.len()..];
-            if remainder.is_empty() || remainder == "]" {
-                return Some(s[..idx].trim());
+fn brackets_balanced(s: &str) -> bool {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
             }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
         }
     }
-    if let Some(rest) = s.strip_prefix("None | ") {
-        return Some(rest.trim());
+    depth == 0 && quote.is_none()
+}
+
+/// Splits at `sep` characters outside brackets and string literals.
+fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0;
+    for (i, ch) in s.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth = depth.saturating_sub(1),
+            c if c == sep && depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
     }
-    None
+    parts.push(&s[start..]);
+    parts
+}
+
+/// `Name(args)` → (`Name`, `args`) when `Name` is a plain dotted identifier and the closing
+/// parenthesis ends the text; anything else (`Literal[":("]`) is not a call.
+fn split_call(s: &str) -> Option<(&str, &str)> {
+    let paren = s.find('(')?;
+    let args = s[paren + 1..].strip_suffix(')')?;
+    let name = s[..paren].trim();
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    plain.then_some((name, args))
+}
+
+/// The non-`None` part of a top-level `X | None`, `None | X`, `X|None` or `Union[X, None]`.
+fn split_optional(s: &str) -> Option<Cow<'_, str>> {
+    let parts = match strip_generic_wrapper(s, &["Union"]) {
+        Some(inner) => split_top_level(inner, ','),
+        None => split_top_level(s, '|'),
+    };
+    if parts.len() < 2 || !parts.iter().any(|p| p.trim() == "None") {
+        return None;
+    }
+    let rest: Vec<&str> = parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|p| *p != "None")
+        .collect();
+    match rest.as_slice() {
+        [] => None,
+        [one] => Some(Cow::Borrowed(*one)),
+        _ => Some(Cow::Owned(rest.join(" | "))),
+    }
 }
 
 fn strip_annotated<'a>(s: &'a str, sym: &SymbolTable) -> Option<&'a str> {
@@ -2059,5 +2876,633 @@ class CreditCheck(Base):
         assert_eq!(fkr.column_range.start_line, fkr.column_range.end_line);
         // model comes before column
         assert!(fkr.model_range.end_col < fkr.column_range.start_col);
+    }
+
+    // ── Review fixes ──────────────────────────────────────────────────────────
+
+    const HDR: &str = r#"
+import sqlalchemy as sa
+import datetime
+from typing import Optional, ClassVar, Literal
+from mypkg import MyType
+from sqlalchemy import Integer, String, Column, Index, ForeignKey, DateTime, Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, declared_attr
+from sqlalchemy.ext.associationproxy import association_proxy
+
+class Base(DeclarativeBase):
+    pass
+"#;
+
+    fn extract_all(body: &str) -> (Vec<Model>, Vec<Mixin>) {
+        let src = format!("{HDR}{body}");
+        let tree = parse(&src);
+        extract_classes(&src, &tree, &DashMap::new())
+    }
+
+    fn models_of(body: &str) -> Vec<Model> {
+        extract_all(body).0
+    }
+
+    fn one_model(body: &str) -> Model {
+        models_of(body).into_iter().next().expect("a model")
+    }
+
+    fn assert_sql(t: &Option<MappedType>, expected_name: &str, expected_args: &[&str]) {
+        match t {
+            Some(MappedType::SqlType { name, args }) => {
+                assert_eq!(name, expected_name);
+                let got: Vec<&str> = args.iter().map(String::as_str).collect();
+                assert_eq!(got, expected_args);
+            }
+            other => panic!("expected SqlType {expected_name}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn literal_annotation_containing_paren_does_not_panic() {
+        let mt = parse_mapped_type("Mapped[Literal[\":)\", \":(\"]]", &sym());
+        assert!(matches!(mt, MappedType::Unknown(_)));
+        // malformed annotations never panic
+        for bad in [
+            "Mapped[",
+            "Mapped[Foo(",
+            "Mapped[)(]",
+            "Mapped[(]",
+            "Mapped[]",
+        ] {
+            let _ = parse_mapped_type(bad, &sym());
+        }
+        let m = one_model(
+            "\nclass T(Base):\n    __tablename__ = \"t\"\n    mood: Mapped[Literal[\":)\", \":(\"]] = mapped_column(String)\n",
+        );
+        assert!(m.columns.contains_key("mood"));
+    }
+
+    #[test]
+    fn call_annotation_still_parses_args() {
+        let mt = parse_mapped_type("Mapped[Numeric(10, 2)]", &sym());
+        match mt {
+            MappedType::SqlType { name, args } => {
+                assert_eq!(name, "Numeric");
+                assert_eq!(args, vec!["10".to_string(), "2".to_string()]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strip_string_quotes_handles_degenerate_triple_quotes() {
+        assert_eq!(strip_string_quotes("\"\"\""), "");
+        assert_eq!(strip_string_quotes("'''"), "");
+        assert_eq!(strip_string_quotes("\"\"\"\"\"\""), "");
+        assert_eq!(strip_string_quotes("\"\"\" doc \"\"\""), "doc");
+        assert_eq!(strip_string_quotes("\"users\""), "users");
+    }
+
+    #[test]
+    fn union_none_only_at_top_level() {
+        assert!(matches!(
+            parse_mapped_type("Mapped[list[str | None]]", &sym()),
+            MappedType::List(_)
+        ));
+        assert!(matches!(
+            parse_mapped_type("Mapped[str|None]", &sym()),
+            MappedType::Optional(inner) if matches!(*inner, MappedType::Str)
+        ));
+        assert!(matches!(
+            parse_mapped_type("Mapped[None | int]", &sym()),
+            MappedType::Optional(inner) if matches!(*inner, MappedType::Int)
+        ));
+        assert!(matches!(
+            parse_mapped_type("Mapped[dict[str, int | None] | None]", &sym()),
+            MappedType::Optional(_)
+        ));
+        assert!(matches!(
+            parse_mapped_type("Mapped[Union[int, None]]", &sym()),
+            MappedType::Optional(inner) if matches!(*inner, MappedType::Int)
+        ));
+        let m = one_model(
+            "\nclass T(Base):\n    __tablename__ = \"t\"\n    tags: Mapped[list[str | None]] = mapped_column(sa.JSON)\n",
+        );
+        assert!(!m.columns["tags"].args.nullable);
+    }
+
+    #[test]
+    fn nullability_rules() {
+        let m = one_model(
+            r#"
+class T(Base):
+    __tablename__ = "t"
+    a: Mapped[int] = mapped_column(nullable=True)
+    b: Mapped[Optional[int]] = mapped_column(nullable=False)
+    c: Mapped[Optional[Color]] = mapped_column()
+    d: Mapped[Color] = mapped_column()
+    e: Mapped[Optional[int]] = mapped_column(primary_key=True)
+    f = Column(Integer, primary_key=True)
+    g = Column(Integer)
+"#,
+        );
+        let nullable = |n: &str| m.columns[n].args.nullable;
+        assert!(
+            nullable("a"),
+            "explicit nullable=True beats a scalar annotation"
+        );
+        assert!(m.columns["a"].args.explicit_nullable_true);
+        assert!(!nullable("b"), "explicit nullable=False beats Optional");
+        assert!(m.columns["b"].args.explicit_nullable_false);
+        assert!(nullable("c"), "Optional of any type is nullable");
+        assert!(!nullable("d"), "non-Optional of any type is not nullable");
+        assert!(!nullable("e"), "primary keys are not nullable");
+        assert!(!m.columns["e"].args.explicit_nullable_false);
+        assert!(!nullable("f"));
+        assert!(nullable("g"));
+    }
+
+    #[test]
+    fn column_call_with_mapped_annotation_keeps_args() {
+        let m = one_model(
+            r#"
+class T(Base):
+    __tablename__ = "t"
+    x: Mapped[int] = Column(Integer, ForeignKey("u.id"), primary_key=True)
+"#,
+        );
+        let x = &m.columns["x"];
+        assert!(x.args.primary_key);
+        assert_eq!(x.foreign_key.as_ref().map(|f| f.table.as_str()), Some("u"));
+        assert_sql(&x.sql_type, "Integer", &[]);
+    }
+
+    #[test]
+    fn constraints_resolved_through_bindings() {
+        let m = one_model(
+            r#"
+class T(Base):
+    __tablename__ = "t"
+    __table_args__ = (
+        sa.Index("ix_t_a_b", "a", "b"),
+        sa.UniqueConstraint("a", "b", name="uq_t_a_b"),
+        sa.PrimaryKeyConstraint("id"),
+        sa.CheckConstraint("a > 0", name="ck_a"),
+        sa.ForeignKeyConstraint(["a", "b"], ["u.a", "u.b"], name="fk_ab"),
+        {"schema": "billing"},
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+"#,
+        );
+        let kinds: Vec<&str> = m.table_args.iter().map(|t| t.kind.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "Index",
+                "UniqueConstraint",
+                "PrimaryKeyConstraint",
+                "CheckConstraint",
+                "ForeignKeyConstraint"
+            ]
+        );
+        let ix = &m.table_args[0];
+        assert_eq!(ix.name.as_deref(), Some("ix_t_a_b"));
+        assert!(ix.name_range.is_some());
+        assert_eq!(ix.columns, ["a", "b"]);
+        assert_eq!(ix.column_ranges.len(), 2);
+        let uq = &m.table_args[1];
+        assert_eq!(uq.columns, ["a", "b"]);
+        assert_eq!(uq.name.as_deref(), Some("uq_t_a_b"));
+        assert!(uq.name_range.is_some());
+        assert_eq!(m.table_args[2].columns, ["id"]);
+        let ck = &m.table_args[3];
+        assert!(ck.columns.is_empty());
+        assert_eq!(ck.name.as_deref(), Some("ck_a"));
+        let fk = &m.table_args[4];
+        assert_eq!(fk.columns, ["a", "b"]);
+        assert_eq!(fk.referred_columns, ["u.a", "u.b"]);
+        assert_eq!(m.schema.as_deref(), Some("billing"));
+    }
+
+    #[test]
+    fn schema_only_table_args_dict() {
+        let m = one_model(
+            "\nclass T(Base):\n    __tablename__ = \"t\"\n    __table_args__ = {\"schema\": \"x\"}\n",
+        );
+        assert_eq!(m.schema.as_deref(), Some("x"));
+        assert!(m.table_args.is_empty());
+    }
+
+    #[test]
+    fn foreign_unbound_constraint_is_ignored() {
+        let m = one_model(
+            r#"
+from mypkg import UniqueConstraint
+class T(Base):
+    __tablename__ = "t"
+    __table_args__ = (UniqueConstraint("a"),)
+"#,
+        );
+        assert!(m.table_args.is_empty());
+    }
+
+    #[test]
+    fn column_key_doc_comment_and_server_default() {
+        let m = one_model(
+            r#"
+class T(Base):
+    __tablename__ = "t"
+    id: Mapped[int] = mapped_column("pk", Integer, primary_key=True, doc="the id", comment="c1", server_default="0")
+    label = Column("lbl", sa.String(255))
+    renamed: Mapped[str] = mapped_column(name="r_name")
+    same: Mapped[int] = mapped_column("same", Integer)
+"#,
+        );
+        let id = &m.columns["id"];
+        assert_eq!(id.key.as_deref(), Some("pk"));
+        assert_eq!(id.db_name(), "pk");
+        assert_eq!(id.doc.as_deref(), Some("the id"));
+        assert_eq!(id.comment.as_deref(), Some("c1"));
+        assert_eq!(id.args.server_default.as_deref(), Some("\"0\""));
+        assert_eq!(m.columns["label"].key.as_deref(), Some("lbl"));
+        assert_eq!(m.columns["renamed"].key.as_deref(), Some("r_name"));
+        assert_eq!(m.columns["same"].key, None);
+        assert_eq!(
+            m.column_by_db_name("pk").map(|c| c.name.as_str()),
+            Some("id")
+        );
+        assert_eq!(
+            m.column_by_db_name("lbl").map(|c| c.name.as_str()),
+            Some("label")
+        );
+        assert!(m.column_by_db_name("id").is_none());
+    }
+
+    #[test]
+    fn positional_sql_type_resolved_by_binding() {
+        let m = one_model(
+            r#"
+from sqlalchemy.dialects import postgresql
+class T(Base):
+    __tablename__ = "t"
+    a: Mapped[datetime.datetime] = mapped_column(DateTime(timezone=True))
+    b = Column("b", sa.String(255))
+    c: Mapped[str] = mapped_column(Text)
+    d: Mapped[int] = mapped_column(MyType())
+    e: Mapped[int] = mapped_column(Integer, ForeignKey("u.id"))
+    f: Mapped[dict] = mapped_column(postgresql.JSONB)
+    g: Mapped[int] = mapped_column()
+    h = Column(type_=Text)
+"#,
+        );
+        assert_sql(&m.columns["a"].sql_type, "DateTime", &["timezone=True"]);
+        assert_sql(&m.columns["b"].sql_type, "String", &["255"]);
+        assert_sql(&m.columns["c"].sql_type, "Text", &[]);
+        assert!(m.columns["d"].sql_type.is_none());
+        assert_sql(&m.columns["e"].sql_type, "Integer", &[]);
+        assert_sql(&m.columns["f"].sql_type, "JSONB", &[]);
+        assert!(m.columns["g"].sql_type.is_none());
+        assert_sql(&m.columns["h"].sql_type, "Text", &[]);
+    }
+
+    #[test]
+    fn type_annotation_map_supplies_missing_sql_types() {
+        let m = models_of(
+            r#"
+class Base2(DeclarativeBase):
+    type_annotation_map = {datetime.datetime: DateTime(timezone=True), str: String(50)}
+class A(Base2):
+    __tablename__ = "a"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    at: Mapped[datetime.datetime]
+    name: Mapped[Optional[str]] = mapped_column()
+    other: Mapped[str] = mapped_column(Text)
+"#,
+        )
+        .into_iter()
+        .find(|m| m.name == "A")
+        .expect("A");
+        assert!(m.columns["id"].sql_type.is_none());
+        assert_sql(&m.columns["at"].sql_type, "DateTime", &["timezone=True"]);
+        assert_sql(&m.columns["name"].sql_type, "String", &["50"]);
+        assert_sql(&m.columns["other"].sql_type, "Text", &[]);
+    }
+
+    #[test]
+    fn classvar_and_plain_annotations_are_not_columns() {
+        let m = one_model(
+            r#"
+class E(Base):
+    __tablename__ = "e"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    counter: ClassVar[int] = 0
+    counter = Column(Integer)
+    plain: int = 3
+    other: str
+"#,
+        );
+        assert!(m.duplicate_columns.is_empty());
+        let mut names: Vec<&str> = m.columns.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["counter", "id"]);
+        assert!(!m.columns["counter"].annotated);
+        assert!(m.columns["id"].annotated);
+    }
+
+    #[test]
+    fn non_sqlalchemy_classes_are_not_mixins() {
+        let (_, mixins) = extract_all(
+            r#"
+from pydantic import BaseModel
+class IdMixin(BaseModel):
+    id: int
+class PlainMixin:
+    id: int
+class MyError(Exception):
+    pass
+class RealMixin:
+    id: Mapped[int] = mapped_column(primary_key=True)
+"#,
+        );
+        let names: Vec<&str> = mixins.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["RealMixin"]);
+    }
+
+    #[test]
+    fn attribute_free_subclass_of_external_base_is_a_mixin() {
+        let (models, mixins) = extract_all(
+            r#"
+from .people import Employee
+class Manager(Employee):
+    __mapper_args__ = {"polymorphic_identity": "manager"}
+class Helper(Employee):
+    pass
+class Local:
+    pass
+"#,
+        );
+        assert!(models.is_empty());
+        let names: Vec<&str> = mixins.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Manager", "Helper"]);
+        assert!(mixins[0].attributes.columns.is_empty());
+    }
+
+    #[test]
+    fn classes_in_control_blocks_and_decorated_are_models() {
+        let models = models_of(
+            r#"
+from typing import TYPE_CHECKING, final
+if TYPE_CHECKING:
+    pass
+else:
+    class A(Base):
+        __tablename__ = "a"
+        id: Mapped[int] = mapped_column(primary_key=True)
+try:
+    class B(Base):
+        __tablename__ = "b"
+        id: Mapped[int] = mapped_column(primary_key=True)
+except ImportError:
+    pass
+@final
+class C(Base):
+    __tablename__ = "c"
+    id: Mapped[int] = mapped_column(primary_key=True)
+def factory():
+    class D(Base):
+        __tablename__ = "d"
+"#,
+        );
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn mapper_args_primary_key_before_columns() {
+        let m = one_model(
+            r#"
+class P(Base):
+    __tablename__ = "p"
+    __mapper_args__ = {"primary_key": ["code"]}
+    code: Mapped[Optional[str]] = mapped_column(String)
+"#,
+        );
+        assert!(m.columns["code"].args.primary_key);
+        assert!(!m.columns["code"].args.nullable);
+    }
+
+    #[test]
+    fn tablename_constant_and_unknown() {
+        let models = models_of(
+            r#"
+TABLE = "tbl"
+class Q(Base):
+    __tablename__ = TABLE
+class R(Base):
+    __tablename__ = OTHER
+class S(Base):
+    __tablename__ = "lit"
+"#,
+        );
+        let table = |n: &str| {
+            models
+                .iter()
+                .find(|m| m.name == n)
+                .and_then(|m| m.table_name.clone())
+        };
+        assert_eq!(table("Q").as_deref(), Some("tbl"));
+        assert_eq!(table("R"), None);
+        assert_eq!(table("S").as_deref(), Some("lit"));
+        assert!(models.iter().any(|m| m.name == "R"), "R is still a model");
+    }
+
+    #[test]
+    fn interpolated_foreign_key_is_not_a_reference() {
+        let m = one_model(
+            r#"
+class T(Base):
+    __tablename__ = "t"
+    a: Mapped[int] = mapped_column(ForeignKey(f"{'u'}.id"))
+    b: Mapped[int] = mapped_column(ForeignKey("u.id"))
+    c: Mapped[int] = mapped_column(ForeignKey(User.id))
+"#,
+        );
+        assert!(m.columns["a"].foreign_key.is_none());
+        assert_eq!(
+            m.columns["b"]
+                .foreign_key
+                .as_ref()
+                .map(|f| f.table.as_str()),
+            Some("u")
+        );
+        let c = m.columns["c"].foreign_key.as_ref().expect("attribute fk");
+        assert_eq!((c.table.as_str(), c.column.as_str()), ("User", "id"));
+    }
+
+    #[test]
+    fn relationship_join_arguments_captured() {
+        let m = one_model(
+            r#"
+class Node(Base):
+    __tablename__ = "nodes"
+    kids: Mapped[list["Node"]] = relationship("Node", primaryjoin="Node.id == remote(Node.parent_id)", secondaryjoin="x", order_by="Node.id")
+    plain: Mapped["Node"] = relationship("Node")
+    peers = relationship("Node", uselist=True)
+"#,
+        );
+        let kids = &m.relationships["kids"];
+        assert_eq!(
+            kids.primaryjoin.as_deref(),
+            Some("\"Node.id == remote(Node.parent_id)\"")
+        );
+        assert_eq!(kids.secondaryjoin.as_deref(), Some("\"x\""));
+        assert_eq!(kids.order_by.as_deref(), Some("\"Node.id\""));
+        assert!(
+            kids.remote_side,
+            "remote() in primaryjoin marks the remote side"
+        );
+        assert!(!m.relationships["plain"].remote_side);
+        assert!(m.relationships["plain"].primaryjoin.is_none());
+        let peers = &m.relationships["peers"];
+        assert!(peers.is_list && peers.annotation_target.is_none());
+    }
+
+    #[test]
+    fn write_only_mapped_relationship_is_a_collection() {
+        let m = one_model(
+            r#"
+from sqlalchemy.orm import WriteOnlyMapped
+class T(Base):
+    __tablename__ = "t"
+    items: WriteOnlyMapped["Item"] = relationship()
+"#,
+        );
+        let items = &m.relationships["items"];
+        assert!(items.is_list);
+        assert_eq!(items.target_model, "Item");
+    }
+
+    #[test]
+    fn declared_attr_members() {
+        let (models, mixins) = extract_all(
+            r#"
+class Mix:
+    @declared_attr
+    def owner_id(cls) -> Mapped[int]:
+        return mapped_column(ForeignKey("o.id"))
+    @declared_attr
+    def owner(cls):
+        return relationship("Owner")
+class Dyn(Base):
+    @declared_attr.directive
+    def __tablename__(cls):
+        return cls.__name__.lower()
+    @declared_attr
+    def created(cls):
+        return Column(DateTime)
+class Lit(Base):
+    @declared_attr
+    def __tablename__(cls):
+        return "lit"
+"#,
+        );
+        let mix = mixins.iter().find(|m| m.name == "Mix").expect("Mix");
+        assert!(mix.attributes.columns["owner_id"].annotated);
+        assert_eq!(
+            mix.attributes.columns["owner_id"]
+                .foreign_key
+                .as_ref()
+                .map(|f| f.table.as_str()),
+            Some("o")
+        );
+        assert_eq!(mix.attributes.relationships["owner"].target_model, "Owner");
+        let dyn_model = models.iter().find(|m| m.name == "Dyn").expect("Dyn");
+        assert_eq!(dyn_model.table_name, None);
+        assert!(dyn_model.columns.contains_key("created"));
+        assert_eq!(dyn_model.methods.len(), 2);
+        let lit = models.iter().find(|m| m.name == "Lit").expect("Lit");
+        assert_eq!(lit.table_name.as_deref(), Some("lit"));
+    }
+
+    #[test]
+    fn repr_methods_and_association_proxies() {
+        let m = one_model(
+            r#"
+class U(Base):
+    __tablename__ = "u"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    plain = Column(Integer)
+    roles = association_proxy("user_roles", "role")
+    viaattr = sa.ext.associationproxy.association_proxy("a", "b")
+    def __repr__(self):
+        return "u"
+    @hybrid_property
+    def full(self):
+        return 1
+    @full.expression
+    def full(cls):
+        return 2
+    @validates("id", include_removes=True)
+    def v(self, k, v):
+        return v
+"#,
+        );
+        assert!(m.has_repr);
+        assert!(m.columns["id"].annotated);
+        assert!(!m.columns["plain"].annotated);
+        let names: Vec<&str> = m.methods.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["full", "full", "v"]);
+        assert_eq!(m.methods[0].decorators, ["hybrid_property"]);
+        assert_eq!(m.methods[1].decorators, ["full.expression"]);
+        assert_eq!(
+            m.methods[2].decorators,
+            ["validates(\"id\", include_removes=True)"]
+        );
+        let proxies: Vec<(&str, &str, &str)> = m
+            .association_proxies
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.relationship.as_str(),
+                    p.attribute.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            proxies,
+            [("roles", "user_roles", "role"), ("viaattr", "a", "b")]
+        );
+        assert!(!m.columns.contains_key("roles"));
+    }
+
+    #[test]
+    fn same_file_single_table_inheritance_subclass_is_a_model() {
+        let models = models_of(
+            r#"
+class Employee(Base):
+    __tablename__ = "employees"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    type: Mapped[str]
+class Manager(Employee):
+    manager_name: Mapped[Optional[str]]
+"#,
+        );
+        let names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Employee", "Manager"]);
+        let manager = &models[1];
+        assert_eq!(manager.table_name, None);
+        assert!(manager.columns.contains_key("manager_name"));
+    }
+
+    #[test]
+    fn column_property_is_an_attribute_and_bare_annotation_is_not() {
+        // `column_property(...)` annotated Mapped is still an attribute; a bare annotation is not
+        let m = one_model(
+            r#"
+class T(Base):
+    __tablename__ = "t"
+    n: Mapped[int] = column_property(Integer)
+    junk: dict
+"#,
+        );
+        assert!(m.columns.contains_key("n"));
+        assert!(!m.columns.contains_key("junk"));
     }
 }

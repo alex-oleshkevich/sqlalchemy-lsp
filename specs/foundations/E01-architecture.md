@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-06-18
+> **Version:** 0.3   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The system shape: one Rust binary, a two-pass index over Python source and Alembic migrations, and pure-function features. Read this before any feature spec.
 >
@@ -84,6 +84,8 @@ After any Pass 1 change, a debounced Pass 2 rebuilds the workspace index from th
 
 A **generation counter** keeps the passes from racing ([ADR-006](../decisions/ADR-006-debounce-and-generation-counter.md)). Every Pass 1 change bumps the workspace generation. Pass 2 records the generation it started from and discards its result if the counter moved before it published, then reschedules. A published snapshot therefore always reflects one consistent set of facts.
 
+Pass 2's link and diagnostic computation runs on a blocking thread and checks the generation between files, abandoning itself the moment it is superseded; the generation is checked again before each publish. Pass 2 builds one URI → diagnostics map (model-file rules and Alembic rules merged, per-path config overrides and `# noqa`/W901 applied) and publishes each URI exactly once, and only when its diagnostics differ from the last published set. Pass 1 forgets the edited file's stored diagnostics (their ranges describe the previous text) instead of republishing them, so pass 2 always republishes that file.
+
 The debounce window is a fixed ~300 ms — the conventional LSP debounce. A burst of keystrokes collapses into a single relink rather than one per character.
 
 **REQ-ARCH-05 — No stale data: facts and references re-resolve on every event.**
@@ -132,7 +134,7 @@ The server advertises `positionEncoding: "utf-8"` when the client offers it (LSP
 
 **REQ-ARCH-11 — Both push and pull diagnostics; publish every change, including to empty.**
 
-The server publishes diagnostics after each relink (`textDocument/publishDiagnostics`) *and* advertises the pull model (`textDocument/diagnostic`) for clients that prefer it. Diagnostics are workspace-scoped: closing a file clears nothing, and a finding disappears only when a relink removes it or the file is deleted.
+The server publishes diagnostics after each relink (`textDocument/publishDiagnostics`) *and* advertises the pull model — per-document (`textDocument/diagnostic`) and workspace-wide (`workspace/diagnostic`, [REQ-ARCH-17](#58-workspace-pull-diagnostics)) — for clients that prefer it. Diagnostics are workspace-scoped: closing a file clears nothing, and a finding disappears only when a relink removes it or the file is deleted.
 
 Two edges are easy to get wrong, so they are spelled out. A file whose findings vanished gets an explicit **empty publish**, or stale squiggles linger. And a newly opened file **always** receives a publish, possibly empty — the "the server looked at this file" signal the [E29](E29-e2e-testing.md) harness waits on.
 
@@ -142,7 +144,7 @@ Two edges are easy to get wrong, so they are spelled out. A file whose findings 
 
 **REQ-ARCH-13 — Derived UI is refreshed after each relink.**
 
-When a relink changes the index, any editor UI derived from it can be stale until the editor re-pulls. When the client advertises support, the server fires `inlayHint/refresh` after each relink so editors re-pull the FK and relationship hints ([F10](../features/F10-inlay-hints.md)), and `workspace/diagnostic/refresh` (when `workspace.diagnostics.refreshSupport` is set) so pull-diagnostic clients re-pull after Pass 2 changes findings. Push remains the server's primary model; both stay advertised. The server reparses nothing to do this — it only nudges the client to ask again. If Code Lens is adopted later, `codeLens/refresh` fires the same way (parked in [roadmap](../roadmap.md)).
+When a relink changes the index, any editor UI derived from it can be stale until the editor re-pulls. When the client advertises support, the server fires `inlayHint/refresh` after each relink so editors re-pull the FK, relationship, column-name, and migration-model hints ([F10](../features/F10-inlay-hints.md)), `workspace/codeLens/refresh` (when `workspace.codeLens.refreshSupport` is set) so code lenses re-resolve their counts ([F18](../features/F18-code-lens.md)), and `workspace/diagnostic/refresh` (when `workspace.diagnostics.refreshSupport` is set) so pull-diagnostic clients re-pull after Pass 2 changes findings. Push remains the server's primary model; both stay advertised. The server reparses nothing to do this — it only nudges the client to ask again. Document links have no refresh request in LSP 3.17 and are recomputed on each request ([F19](../features/F19-document-links.md)).
 
 **REQ-ARCH-14 — The index follows the disk: file watching is mandatory.**
 
@@ -179,6 +181,35 @@ This is the engine behind both halves of the pipeline. Pass 1's per-file diagnos
 
 The engine owns *how* rules run; it does not own the rules. Each rule's definition, its metadata, and its stable code live in the diagnostic catalogs ([F01](../features/F01-orm-correctness-diagnostics.md), [F02](../features/F02-best-practice-lints.md)) and the central code registry ([E15](E15-app-config.md)). The engine reads that registry to know which rules exist and which node kinds each one wants; the diagnostic model those signals conform to is owned by [E16](E16-conventions.md).
 
+### 5.8 Workspace pull diagnostics
+
+Per-document pull answers "what is wrong in this file I have open". Some clients (and editors that list problems for the whole project) also ask for **every file at once** and want only what changed since they last asked. The server answers that from findings it has already computed.
+
+**REQ-ARCH-17 — `workspace/diagnostic` returns one report per indexed file, with unchanged reports for known `resultId`s, coexisting with push.**
+
+The server advertises `diagnosticProvider: { identifier: "sqlalchemy-lsp", interFileDependencies: true, workspaceDiagnostics: true }`; the per-document `textDocument/diagnostic` of [REQ-ARCH-11](#56-protocol-conduct) shares this identifier. Behavior:
+
+- **Source of truth.** The report reads the same per-URI diagnostic map that push publishes (the merged model + Alembic map, [REQ-ARCH-04](#52-the-two-pass-pipeline)), after config, `# noqa`, and severity resolution — so push, per-document pull, and workspace pull never disagree on content or order. Nothing is re-parsed and no rule is re-run to answer a request.
+- **Which files.** Every URI in the index (`file_models`, `migration_files`, `file_facts`) inside a workspace folder, plus every open buffer. A file with no findings still gets a full report with empty `items` the first time (the "looked at this file" signal, as in REQ-ARCH-11), and thereafter only when its result changed.
+- **`resultId`.** A stable string per URI: a hash over the file's resolved diagnostic list (code, severity, range, message, related advice) and the config epoch — **not** the pass-2 generation. A relink that leaves a file's findings identical therefore leaves its `resultId` unchanged. The per-document pull returns the same `resultId` for the same content, so ids are interchangeable between the two requests.
+- **`previousResultIds` handling.** For each `{uri, value}` the client sends: if `value` equals the file's current `resultId`, the response carries a `WorkspaceUnchangedDocumentDiagnosticReport` (`kind: "unchanged"`, `uri`, `version`, `resultId`) with no `items`; otherwise a `WorkspaceFullDocumentDiagnosticReport` with the current items and `resultId`. A URI absent from `previousResultIds` gets a full report. A URI named in `previousResultIds` that no longer exists in the index (deleted file) gets one full report with empty `items` and a fresh `resultId`, so the client clears it; it is not reported again once the client stops sending it.
+- **`version`.** The document version for an open buffer; `null` for files known only from disk.
+- **Partial results.** When the request carries a `partialResultToken`, reports stream via `$/progress` in batches of at most 100 files and the final response has empty `items`; without a token the response carries all reports.
+- **Cancellation and freshness.** The handler honors `$/cancelRequest`. It never blocks on a pending pass 2: it answers from the last settled diagnostic map; the following `workspace/diagnostic/refresh` ([REQ-ARCH-13](#56-protocol-conduct)) tells the client to ask again when that map changes.
+- **Coexistence with push.** Push is not suspended when a client pulls: the server still publishes after each relink ([REQ-ARCH-11](#56-protocol-conduct)), and the pull reports carry identical content under the same `identifier`, so a client that merges by `(uri, identifier)` sees no duplicates and one that does not sees identical copies. Disabling one model is the client's concern (it simply does not call the other).
+
+```jsonc
+// workspace/diagnostic — request
+{ "identifier": "sqlalchemy-lsp",
+  "previousResultIds": [ { "uri": "file:///clean-blog/models/post.py", "value": "9f2c41a0" },
+                         { "uri": "file:///clean-blog/models/user.py", "value": "00b7d3e1" } ] }
+// response — post.py unchanged, user.py changed
+{ "items": [
+    { "kind": "unchanged", "uri": "file:///clean-blog/models/post.py", "version": null, "resultId": "9f2c41a0" },
+    { "kind": "full", "uri": "file:///clean-blog/models/user.py", "version": 4, "resultId": "c41e77b2",
+      "items": [ { "code": "SQLA-W201", "source": "sqlalchemy-lsp", "severity": 2, "message": "…", "range": { "...": "..." } } ] } ] }
+```
+
 ## 6. Examples & Use Cases
 
 You add a `bio` column to `Post` in `models/post.py`. Pass 1 re-extracts that one file on each keystroke — cheap and single-file — and the cross-file checks run against the existing index. Meanwhile a teammate's `git pull` lands a renamed `User.full_name` column on disk. The file watcher fires on `models/user.py`, Pass 1 re-reads it, the debounced Pass 2 rebuilds the index, and the `back_populates` and FK references from `Post` re-resolve against the new `User` — clearing or raising diagnostics in `post.py`, a file you never opened. The generation counter ensures that if you keep typing during the relink, the stale Pass 2 is discarded and a fresh one runs.
@@ -191,6 +222,10 @@ You add a `bio` column to `Post` in `models/post.py`. Pass 1 re-extracts that on
 - A burst of keystrokes → one debounced relink, not twenty; intermediate generations are superseded.
 - A huge workspace with no SQLAlchemy → the scan finds no indicators, parses almost nothing, and idles at near-zero cost.
 - A watcher event for an open file → ignored in favor of the unsaved buffer (REQ-ARCH-14).
+- A `workspace/diagnostic` request mid-scan → answered from the files indexed so far; the post-scan `workspace/diagnostic/refresh` prompts the full pull (REQ-ARCH-17).
+- A file whose findings are identical after a relink → same `resultId`; an unchanged report, not a full one (REQ-ARCH-17).
+- A file deleted since the client's last pull → one empty full report so the client clears its markers (REQ-ARCH-17).
+- A request cancelled mid-flight → no partial report is committed to the client's cache as final (REQ-ARCH-17).
 
 ## 8. Performance Budgets
 
@@ -202,6 +237,7 @@ Latency is a feature (constitution P6), so the budgets are measurable and regres
 | Relink latency (Pass 2) | ≤ 100 ms | `large-workspace` after a single-file edit |
 | Hover p95 | ≤ 50 ms | `large-workspace` repeated hover |
 | Completion p95 | ≤ 50 ms | `large-workspace` repeated completion |
+| `workspace/diagnostic` p95 (all unchanged) | ≤ 100 ms | `large-workspace`, `previousResultIds` set to current ids |
 
 Read requests answer from the in-memory index, never by re-parsing, which is what keeps hover and completion inside the p95 budget. The debounce window keeps relink cost off the typing path. If a real workspace proves a budget too tight, the constant is tuned in [E17](E17-testing.md), where the regression test lives.
 
@@ -252,6 +288,8 @@ flowchart LR
 
 ## 12. Changelog
 
+- **2026-12-01** — REQ-ARCH-04: pass 2 computes on a blocking thread, is cancelled by a newer generation, merges model and Alembic diagnostics into one map so migration files are published (previously dropped), and republishes only changed URIs; pass 1 no longer republishes stale diagnostics.
+- **2026-12-01** — v0.3: added §5.8 / REQ-ARCH-17 — workspace pull diagnostics (`workspace/diagnostic`) with content-hash `resultId`s, `previousResultIds` → unchanged reports, deleted-file clearing, partial results, and coexistence with push; REQ-ARCH-13 now also fires `inlayHint/refresh` for the new hint kinds and `workspace/codeLens/refresh`. Bead `sqlalchemy-lsp-njq.10`.
 - **2026-12-01** — REQ-ARCH-09: the text edit is applied synchronously in the notification handler, Pass 1 reads the latest text (fixes out-of-order burst edits); handler panics are caught and answered null. REQ-ARCH-10: positions are converted to/from the negotiated encoding at the protocol boundary (incoming and outgoing, per owning file); incremental-edit end columns clamp to the line. REQ-ARCH-13: `workspace/diagnostic/refresh` after relink. REQ-ARCH-14: config events never run Pass 1, watcher admission matches the startup scan, directory deletes purge, `didClose` re-syncs from disk, multi-root workspaces, `save` advertised.
 - **2026-06-18** — Approved.
 - **2026-06-18** (v0.2) — Added two patterns adapted from Biome. New §5.7 specifies the single-traversal diagnostics engine (REQ-ARCH-16): one tree walk dispatching each node to a rule registry keyed by node kind, rules emitting span-ordered signals, `# noqa` suppression applied at flush — replacing the per-rule re-walk and serving both Pass 1 and the relink inside the §8 budget. New REQ-ARCH-15 in §5.6 specifies lazy code-action resolution: `codeActionProvider.resolveProvider = true`, with `textDocument/codeAction` returning action metadata and the `WorkspaceEdit` computed only on `codeAction/resolve`. Cross-linked [F01](../features/F01-orm-correctness-diagnostics.md), [F02](../features/F02-best-practice-lints.md), [F11](../features/F11-code-actions.md), [E15](E15-app-config.md), and [E16](E16-conventions.md).

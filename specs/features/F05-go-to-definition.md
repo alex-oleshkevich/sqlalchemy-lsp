@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.1   ·   **Last updated:** 2026-06-18
+> **Version:** 0.2   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** Jump from a SQLAlchemy or Alembic reference to the thing it names — a foreign key to its target column, a relationship to its target model, a `back_populates` to its counterpart, a `__table_args__` column to its definition, and a migration's table or column to the model behind it.
 >
@@ -61,6 +61,8 @@ When the cursor lands inside a column's `ForeignKeyRef.range`, the server splits
 
 Both spellings resolve the same way. A string FK (`ForeignKey("users.id")`) names a table; an attribute FK (`ForeignKey(User.id)`) names a model — [E30](../foundations/E30-extraction-and-indexing.md) reconciles both into the one `ForeignKeyRef` shape, and this feature resolves it through the index at jump time.
 
+Inherited columns resolve to where they are written: a column the model inherits from a base or mixin in another file carries its `origin` file, and the jump lands in that file (`"users.id"` with `id` declared on the shared `Base` lands in `base.py`). The FK's column half is matched by **database** column name (`Column::db_name()`), so `mapped_column("user_id", …)` named `uid` in Python is found by `"users.user_id"`.
+
 **REQ-DEF-02 — A foreign key whose table resolves but whose column does not falls back to the model.**
 
 If `table_index` resolves the table to a model but that model has no column by the named name, the jump still lands you on the model's class-name range rather than failing. Pointing somewhere useful beats pointing nowhere — you wanted to inspect the target, and the class is the next best anchor.
@@ -74,6 +76,8 @@ A relationship names another model; the jump lands on that model's class.
 When the cursor is inside a relationship's `target_range` — the written target, whether `relationship("User")`, `relationship(User)`, or a lambda — the server looks up the resolved `target_model` in `model_index` and returns the model's class-name range. On `Post.author`'s `relationship("User", …)`, the jump lands on `class User`.
 
 The resolved `target_model` is what the index keys on, so a forward reference (`relationship("User")`), a lambda (`relationship(lambda: User)`), and a bare annotation all reach the same class ([E30 REQ-EXTRACT-08c](../foundations/E30-extraction-and-indexing.md)).
+
+A cursor on an attribute expression — `ForeignKey(User.id)`, `order_by=User.id`, `foreign_keys=[User.id]` — resolves too: on the model half (`User`) to the class, on the column half (`id`) to the column, inherited-aware and origin-aware like §5.1.
 
 ### 5.3 `back_populates` → counterpart relationship
 
@@ -103,7 +107,7 @@ When the file is a migration and the cursor is inside an `OpCall`'s table refere
 
 **REQ-DEF-07 — A cursor on an Alembic operation's column reference resolves to that column on the operation's model.**
 
-When the cursor is inside an `OpCall`'s column reference, the server resolves the operation's table to a model and returns that model's matching column. In `op.add_column("posts", sa.Column("subtitle", …))`, clicking `"subtitle"` lands on `Post.subtitle` — but only if `Post` actually has that column. If the column doesn't exist (a brand-new column the migration is adding, or a typo), the jump returns `null` (P4).
+When the cursor is inside an `OpCall`'s column reference, the server resolves the operation's table to a model and returns that model's matching column, matched by database name. In `op.add_column("posts", sa.Column("subtitle", …))`, clicking `"subtitle"` lands on `Post.subtitle` — but only if `Post` actually has that column (declared or inherited; an inherited column lands in its base file). If the column doesn't exist (a brand-new column the migration is adding, or a typo), the jump returns `null` (P4). Containment is checked on the reference's own range, end-inclusive: text to the right of `"posts"` on the same line is not on the table reference.
 
 ### 5.6 Bare model-name fallback
 
@@ -111,7 +115,7 @@ When no structured reference matches, a written model name still resolves.
 
 **REQ-DEF-08 — A cursor on a bare model name in a SQLAlchemy file resolves to its class.**
 
-As a last resort, the server reads the deepest syntax node at the cursor from the cached parse tree, strips surrounding quotes, and — if the resulting text is a key in `model_index` — jumps to that model. This catches a model name written somewhere the structured passes don't cover, such as a quoted name in a context the extractor didn't classify. It never re-parses; it reads the tree the index already cached ([E07 REQ-DATA-13](../foundations/E07-data-model.md)).
+As a last resort, the server reads the deepest syntax node at the cursor from the cached parse tree, strips surrounding quotes, and — if the resulting text is a key in `model_index` — jumps to that model. This catches a model name written somewhere the structured passes don't cover, such as a quoted name in a context the extractor didn't classify. It never re-parses; it reads the tree the index already cached ([E07 REQ-DATA-13](../foundations/E07-data-model.md)). A caret directly after the last character of an identifier counts as on it (every range check in this feature is end-inclusive).
 
 ### 5.7 Unresolved targets return null
 
@@ -126,6 +130,17 @@ A relationship target that names no indexed model, a foreign key onto an unknown
 **REQ-DEF-10 — A cursor that isn't on any navigable reference returns `null`.**
 
 If the cursor sits on plain Python — an ordinary import, a function call, a variable — the handler matches no SQLAlchemy reference and returns `null`, ceding the position to the Python LSP (constitution P5). We answer only inside SQLAlchemy and Alembic constructs.
+
+### 5.9 Definition extensions: revisions and string-kwarg mentions
+
+**REQ-DEF-11 — A cursor on a `down_revision` / `depends_on` revision string resolves to the migration defining that revision.**
+
+Per [F17 REQ-ARN-02](F17-alembic-navigation.md#52-definition-on-a-revision-id): the result is the target file's `revision` literal range; each member of a tuple or list resolves independently; a dangling id and the migration's own `revision` literal return `null`. Alembic-candidate files only (P5).
+
+**REQ-DEF-12 — A cursor on a `Model.col` mention inside a string-evaluated relationship kwarg resolves to the model or column.**
+
+Per [F21 REQ-SEK-04](F21-relationship-string-expressions.md#54-definition-and-hover-on-a-mention): the model half resolves to the class-name range; the attribute half to the column's `name_range` (falling back to the class when the attribute is missing, as [REQ-DEF-02](#51-foreign-key--target-column)); a `secondary="…"` table name resolves to its model, else its Core `Table(...)` declaration. Unresolved heads return `null` ([REQ-DEF-09](#57-unresolved-targets-return-null)).
+
 
 ## 7. Visualizations
 
@@ -159,6 +174,8 @@ Now your cursor moves to `back_populates="posts"` on the `author` relationship. 
 - **Cursor on plain Python** → `null`; the Python LSP owns it (REQ-DEF-10).
 - **Partial / `ERROR`-node file** → the handler reads whatever facts extracted; an un-extracted reference simply isn't navigable, and nothing crashes (P3).
 - **Target model removed since last index** → `null`; the rebuilt index has no entry, so no dangling jump ([E01](../foundations/E01-architecture.md) no-stale-data).
+- `down_revision = ("a", "b")` → each string jumps independently; a variable member has no target (REQ-DEF-11).
+- `foreign_keys="[Post.nope]"` → falls back to `class Post`; `foreign_keys="[Nope.x]"` → `null` (REQ-DEF-12).
 
 ## 11. Testing
 
@@ -188,6 +205,8 @@ Each row is a behavior under test. Shared fixtures live in [E17-testing](../foun
 | `back_populates` with no counterpart → `null` | integration | [back-populates-not-found](../foundations/E17-testing.md#back-populates-not-found) | REQ-DEF-09 |
 | Cursor on plain Python → `null` | unit | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-DEF-10 |
 | Multi-byte identifiers: ranges land on correct UTF positions | integration | [non-ascii](../foundations/E17-testing.md#non-ascii) | REQ-DEF-01, REQ-DEF-03 |
+| Definition on `down_revision` string / tuple member → parent `revision` literal; dangling and own `revision` → null | integration | [fork-history](F17-alembic-navigation.md#113-fixtures) | REQ-DEF-11 |
+| Definition on `Model.col` inside `foreign_keys="[…]"`; `secondary="post_tags"`; missing attr falls back; unknown head null | integration | [string-kwargs](F21-relationship-string-expressions.md#113-fixtures) | REQ-DEF-12 |
 
 ### 11.3 Fixtures
 
@@ -211,6 +230,8 @@ All fixtures are the shared ones in [E17-testing](../foundations/E17-testing.md#
 | REQ-DEF-08 | "Bare quoted model name → model class" |
 | REQ-DEF-09 | "relationship → `null`", "FK unknown table → `null`", "`back_populates` no counterpart → `null`" |
 | REQ-DEF-10 | "Cursor on plain Python → `null`" |
+| REQ-DEF-11 | "Revision string → parent migration" ([F17](F17-alembic-navigation.md) REQ-ARN-02) |
+| REQ-DEF-12 | "String-kwarg mention → model/column" ([F21](F21-relationship-string-expressions.md) REQ-SEK-04) |
 
 ## 12. End-to-End Test Plan
 
@@ -264,6 +285,9 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 - **Related:** [E01-architecture](../foundations/E01-architecture.md) — the no-stale-data guarantee that keeps jumps resolving against the current index; [F06-find-references](F06-find-references.md) — the reverse direction; [F07-rename](F07-rename.md) — reuses the same reference graph to rewrite, not navigate; [F13-alembic-support](F13-alembic-support.md) — owns the Alembic facts these jumps consume; [E17-testing](../foundations/E17-testing.md) / [E29-e2e-testing](../foundations/E29-e2e-testing.md) — the fixtures and harness behind the test plans.
 
 ## 17. Changelog
+
+- **2026-12-01** — v0.2: added §5.9 — definition on revision strings (REQ-DEF-11) and on `Model.col` mentions in string-evaluated relationship kwargs (REQ-DEF-12). Beads `njq.1`, `njq.3`.
+- **2026-12-01** — REQ-DEF-01/-03/-07/-08: caret at the end of an identifier now resolves (end-inclusive ranges); inherited columns/relationships resolve to the base file (`origin`); FK columns and Alembic columns match by DB name; `Model.col` attribute expressions resolve to the model/column; Alembic containment no longer ignores the end column on single-line ranges (clicking right of `"posts"` no longer jumps to the class).
 
 - **2026-06-18** — Removed [F08-symbols](F08-symbols.md) from the Related list: F08 is now narrowed to Alembic-revision workspace symbols and no longer relates to model navigation.
 - **2026-06-18** — Approved.

@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.4   ·   **Last updated:** 2026-09-30
+> **Version:** 0.6   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** How the server turns Python source into the facts [E07](E07-data-model.md) defines — the tree-sitter walk, the detection indicators that decide what to look at, what counts as a model, the per-file symbol table that resolves every import alias, and the resolution rules for annotated columns, forward references, and user-defined base classes.
 >
@@ -104,7 +104,7 @@ Not every class in a SQLAlchemy file is a mapped model. The walk applies one rul
 
 **REQ-EXTRACT-04 — A class is a model if it declares `__tablename__` or extends a resolved base.**
 
-The walk recurses through the module — including nested scopes — and inspects each `class_definition`. A class becomes a `Model` if either holds:
+The walk recurses through the module's top level and its control blocks — `if`/`else` (including `if TYPE_CHECKING:`), `try`/`except`/`finally`, `with`, and loops — and through decorated definitions (`@final class Team(Base)`), inspecting each `class_definition`. It does not enter function bodies. A class becomes a `Model` if either holds:
 
 1. It assigns `__tablename__` in its body, **or**
 2. One of its base classes resolves to a declarative base (see [REQ-EXTRACT-09](#59-resolving-user-defined-base-classes)).
@@ -133,6 +133,24 @@ The relationship check happens before the column check, because a relationship a
 If the body assigns the same attribute name twice, the later one wins in `columns`, and the earlier one's name range is pushed onto `duplicate_columns` — the raw material for the duplicate-column diagnostic (`SQLA-E103`).
 
 The walk also reads the non-annotated forms that declare columns or table facts. A plain `x = Column(...)` (SQLAlchemy 1.x style, with `Column` resolved through the symbol table) is a column with an unknown mapped type. `__table__ = Table("items", metadata, Column("id", ..., primary_key=True))` supplies the table name and its columns. `__abstract__ = True` marks a class that declares members but is not itself a model. `__mapper_args__ = {"primary_key": [...]}` marks the named columns as primary keys.
+
+**REQ-EXTRACT-06b — Only `Mapped[...]` annotations and column/relationship calls declare attributes.**
+
+An attribute is a column or relationship only when its annotation is `Mapped[...]`, `WriteOnlyMapped[...]` or `DynamicMapped[...]` (also qualified or aliased; the latter two are collections), or its value is a `mapped_column(...)`, `Column(...)`, `column_property(...)` or `relationship(...)` call resolved through the symbol table. `ClassVar[...]` annotations and plain annotations (`id: int`, `name: str = "x"`) declare nothing — so a pydantic field never becomes a column, and `counter: ClassVar[int] = 0` next to `counter = Column(Integer)` is one column, not a duplicate. `Column.annotated` is true when the attribute carries a `Mapped`-family annotation. `x: Mapped[int] = Column(Integer, primary_key=True)` reads its arguments exactly as `mapped_column(...)` would. `x = relationship(...)` with no annotation is a relationship (a collection only with `uselist=True`).
+
+A table-less class is emitted as a `Mixin` when it declares columns or relationships, is `__abstract__`, or has no attributes but extends a class defined elsewhere (`class Manager(Employee): pass` — its base may be a model in another file, which pass 2 promotes). Classes that extend clearly non-SQLAlchemy bases — pydantic `BaseModel`, `Enum`, `TypedDict`, `NamedTuple`, `Protocol`, exceptions, or a same-file class that does — are skipped. A class whose base is a model in the **same file** is itself a model (single-table inheritance): it has `table_name` `None` unless it declares one.
+
+**REQ-EXTRACT-06c — Table name, table args, schema, mapper args.**
+
+`__tablename__` is a string literal, or an identifier naming a module-level `NAME = "literal"` constant of the same file; anything else (an expression, an imported constant, an f-string) leaves `table_name` `None` — the class is still a model. A `@declared_attr` `__tablename__` is `None` unless it returns such a literal. `__table_args__` (a tuple, list, parenthesised single constraint, or a bare dict) is read into `TableArg`s plus `Model.schema` from a `{"schema": "x"}` dict (positional or trailing). A constraint callee resolves through the symbol table (`sa.Index`, `from sqlalchemy import Index as Ix`), and `TableArg.kind` is always the bare class name: `Index`, `UniqueConstraint`, `PrimaryKeyConstraint`, `CheckConstraint`, `ForeignKeyConstraint`. Arguments are read per kind: `Index("name", "col", ...)` — the first positional string is the **name** (`name`, `name_range`), the rest are columns; `UniqueConstraint`/`PrimaryKeyConstraint` — every positional string is a column and `name=` is the name; `CheckConstraint` — no columns, `name=` is the name; `ForeignKeyConstraint([cols], ["table.col", ...])` — `columns` from the first list, `referred_columns` from the second. `__mapper_args__ = {"primary_key": [...]}` applies after the whole body is read, so it may precede the columns it names; it marks only columns declared in the class's own file (inherited ones are linked in pass 2).
+
+**REQ-EXTRACT-06d — Column arguments, names, and SQL types.**
+
+`mapped_column(...)` and `Column(...)` are read alike. `Column.key` is the **database** column name when it differs from the attribute name — from a first positional string (`mapped_column("db_name", ...)`, `Column("db_name", Integer)`) or `name=`; `Column::db_name()` falls back to the attribute name, and `Model::column_by_db_name` looks a column up by it (declared or inherited). `doc=` and `comment=` string values fill `Column.doc` and `Column.comment`; `server_default` text is kept in `args`. The SQL type passed positionally (or as `type_=`) is `Column.sql_type`, a `MappedType::SqlType { name, args }` with `args` as source text including kwargs: `DateTime(timezone=True)` → `DateTime`, `["timezone=True"]`; `sa.String(255)` → `String`, `["255"]`; bare `Text` → `Text`, `[]`. The name resolves by binding, so `sa.X`, `sqlalchemy.X`, `from sqlalchemy import X` and dialect types (`postgresql.JSONB`) all work; a callable not bound to SQLAlchemy yields `None`. `ForeignKey("t.c")` is a reference only for a plain string literal or an attribute (`ForeignKey(User.id)`); an interpolated f-string names no column statically and yields none.
+
+**REQ-EXTRACT-06e — `@declared_attr` and decorated members.**
+
+A `@declared_attr` method whose body returns `mapped_column(...)`, `Column(...)` or `relationship(...)` declares a column or relationship named after the method (its `-> Mapped[...]` return annotation is the attribute annotation). Every decorated function in a class body is recorded in `Model.methods` (name, decorator source without `@`, ranges); `def __repr__` sets `Model.has_repr`; `x = association_proxy("rel", "attr")` (also `sa.ext.associationproxy.association_proxy`) is recorded in `Model.association_proxies`, never as a column.
 
 ### 5.5 Import & symbol resolution
 
@@ -225,7 +243,9 @@ class Base(DeclarativeBase):
     registry = registry(type_annotation_map={...})
 ```
 
-When a column is typed `Mapped[intpk]`, extraction resolves `intpk` to its `Annotated[...]` definition (collected from module-level assignments and any `registry.type_annotation_map`) and applies the embedded config. The resolved column is identical to one that spelled the `mapped_column` out inline — so `id: Mapped[intpk]` is indexed as a primary-key `int`, and no diagnostic falsely flags it as missing a primary key. When an alias can't be resolved, the type falls back to `Unknown` and the column stays silent (P4).
+When a column is typed `Mapped[intpk]`, extraction resolves `intpk` to its `Annotated[...]` definition (collected from module-level assignments) and applies the embedded config. The resolved column is identical to one that spelled the `mapped_column` out inline — so `id: Mapped[intpk]` is indexed as a primary-key `int`, and no diagnostic falsely flags it as missing a primary key. When an alias can't be resolved, the type falls back to `Unknown` and the column stays silent (P4).
+
+A `type_annotation_map = {datetime.datetime: DateTime(timezone=True), str: String(50)}` on a declarative base class body (or `registry(type_annotation_map={...})`) supplies SQL types: in the same file, every `Mapped[...]`-annotated column with no explicit positional SQL type whose Python type (stripped of `Optional`, `| None`, `Annotated` and quotes) is a key gets that value as `Column.sql_type`. Maps defined in another file are not followed.
 
 ### 5.7 Resolution rule (b): forward references, lambdas, quoted names
 
@@ -252,7 +272,7 @@ Two facts are inferred from the annotation when the call doesn't state them.
 
 **REQ-EXTRACT-08d — Infer nullability from `Optional`, cardinality from the collection wrapper.**
 
-When `mapped_column(...)` sets `nullable=` explicitly, that value is taken verbatim. When it doesn't, a column is nullable exactly when its resolved type is `Optional[...]` — and `Mapped[str | None]` is treated identically to `Mapped[Optional[str]]`. A relationship's `is_list` is `true` exactly when its annotation is a collection (`Mapped[list["Post"]]`, `List[...]`) and `false` for a scalar or `Optional[scalar]`. These inferences feed the nullable-not-Optional (`SQLA-W201`) and uselist-mismatch (`SQLA-W404`) diagnostics.
+When `mapped_column(...)`/`Column(...)` sets `nullable=` explicitly, that value always wins, whatever the annotation. Otherwise a primary key is not nullable; otherwise a `Mapped[...]`-annotated column is nullable exactly when its annotation is `Optional[...]`, `X | None`, `None | X`, `X|None` or `Union[X, None]` — of any type, not only scalars. Only a top-level `None` member counts: `Mapped[list[str | None]]` is not Optional. A column with no `Mapped` annotation (`x = Column(Integer)`) keeps SQLAlchemy's default (nullable unless a primary key). `explicit_nullable_true`/`explicit_nullable_false` keep meaning "written in source". A relationship's `is_list` is `true` exactly when its annotation is a collection (`Mapped[list["Post"]]`, `List[...]`, `WriteOnlyMapped[...]`) and `false` for a scalar or `Optional[scalar]`. `relationship()` also records the raw source text of `primaryjoin=`, `secondaryjoin=` and `order_by=`, and `remote_side` is true when `remote_side=` is present or `primaryjoin` contains `remote(`. These inferences feed the nullable-not-Optional (`SQLA-W201`) and uselist-mismatch (`SQLA-W404`) diagnostics.
 
 ### 5.9 Resolving user-defined base classes
 
@@ -272,6 +292,8 @@ Base resolution also carries the base's **`MetaData`**, including its `naming_co
 
 Bases imported from other files are followed too, but not by extraction, which sees one file. Extraction also emits each table-less class that declares columns or relationships (or is `__abstract__`) as a `Mixin`, with its same-file ancestors already merged; the index keeps them per file. Pass 2 links every model to them before any diagnostic runs, filling `Model.inherited` — so a base and its subclasses resolve in any indexing order, and an edit to the base reaches every subclass. A base name resolves to a mixin in the same file, else to the only mixin of that name in the workspace; an ambiguous name is not followed. Inherited attributes keep their ranges in the base's file, so rules that report *on* a column or relationship never fire on inherited ones; rules that *look up* a column or relationship — a foreign-key target, a primary key, a `back_populates` counterpart — see them.
 
+Pass 2 also links classes across files that extraction sees as table-less (`Mixin`): one that is not `__abstract__` and whose base chain — followed through models, mixins and the declarative bases recorded in `FileFacts` — reaches a model is promoted to a `Model` in its own file (a single-table-inheritance subclass: `table_name` None, inheriting the parent's columns); one that reaches only a declarative base is promoted as a model with no `__tablename__`, so W101 fires. Promotions are undone and recomputed on every link run, so they follow edits to either file. Linking sets `Column.origin`/`Relationship.origin` to the base's file for attributes copied from another file, and `Model.declarative_root` for every model whose chain reaches a declarative base. The name and table indexes drop only entries the changed file owns and restore another file's definition of the same name or table; annotated type aliases are tracked per file and pruned when a file stops defining them.
+
 ### 5.10 Alembic extraction
 
 Migration files are walked separately, producing the Alembic facts.
@@ -280,6 +302,14 @@ Migration files are walked separately, producing the Alembic facts.
 
 For an Alembic candidate, the walk reads the module-level `revision` and `down_revision` assignments (a string, a tuple or list, or `None`) plus `branch_labels` and `depends_on` into a `MigrationFile`, and walks the bodies of the `upgrade()` and `downgrade()` functions — including assignments, nested blocks, and `batch_alter_table` bodies — for `op.*` calls. Each call's operation name, table reference, and column reference become an `OpCall` ([E07](E07-data-model.md)). Extraction also captures the revision **message** — the human label taken from the module docstring's first line (only when the docstring is the file's first statement), falling back to the filename slug (`abc123_add_users.py` → `add users`) — into `MigrationFile.message`, so a migration can be found by what it does (feeds [F08](../features/F08-symbols.md)). The revision feeds `revision_index` so chain diagnostics ([F13](../features/F13-alembic-support.md)) can resolve parents to files.
 
+**REQ-EXTRACT-12 — Extract the additional facts navigation, hints, and history checks read: `create_table` columns, revision-string references, and relationship string kwargs.**
+
+Three extractions extend the walks above; each stores ranges so features never re-parse, and each skips (never guesses) a value that is not a plain literal (P4), tolerating `ERROR` nodes (P3).
+
+1. **Migration `OpCall` columns** ([F13 REQ-ALM-12](../features/F13-alembic-support.md), consumed by [F20](../features/F20-model-migration-consistency.md)). For `op.create_table("t", …)` — bare, assigned, or nested — record `OpCall.columns` as the first string argument of each positional `Column(...)` (callee resolved through the symbol table, so `sa.Column`, `sqlalchemy.Column`, and aliased forms count; constraint constructors are recognized and skipped), each with its content range. Set `OpCall.opaque_columns` when a positional argument is a starred expression, a variable, or a call that is not `Column`/a known constraint, or when a `Column` name is not a string literal. Record a literal `new_column_name=` of `op.alter_column`. Inside `with op.batch_alter_table("t") as batch_op:`, `batch_op.add_column(...)` / `batch_op.alter_column(...)` are attributed to `t` exactly like their `op.*` forms.
+2. **Revision references** ([F17](../features/F17-alembic-navigation.md)). For each member of module-level `down_revision` and `depends_on` — a string, a tuple/list of strings, with or without a `Union[...]` annotation — record `RevisionRef { id, range }` with the *content* range (no quotes) on `MigrationFile`. `None` yields none; non-literal members are skipped.
+3. **Relationship string kwargs** ([F21](../features/F21-relationship-string-expressions.md)). For each `relationship(...)` call (callee resolved via the symbol table), record `Relationship.string_kwargs` for `secondary`, `foreign_keys`, `order_by`, `remote_side`, `primaryjoin`, `secondaryjoin` when the value is a single plain string literal (f-strings and concatenations are skipped): the decoded `text`, its `content_range`, and — for the expression kwargs — `mentions`: dotted `Name.attr` chains whose head resolves to an indexed model, found by a non-evaluating tokenizer (identifiers and dots; quotes, numbers, brackets, commas, and operators are separators; heads that are not models, such as `and_`, `func`, or `desc`, are ignored). Mention resolution against the model index happens at request time, not extraction time, so a model declared in a later or other file still resolves.
+
 ### 5.11 Indexing
 
 Extraction's output is handed to the index, which keys it for cross-file lookup.
@@ -287,6 +317,18 @@ Extraction's output is handed to the index, which keys it for cross-file lookup.
 **REQ-EXTRACT-11 — Hand resolved facts to the index; let it replace atomically.**
 
 Extraction returns the resolved `FileModels` (and `MigrationFile`) for a single file. It does not touch the reverse indexes itself — it hands the facts to `WorkspaceState::update_file` / `update_migration`, which purge the file's old contributions and insert the new ones in one operation ([E07 REQ-DATA-11](E07-data-model.md)). Extraction is per-file and pure; indexing is the workspace-wide step. This split is what lets pass 1 (extract one file) and pass 2 (rebuild the index) stay independent, as [E01](E01-architecture.md) requires.
+
+### 5.12 File-level facts
+
+Pass 1 parses each file once and also returns the file-level facts that the per-file `Model`/`Mixin` lists do not carry. `extract_file_facts(source, tree)` (in `src/parsing/facts.rs`) produces a `FileFacts` ([E07](E07-data-model.md)) with five collections:
+
+- **Declarative bases** — module-level classes (including inside module-level `if`/`try`/`with`) whose bases include `DeclarativeBase` or `DeclarativeBaseNoMeta` (any module prefix), plus module-level `X = declarative_base(...)` (legacy) and `X = registry(...).generate_base()`. Each records whether a naming convention is declared: a `metadata = MetaData(naming_convention=...)` in the class body, or a `metadata=` argument that is such a `MetaData` call or a module-level name bound to one.
+- **Query API uses** — `<recv>.query(...)` where the last segment of `<recv>` contains `session` (case-insensitive), and `<Name>.query` attribute access on a capitalized name not already counted as such a call. The range is the `query` identifier.
+- **SQLAlchemy aliases** — `import sqlalchemy as <alias>` for any alias other than `sa`.
+- **Core tables** — `Table("name", ...)` and `<mod>.Table(...)`, assigned or not. Each records the first string argument as its name, the `schema=` string argument, and one entry per positional `Column("name", ...)`/`<mod>.Column(...)`. A column with a `ForeignKey("[schema.]table.column")` argument records the table (the segment before the column) and the column.
+- **Attribute writes** — `<expr>.<attr>.append|extend|add|remove|discard|insert(...)` and `<expr>.<attr> = ...` / `<expr>.<attr> += ...`. All sites are recorded; consumers filter by receiver.
+
+All ranges are UTF-8 byte positions of the identifier or string literal the fact names.
 
 ## 7. Visualizations
 
@@ -394,6 +436,7 @@ Each row is tested twice — plain and aliased — and both must yield the same 
 | REQ-EXTRACT-08a/b/c/d | Annotated, forward-ref/lambda/quoted, nullability/cardinality tests |
 | REQ-EXTRACT-09 | base resolution + `MetaData` (plain + aliased + cross-file) |
 | REQ-EXTRACT-10 / 11 | Alembic extraction + atomic index handoff |
+| REQ-EXTRACT-12 | `create_table` columns (aliased `Column`, constraints skipped, opaque flag, `new_column_name`, batch ops); `RevisionRef` shapes; string-kwarg tokenizer (`desc(…)`, `.desc()` tail, f-string skipped, unterminated string) — unit tests in F13/F17/F20/F21 §11 |
 
 ## 16. Cross-References
 
@@ -402,6 +445,10 @@ Each row is tested twice — plain and aliased — and both must yield the same 
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.6: class discovery walks control blocks and decorated classes; only `Mapped`-family annotations and column/relationship calls declare attributes (`ClassVar`/plain annotations skipped); non-SQLAlchemy classes are not mixins and attribute-free subclasses of external bases are (REQ-EXTRACT-06b); `__tablename__` constants, `__table_args__` constraints resolved through bindings with per-kind arguments and `schema` (06c); `Column.key`/`doc`/`comment`/`sql_type`, `type_annotation_map` (06d, 08b); `@declared_attr` members, `methods`, `has_repr`, `association_proxies` (06e); explicit `nullable=` wins and any Optional is nullable (08d); same-file STI subclasses are models. Beads `mr4`, `zzf.*`, `ryy`, `6ue`.
+- **2026-12-01** — REQ-EXTRACT-12: extract `create_table` columns (+ opaque flag, `new_column_name`, batch attribution), `RevisionRef`s from `down_revision`/`depends_on`, and relationship string-kwarg values with `Model.attr` mentions, for F17/F18/F19/F20/F21. Beads `njq.1`, `njq.3`, `njq.11`.
+- **2026-12-01** — linking: cross-file table-less subclasses are promoted to models (STI / W101), `origin` and `declarative_root` are set, indexes keep per-file ownership, alias index pruned per file; `extract_migration` takes the file stem (message fallback).
+- **2026-12-01** — §5.12: file-level facts (`extract_file_facts`) — declarative bases, legacy `query` API uses, `import sqlalchemy as <alias>`, Core `Table(...)` declarations with columns and foreign keys, and attribute write sites — extracted from the same pass 1 parse.
 - **2026-12-01** — REQ-EXTRACT-10: migration extraction covers assignments, nested blocks, `batch_alter_table`, list `down_revision`, `branch_labels`/`depends_on`; message prefers a first-statement docstring, else the filename slug.
 - **2026-12-01** — v0.5: bases imported from other files are linked in pass 2 through the per-file `Mixin` index into `Model.inherited`, resolved by same file, then unique name (§5.9); quoted unions, module-qualified `typing.Optional`/`typing.List` and keyed `dict`/`Mapping` collections resolve their relationship target (§5.7).
 - **2026-09-30** — v0.4: the class-body walk reads `x = Column(...)`, `__table__`, `__abstract__` and `__mapper_args__` primary keys (§5.4); dotted names through a from-import binding resolve (§5.5); aliases cover PEP 695, qualified calls and nested aliases, merge with a value-side `mapped_column`, and an unreadable imported alias is marked `unresolved_alias` (§5.6); `MappedAsDataclass` is a mixin and same-file mixin/abstract bases are inherited (§5.9).

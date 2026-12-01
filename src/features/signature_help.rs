@@ -32,13 +32,14 @@ const OP_SIGNATURES: &[SigInfo] = &[
         ],
     },
     SigInfo {
-        label: "op.alter_column(table_name, column_name, *, nullable=None, new_column_name=None, type_=None, existing_type=None)",
+        label: "op.alter_column(table_name, column_name, *, nullable=None, new_column_name=None, type_=None, server_default=None, existing_type=None)",
         params: &[
             ("table_name", "Table containing the column."),
             ("column_name", "Column to alter."),
             ("nullable=None", "New nullable setting."),
             ("new_column_name=None", "Rename the column."),
             ("type_=None", "New type for the column."),
+            ("server_default=None", "New server-side default expression."),
             ("existing_type=None", "Current type (required by some DBs)."),
         ],
     },
@@ -204,101 +205,140 @@ const MC_SIG: SigInfo = SigInfo {
 
 // ── Text helpers ──────────────────────────────────────────────────────────────
 
-/// Return the base name of the innermost unclosed call in `prefix`, plus the
-/// byte offset of its opening `(`.
-fn innermost_call(prefix: &str) -> Option<(String, usize)> {
-    let mut stack: Vec<usize> = Vec::new();
-    let mut in_str = false;
-    let mut str_char = b'"';
-    let bytes = prefix.as_bytes();
+/// The innermost named call enclosing the cursor, found by scanning the source text before
+/// the cursor across lines.
+struct CallCtx<'a> {
+    /// Dotted callee name, e.g. `sa.ForeignKey`.
+    full_name: &'a str,
+    /// Top-level commas between the opening `(` and the cursor.
+    active: u32,
+    /// Byte offset where the current argument starts.
+    arg_start: usize,
+}
 
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if b == str_char {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' | b'\'' => {
-                    in_str = true;
-                    str_char = b;
-                }
-                b'(' => stack.push(i),
-                b')' => {
-                    stack.pop();
-                }
-                _ => {}
-            }
-        }
-    }
+struct Frame {
+    bracket: u8,
+    pos: usize,
+    commas: u32,
+    arg_start: usize,
+}
 
-    let open = *stack.last()?;
-    let before = &prefix[..open];
-    let trimmed = before.trim_end_matches(|c: char| c.is_whitespace());
+/// Dotted name immediately before the `(` at byte offset `open`.
+fn callee_before(text: &str, open: usize) -> &str {
+    let trimmed = text[..open].trim_end_matches(char::is_whitespace);
     let start = trimmed
         .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
-        .map(|i| i + 1)
+        .map(|i| i + trimmed[i..].chars().next().map_or(1, char::len_utf8))
         .unwrap_or(0);
-    let name = &trimmed[start..];
-    if name.is_empty() {
+    &trimmed[start..]
+}
+
+/// Scan `prefix` (all text before the cursor) tracking brackets of every kind, strings
+/// (including triple-quoted) and comments, and return the innermost named call. Commas
+/// nested inside `[...]`, `{...}`, `(...)` or strings do not count.
+fn enclosing_call(prefix: &str) -> Option<CallCtx<'_>> {
+    let b = prefix.as_bytes();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            q @ (b'"' | b'\'') => {
+                let triple = b[i..].starts_with(&[q, q, q]);
+                i += if triple { 3 } else { 1 };
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if triple {
+                        if b[i..].starts_with(&[q, q, q]) {
+                            i += 3;
+                            break;
+                        }
+                    } else if b[i] == q {
+                        i += 1;
+                        break;
+                    } else if b[i] == b'\n' {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            c @ (b'(' | b'[' | b'{') => stack.push(Frame {
+                bracket: c,
+                pos: i,
+                commas: 0,
+                arg_start: i + 1,
+            }),
+            b')' | b']' | b'}' => {
+                stack.pop();
+            }
+            b',' => {
+                if let Some(top) = stack.last_mut() {
+                    top.commas += 1;
+                    top.arg_start = i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    stack.iter().rev().find_map(|f| {
+        if f.bracket != b'(' {
+            return None;
+        }
+        let full_name = callee_before(prefix, f.pos);
+        if full_name.is_empty() {
+            return None;
+        }
+        Some(CallCtx {
+            full_name,
+
+            active: f.commas,
+            arg_start: f.arg_start.min(prefix.len()),
+        })
+    })
+}
+
+/// When the cursor is inside a keyword argument (`key=`), return the key name so
+/// we can match it against parameter labels for REQ-SIG-09.
+fn kwarg_key(arg_text: &str) -> Option<String> {
+    let trimmed = arg_text.trim_start();
+    let key: String = trimmed
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if key.is_empty() {
         return None;
     }
-    let base = name.split('.').next_back().unwrap_or(name).to_string();
-    Some((base, open))
+    let rest = trimmed[key.len()..].trim_start();
+    (rest.starts_with('=') && !rest.starts_with("==")).then_some(key)
 }
 
-/// Count top-level commas from `open` (the `(` position) to the end of `prefix`.
-fn active_param_from_open(prefix: &str, open: usize) -> u32 {
-    let mut depth = 0i32;
-    let mut commas = 0u32;
-    let mut in_str = false;
-    let mut str_char = b'"';
-    for &b in &prefix.as_bytes()[open..] {
-        if in_str {
-            if b == str_char {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' | b'\'' => {
-                    in_str = true;
-                    str_char = b;
-                }
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                b',' if depth == 1 => commas += 1,
-                _ => {}
-            }
-        }
-    }
-    commas
-}
-
-/// When cursor is inside a keyword argument (`key=`), return the key name so
-/// we can match it against parameter labels for REQ-SIG-09.
-fn kwarg_key_at_cursor(prefix: &str, open: usize) -> Option<String> {
-    let inner = &prefix[open..];
-    let after_last_comma = inner
-        .rfind([',', '('])
-        .map(|i| &inner[i + 1..])
-        .unwrap_or(inner);
-    let trimmed = after_last_comma.trim_start();
-    if let Some(eq_pos) = trimmed.find('=') {
-        let key: String = trimmed[..eq_pos]
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if !key.is_empty() {
-            return Some(key);
-        }
-    }
-    None
+/// Index of the parameter whose label is `key=` in a static signature.
+fn static_kwarg_index(sig: &SigInfo, key: &str) -> Option<u32> {
+    sig.params
+        .iter()
+        .position(|(p, _)| p.trim_end_matches('=') == key)
+        .map(|i| i as u32)
 }
 
 fn col_param_label(name: &str, mt: &MappedType, args: &ColumnArgs) -> String {
     let optional = args.nullable || args.default.is_some() || args.server_default.is_some();
     if optional {
-        format!("{name}: Optional[{mt}] = …")
+        if matches!(mt, MappedType::Optional(_)) {
+            format!("{name}: {mt} = …")
+        } else {
+            format!("{name}: Optional[{mt}] = …")
+        }
     } else {
         format!("{name}: {mt}")
     }
@@ -313,19 +353,36 @@ fn col_param_doc(args: &ColumnArgs) -> &'static str {
 
 fn synthesize_constructor(
     model_name: &str,
-    prefix: &str,
-    open: usize,
+    arg_text: &str,
+    active_commas: u32,
     state: &WorkspaceState,
 ) -> Option<SignatureHelp> {
-    let loc = state.model_index.get(model_name)?;
-    let uri = loc.uri.clone();
-    drop(loc);
-    let file_models = state.file_models.get(&uri)?;
-    let model = file_models.iter().find(|m| m.name == model_name)?;
+    let (_, model) = state.find_model(model_name)?;
 
-    // Sort columns by declaration line for stable order
-    let mut cols: Vec<_> = model.columns.values().collect();
-    cols.sort_by_key(|c| (c.name_range.start_line, c.name_range.start_col));
+    // Inherited columns first (base-class order), then the model's own, each in
+    // declaration order; a declared column overrides an inherited one of the same name.
+    let mut inherited: Vec<_> = model
+        .inherited
+        .columns
+        .values()
+        .filter(|c| !model.columns.contains_key(&c.name))
+        .collect();
+    inherited.sort_by(|a, b| {
+        (a.name_range.start_line, a.name_range.start_col, &a.name).cmp(&(
+            b.name_range.start_line,
+            b.name_range.start_col,
+            &b.name,
+        ))
+    });
+    let mut own: Vec<_> = model.columns.values().collect();
+    own.sort_by(|a, b| {
+        (a.name_range.start_line, a.name_range.start_col, &a.name).cmp(&(
+            b.name_range.start_line,
+            b.name_range.start_col,
+            &b.name,
+        ))
+    });
+    let cols: Vec<_> = inherited.into_iter().chain(own).collect();
 
     let param_labels: Vec<String> = cols
         .iter()
@@ -335,8 +392,9 @@ fn synthesize_constructor(
 
     let parameters: Vec<ParameterInformation> = cols
         .iter()
-        .map(|c| ParameterInformation {
-            label: ParameterLabel::Simple(col_param_label(&c.name, &c.mapped_type, &c.args)),
+        .zip(&param_labels)
+        .map(|(c, l)| ParameterInformation {
+            label: ParameterLabel::Simple(l.clone()),
             documentation: Some(tower_lsp_server::ls_types::Documentation::String(
                 col_param_doc(&c.args).into(),
             )),
@@ -344,15 +402,12 @@ fn synthesize_constructor(
         .collect();
 
     // REQ-SIG-09: if inside a kwarg, find that column's index
-    let positional = active_param_from_open(prefix, open);
-    let active = if let Some(key) = kwarg_key_at_cursor(prefix, open) {
-        cols.iter()
-            .position(|c| c.name == key)
-            .map(|i| i as u32)
-            .unwrap_or(positional)
-    } else {
-        positional.min(cols.len().saturating_sub(1) as u32)
-    };
+    let last = cols.len().saturating_sub(1) as u32;
+    let active = kwarg_key(arg_text)
+        .and_then(|key| cols.iter().position(|c| c.name == key))
+        .map(|i| i as u32)
+        .unwrap_or(active_commas)
+        .min(last);
 
     Some(SignatureHelp {
         signatures: vec![SignatureInformation {
@@ -397,61 +452,60 @@ fn static_sig(sig: &SigInfo, active: u32) -> SignatureHelp {
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
+/// All text of `source` before `pos` (character column converted to a byte offset).
+fn text_before(source: &str, pos: Position) -> Option<&str> {
+    let mut offset = 0usize;
+    let mut lines = source.split_inclusive('\n');
+    for _ in 0..pos.line {
+        offset += lines.next()?.len();
+    }
+    let line = lines.next().unwrap_or("");
+    let content = line.trim_end_matches(['\n', '\r']);
+    let col = crate::util::positions::safe_byte_col(content, pos.character as usize);
+    Some(&source[..offset + col])
+}
+
 pub fn provide_signature_help(
     _uri: &Uri,
     source: &str,
     pos: Position,
     state: &WorkspaceState,
 ) -> Option<SignatureHelp> {
-    let line = source.lines().nth(pos.line as usize)?;
-    let col = crate::util::positions::safe_byte_col(line, pos.character as usize);
-    let prefix = &line[..col];
-
-    let (base_name, open) = innermost_call(prefix)?;
-    let active = active_param_from_open(prefix, open);
+    let prefix = text_before(source, pos)?;
+    let call = enclosing_call(prefix)?;
+    let base_name = call.full_name.rsplit('.').next().unwrap_or(call.full_name);
+    let active = call.active;
+    let arg_text = &prefix[call.arg_start..];
 
     // Dispatch on base name
-    match base_name.as_str() {
+    match base_name {
         "ForeignKey" => Some(static_sig(&FK_SIG, active)),
         "relationship" => {
             // REQ-SIG-09: kwarg-aware active param for relationship too
-            let active_kw = if let Some(key) = kwarg_key_at_cursor(prefix, open) {
-                REL_SIG
-                    .params
-                    .iter()
-                    .position(|(p, _)| p.starts_with(&key))
-                    .map(|i| i as u32)
-                    .unwrap_or(active)
-            } else {
-                active
-            };
+            let active_kw = kwarg_key(arg_text)
+                .and_then(|key| static_kwarg_index(&REL_SIG, &key))
+                .unwrap_or(active);
             Some(static_sig(&REL_SIG, active_kw))
         }
-        "mapped_column" => Some(static_sig(&MC_SIG, active)),
+        "mapped_column" => {
+            let active_kw = kwarg_key(arg_text)
+                .and_then(|key| static_kwarg_index(&MC_SIG, &key))
+                .unwrap_or(active);
+            Some(static_sig(&MC_SIG, active_kw))
+        }
         // op.* — only in Alembic context
         name if source.contains("op.") => {
-            // Check if this is actually an op.* call by looking at the prefix
-            let full_name = {
-                // Re-extract to get the dotted name
-                let before = &prefix[..open];
-                let trimmed = before.trim_end_matches(char::is_whitespace);
-                let start = trimmed
-                    .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
-                    .map(|i| i + 1)
-                    .unwrap_or(0);
-                trimmed[start..].to_string()
-            };
-            if let Some(op_name) = full_name.strip_prefix("op.") {
+            if let Some(op_name) = call.full_name.strip_prefix("op.") {
                 let sig = OP_SIGNATURES
                     .iter()
                     .find(|s| s.label.starts_with(&format!("op.{op_name}(")))?;
                 Some(static_sig(sig, active))
             } else {
                 // Not an op call — try model constructor
-                synthesize_constructor(name, prefix, open, state)
+                synthesize_constructor(name, arg_text, active, state)
             }
         }
-        name => synthesize_constructor(name, prefix, open, state),
+        name => synthesize_constructor(name, arg_text, active, state),
     }
 }
 
@@ -673,5 +727,88 @@ mod tests {
         let u = uri("file:///plain.py");
         let src = "x х y";
         assert!(provide_signature_help(&u, src, pos(0, 3), &state).is_none());
+    }
+
+    #[test]
+    fn sig_03_continuation_line_counts_across_lines() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///user.py");
+        let src =
+            "    posts = relationship(\n        \"Post\",\n        foreign_keys=[a, b], \n        ";
+        let help = provide_signature_help(&u, src, pos(3, 8), &state).unwrap();
+        assert!(help.signatures[0].label.contains("relationship(target"));
+        assert_eq!(help.active_parameter, Some(2));
+    }
+
+    #[test]
+    fn sig_03_commas_in_brackets_and_strings_ignored() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///user.py");
+        let src =
+            "x = relationship(\"Post\", foreign_keys=[a, b], order_by={1: 2, 3: 4}, lazy=\"a,b\", ";
+        let help = provide_signature_help(&u, src, pos(0, src.len() as u32), &state).unwrap();
+        assert_eq!(help.active_parameter, Some(4));
+    }
+
+    #[test]
+    fn sig_08_no_double_optional() {
+        let args = ColumnArgs::default();
+        let mt = MappedType::Optional(Box::new(MappedType::Str));
+        assert_eq!(col_param_label("bio", &mt, &args), "bio: Optional[str] = …");
+    }
+
+    fn user_model() -> crate::model::types::Model {
+        crate::model::types::Model {
+            name: "User".to_string(),
+            table_name: Some("users".to_string()),
+            bases: vec![],
+            inherited: Default::default(),
+            columns: HashMap::new(),
+            relationships: HashMap::new(),
+            table_args: vec![],
+            duplicate_columns: vec![],
+            docstring: None,
+            name_range: rng(0, 6, 0, 10),
+            full_range: rng(0, 0, 20, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn sig_09_kwarg_branch_clamped() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///user.py");
+        let mut model = user_model();
+        model.columns.insert(
+            "id".into(),
+            col("id", MappedType::Int, false, rng(1, 4, 1, 6)),
+        );
+        state.update_file(&u, vec![model]);
+        let src = "u = User(zzz=1, yyy=2, xxx=";
+        let help = provide_signature_help(&u, src, pos(0, src.len() as u32), &state).unwrap();
+        assert_eq!(help.active_parameter, Some(0));
+    }
+
+    #[test]
+    fn sig_07_constructor_includes_inherited_columns() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///user.py");
+        let mut model = user_model();
+        model.columns.insert(
+            "email".into(),
+            col("email", MappedType::Str, false, rng(5, 4, 5, 9)),
+        );
+        model.inherited.columns.insert(
+            "id".into(),
+            col("id", MappedType::Int, false, rng(2, 4, 2, 6)),
+        );
+        state.update_file(&u, vec![model]);
+        let src = "u = User(";
+        let help = provide_signature_help(&u, src, pos(0, src.len() as u32), &state).unwrap();
+        assert_eq!(help.signatures[0].label, "User(id: int, email: str)");
     }
 }

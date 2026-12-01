@@ -566,7 +566,7 @@ def downgrade(): pass
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(src, None).unwrap();
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         assert_eq!(mf.revision.as_deref(), Some("abc123"));
 
         let state = WorkspaceState::new();
@@ -590,7 +590,7 @@ def downgrade(): pass
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(src, None).unwrap();
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         let op = mf
             .op_calls
             .iter()
@@ -623,7 +623,7 @@ def downgrade(): pass
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(src, None).unwrap();
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         let op = mf
             .op_calls
             .iter()
@@ -650,7 +650,7 @@ def downgrade(): pass
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(src, None).unwrap();
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         let op = mf
             .op_calls
             .iter()
@@ -708,7 +708,7 @@ def downgrade(): pass
                     .set_language(&tree_sitter_python::LANGUAGE.into())
                     .unwrap();
                 let tree = parser.parse(&src, None).unwrap();
-                if let Some(mf) = extract_migration(&src, &tree) {
+                if let Some(mf) = extract_migration(&src, &tree, None) {
                     let u: tower_lsp_server::ls_types::Uri =
                         format!("file://{}", path.display()).parse().unwrap();
                     state.update_migration(&u, mf);
@@ -747,7 +747,7 @@ def downgrade(): pass
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(src, None).unwrap();
-        let mf = extract_migration(src, &tree).unwrap();
+        let mf = extract_migration(src, &tree, None).unwrap();
         let state = WorkspaceState::new();
         state
             .revision_index

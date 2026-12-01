@@ -1,6 +1,9 @@
 use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
 
-use crate::state::WorkspaceState;
+use crate::{
+    model::types::{Column, Model},
+    state::WorkspaceState,
+};
 
 // ── Range helpers ─────────────────────────────────────────────────────────────
 
@@ -17,83 +20,109 @@ fn lsp_range(r: crate::model::types::Range) -> Range {
     }
 }
 
+/// End-inclusive containment: a caret directly after an identifier still counts as on it.
 fn pos_in(pos: Position, r: crate::model::types::Range) -> bool {
     let after =
         pos.line > r.start_line || (pos.line == r.start_line && pos.character >= r.start_col);
-    let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character < r.end_col);
+    let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character <= r.end_col);
     after && before
 }
 
 // ── Reference collectors ──────────────────────────────────────────────────────
 
-fn collect_model_refs(
-    model_name: &str,
-    table_name: Option<&str>,
+/// Snapshot of every file's models, so no map guard is held while resolving through `state`.
+fn snapshot_models(state: &WorkspaceState) -> Vec<(Uri, Vec<Model>)> {
+    state
+        .file_models
+        .iter()
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect()
+}
+
+fn push_unique(out: &mut Vec<Location>, loc: Location) {
+    if !out.contains(&loc) {
+        out.push(loc);
+    }
+}
+
+/// Location in the file the attribute is declared in (the base file for inherited ones).
+fn declared_in(origin: &Option<Uri>, file_uri: &Uri) -> Uri {
+    origin.clone().unwrap_or_else(|| file_uri.clone())
+}
+
+/// Foreign keys (declared or inherited) that resolve to `target_model`, optionally to the
+/// column with attribute name `col_name`.
+fn collect_fk_refs(
+    target_model: &str,
+    col_name: Option<&str>,
+    snapshot: &[(Uri, Vec<Model>)],
     state: &WorkspaceState,
-) -> Vec<Location> {
-    let mut out = Vec::new();
-    for entry in state.file_models.iter() {
-        let uri = entry.key().clone();
-        let file_models = entry.value().clone();
-        for m in &file_models {
-            for col in m.columns.values() {
-                if let Some(ref fk) = col.foreign_key {
-                    let matches_table = table_name.is_some_and(|t| fk.table == t);
-                    let matches_class = fk.table == model_name;
-                    if matches_table || matches_class {
-                        out.push(Location {
-                            uri: uri.clone(),
+    out: &mut Vec<Location>,
+) {
+    for (uri, models) in snapshot {
+        for m in models {
+            for col in m.all_columns() {
+                let Some(fk) = &col.foreign_key else {
+                    continue;
+                };
+                let Some((_, tm, tc)) = state.resolve_fk_target(fk) else {
+                    continue;
+                };
+                let col_ok = col_name.is_none_or(|n| tc.as_ref().is_some_and(|c| c.name == n));
+                if tm.name == target_model && col_ok {
+                    push_unique(
+                        out,
+                        Location {
+                            uri: declared_in(&col.origin, uri),
                             range: lsp_range(fk.range),
-                        });
-                    }
+                        },
+                    );
                 }
             }
-            for rel in m.relationships.values() {
+        }
+    }
+}
+
+fn collect_model_refs(model_name: &str, state: &WorkspaceState) -> Vec<Location> {
+    let mut out = Vec::new();
+    let snapshot = snapshot_models(state);
+    collect_fk_refs(model_name, None, &snapshot, state, &mut out);
+    for (uri, models) in &snapshot {
+        for m in models {
+            for rel in m
+                .relationships
+                .values()
+                .chain(m.inherited.relationships.values())
+            {
                 if rel.target_model == model_name {
-                    if let Some(target_range) = rel.target_range {
-                        out.push(Location {
-                            uri: uri.clone(),
-                            range: lsp_range(target_range),
-                        });
-                    }
+                    // Annotation-only relationships have no target string: use the name.
+                    push_unique(
+                        &mut out,
+                        Location {
+                            uri: declared_in(&rel.origin, uri),
+                            range: lsp_range(rel.target_range.unwrap_or(rel.name_range)),
+                        },
+                    );
                 }
             }
             if m.bases.iter().any(|b| b == model_name) {
-                out.push(Location {
-                    uri: uri.clone(),
-                    range: lsp_range(m.name_range),
-                });
+                push_unique(
+                    &mut out,
+                    Location {
+                        uri: uri.clone(),
+                        range: lsp_range(m.name_range),
+                    },
+                );
             }
         }
     }
     out
 }
 
-fn collect_column_refs(
-    model_name: &str,
-    table_name: Option<&str>,
-    col_name: &str,
-    state: &WorkspaceState,
-) -> Vec<Location> {
+fn collect_column_refs(model_name: &str, col_name: &str, state: &WorkspaceState) -> Vec<Location> {
     let mut out = Vec::new();
-    for entry in state.file_models.iter() {
-        let uri = entry.key().clone();
-        let file_models = entry.value().clone();
-        for m in &file_models {
-            for col in m.columns.values() {
-                if let Some(ref fk) = col.foreign_key {
-                    let table_ok =
-                        table_name.is_some_and(|t| fk.table == t) || fk.table == model_name;
-                    if table_ok && fk.column == col_name {
-                        out.push(Location {
-                            uri: uri.clone(),
-                            range: lsp_range(fk.range),
-                        });
-                    }
-                }
-            }
-        }
-    }
+    let snapshot = snapshot_models(state);
+    collect_fk_refs(model_name, Some(col_name), &snapshot, state, &mut out);
     out
 }
 
@@ -103,20 +132,44 @@ fn collect_relationship_refs(
     state: &WorkspaceState,
 ) -> Vec<Location> {
     let mut out = Vec::new();
-    for entry in state.file_models.iter() {
-        let uri = entry.key().clone();
-        let file_models = entry.value().clone();
-        for m in &file_models {
-            for rel in m.relationships.values() {
+    for (uri, models) in snapshot_models(state) {
+        for m in &models {
+            for rel in m
+                .relationships
+                .values()
+                .chain(m.inherited.relationships.values())
+            {
                 if rel.target_model == owning_model
                     && rel.back_populates.as_deref() == Some(rel_name)
                 {
                     if let Some(bp_range) = rel.back_populates_range {
-                        out.push(Location {
-                            uri: uri.clone(),
-                            range: lsp_range(bp_range),
-                        });
+                        push_unique(
+                            &mut out,
+                            Location {
+                                uri: declared_in(&rel.origin, &uri),
+                                range: lsp_range(bp_range),
+                            },
+                        );
                     }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// References to a column declared on a mixin/base: FKs to that column on every model inheriting it.
+fn collect_mixin_column_refs(uri: &Uri, col: &Column, state: &WorkspaceState) -> Vec<Location> {
+    let mut out = Vec::new();
+    for (_, models) in snapshot_models(state) {
+        for m in &models {
+            let inherits_it =
+                m.inherited.columns.get(&col.name).is_some_and(|c| {
+                    c.origin.as_ref() == Some(uri) && c.name_range == col.name_range
+                });
+            if inherits_it {
+                for loc in collect_column_refs(&m.name, &col.name, state) {
+                    push_unique(&mut out, loc);
                 }
             }
         }
@@ -132,6 +185,33 @@ pub fn provide_references(
     include_declaration: bool,
     state: &WorkspaceState,
 ) -> Vec<Location> {
+    let with_declaration = |mut refs: Vec<Location>, range: crate::model::types::Range| {
+        if include_declaration {
+            refs.insert(
+                0,
+                Location {
+                    uri: uri.clone(),
+                    range: lsp_range(range),
+                },
+            );
+        }
+        refs
+    };
+
+    // Columns declared on a mixin/base class live outside `file_models`.
+    if let Some(mixins) = state.file_mixins.get(uri).map(|m| m.clone()) {
+        for mixin in &mixins {
+            for col in mixin.attributes.columns.values() {
+                if pos_in(pos, col.name_range) {
+                    return with_declaration(
+                        collect_mixin_column_refs(uri, col, state),
+                        col.name_range,
+                    );
+                }
+            }
+        }
+    }
+
     let file_models = match state.file_models.get(uri) {
         Some(m) => m.clone(),
         None => return vec![],
@@ -140,46 +220,26 @@ pub fn provide_references(
     for model in &file_models {
         // REQ-REF-01: model name range
         if pos_in(pos, model.name_range) {
-            let table = model.table_name.as_deref();
-            let mut refs = collect_model_refs(&model.name, table, state);
-            if include_declaration {
-                let def_loc = Location {
-                    uri: uri.clone(),
-                    range: lsp_range(model.name_range),
-                };
-                refs.insert(0, def_loc);
-            }
-            return refs;
+            return with_declaration(collect_model_refs(&model.name, state), model.name_range);
         }
 
         // REQ-REF-01: column name range
         for col in model.columns.values() {
             if pos_in(pos, col.name_range) {
-                let table = model.table_name.as_deref();
-                let mut refs = collect_column_refs(&model.name, table, &col.name, state);
-                if include_declaration {
-                    let def_loc = Location {
-                        uri: uri.clone(),
-                        range: lsp_range(col.name_range),
-                    };
-                    refs.insert(0, def_loc);
-                }
-                return refs;
+                return with_declaration(
+                    collect_column_refs(&model.name, &col.name, state),
+                    col.name_range,
+                );
             }
         }
 
         // REQ-REF-01: relationship name range
         for rel in model.relationships.values() {
             if pos_in(pos, rel.name_range) {
-                let mut refs = collect_relationship_refs(&model.name, &rel.name, state);
-                if include_declaration {
-                    let def_loc = Location {
-                        uri: uri.clone(),
-                        range: lsp_range(rel.name_range),
-                    };
-                    refs.insert(0, def_loc);
-                }
-                return refs;
+                return with_declaration(
+                    collect_relationship_refs(&model.name, &rel.name, state),
+                    rel.name_range,
+                );
             }
         }
     }
@@ -582,5 +642,104 @@ mod tests {
         let refs = provide_references(&u, pos(1, 5), false, &state);
         // "abstract" doesn't match "Abstract" (class name) or None (table name) so no match
         assert!(refs.is_empty());
+    }
+
+    // ── Inherited columns / annotation-only relationships ────────────────────
+
+    #[test]
+    fn caret_at_end_of_model_name_finds_references() {
+        let state = WorkspaceState::new();
+        let user_u = uri("file:///user.py");
+        state.update_file(
+            &user_u,
+            vec![simple_model("User", "users", rng(0, 6, 0, 10))],
+        );
+        let post_u = uri("file:///post.py");
+        let col = fk_col(
+            "author_id",
+            rng(3, 4, 3, 13),
+            "users",
+            "id",
+            rng(3, 30, 3, 45),
+        );
+        let mut post = simple_model("Post", "posts", rng(0, 6, 0, 10));
+        post.columns.insert("author_id".into(), col);
+        state.update_file(&post_u, vec![post]);
+
+        let refs = provide_references(&user_u, pos(0, 10), false, &state);
+        assert!(refs.iter().any(|l| l.uri == post_u));
+        assert!(provide_references(&user_u, pos(0, 11), false, &state).is_empty());
+    }
+
+    #[test]
+    fn fk_to_inherited_column_is_reference() {
+        let state = WorkspaceState::new();
+        let base_u = uri("file:///base.py");
+        let user_u = uri("file:///user.py");
+        let mut user = simple_model("User", "users", rng(0, 6, 0, 10));
+        let mut id = simple_col("id", rng(2, 4, 2, 6));
+        id.origin = Some(base_u.clone());
+        user.inherited.columns.insert("id".into(), id);
+        // A column declared in User itself so the cursor can sit on User.
+        state.update_file(&user_u, vec![user]);
+
+        let post_u = uri("file:///post.py");
+        let col = fk_col(
+            "author_id",
+            rng(3, 4, 3, 13),
+            "users",
+            "id",
+            rng(3, 30, 3, 45),
+        );
+        let mut post = simple_model("Post", "posts", rng(0, 6, 0, 10));
+        post.columns.insert("author_id".into(), col);
+        state.update_file(&post_u, vec![post]);
+
+        // Mixin in the base file declares `id`; refs on it include the FK via the inheriting model.
+        let mut mixin_cols = HashMap::new();
+        mixin_cols.insert("id".to_string(), simple_col("id", rng(2, 4, 2, 6)));
+        state.update_mixins(
+            &base_u,
+            vec![crate::model::types::Mixin {
+                name: "Base".into(),
+                bases: vec![],
+                attributes: crate::model::types::Attributes {
+                    columns: mixin_cols,
+                    relationships: HashMap::new(),
+                },
+                is_abstract: false,
+                name_range: Default::default(),
+                full_range: Default::default(),
+            }],
+        );
+        let refs = provide_references(&base_u, pos(2, 5), false, &state);
+        assert!(
+            refs.iter()
+                .any(|l| l.uri == post_u && l.range.start.line == 3),
+            "FK to inherited id: {refs:?}"
+        );
+    }
+
+    #[test]
+    fn annotation_only_relationship_is_model_reference() {
+        let state = WorkspaceState::new();
+        let user_u = uri("file:///user.py");
+        state.update_file(
+            &user_u,
+            vec![simple_model("User", "users", rng(0, 6, 0, 10))],
+        );
+        let post_u = uri("file:///post.py");
+        // No target_range: `author: Mapped["User"] = relationship(back_populates="posts")`.
+        let rel = simple_rel("author", "User", rng(6, 4, 6, 10), None);
+        let mut post = simple_model("Post", "posts", rng(0, 6, 0, 10));
+        post.relationships.insert("author".into(), rel);
+        state.update_file(&post_u, vec![post]);
+
+        let refs = provide_references(&user_u, pos(0, 7), false, &state);
+        assert!(
+            refs.iter().any(|l| l.uri == post_u
+                && l.range.start.line == 6
+                && l.range.start.character == 4)
+        );
     }
 }

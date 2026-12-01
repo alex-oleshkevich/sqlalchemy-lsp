@@ -7,7 +7,12 @@ use tower_lsp_server::ls_types::{
     Position, Range, TextEdit, Uri, WorkspaceEdit,
 };
 
-use crate::{model::types::Range as MRange, state::WorkspaceState};
+use tree_sitter::{Node, Point, Tree};
+
+use crate::{
+    model::types::{Model, Range as MRange, Relationship},
+    state::WorkspaceState,
+};
 
 // ── LSP range helpers ─────────────────────────────────────────────────────────
 
@@ -39,7 +44,7 @@ fn to_snake_case(s: &str) -> String {
         if ch.is_uppercase() && i != 0 {
             out.push('_');
         }
-        out.push(ch.to_lowercase().next().unwrap());
+        out.extend(ch.to_lowercase());
     }
     out
 }
@@ -112,7 +117,7 @@ pub fn provide_code_actions(
 
     let mut actions: Vec<CodeActionOrCommand> = Vec::new();
 
-    // Clone out of the DashMap: the loop below calls resolve_back_populates_counterpart,
+    // Clone out of the DashMap: the loop below calls plan_ca_04,
     // which re-locks file_models via get() on the same shard. Holding this Ref across it
     // deadlocks under a concurrent writer (write-preferring RwLock).
     let file_models = match state.file_models.get(uri).map(|m| m.clone()) {
@@ -153,13 +158,18 @@ pub fn provide_code_actions(
                     for rel in model.relationships.values() {
                         if let Some(bp_range) = rel.back_populates_range {
                             if diag_overlaps(diag, bp_range) {
-                                // Resolve counterpart
-                                if let Some(counterpart) = resolve_back_populates_counterpart(
-                                    &model.name,
-                                    &rel.name,
-                                    state,
-                                ) {
-                                    let title = format!("Fix `back_populates` to `{counterpart}`");
+                                if let Some(plan) = plan_ca_04(uri, &model.name, &rel.name, state) {
+                                    let title = match &plan {
+                                        Ca04Plan::ThisSide { counterpart } => {
+                                            format!("Fix `back_populates` to `{counterpart}`")
+                                        }
+                                        Ca04Plan::Counterpart {
+                                            model, rel, value, ..
+                                        } => format!(
+                                            "Set `back_populates` of `{model}.{}` to `{value}`",
+                                            rel.name
+                                        ),
+                                    };
                                     let data = ActionData {
                                         action_id: "CA-04".into(),
                                         uri: uri.to_string(),
@@ -217,9 +227,7 @@ pub fn provide_code_actions(
             if !range_overlaps_lsp(&params.range, rel.full_range) {
                 continue;
             }
-            if let Some(counterpart) =
-                resolve_back_populates_counterpart(&model.name, &rel.name, state)
-            {
+            if let Some(counterpart) = ca_06_counterpart(model, rel, state) {
                 let title = format!("Add `back_populates=\"{counterpart}\"`");
                 let data = ActionData {
                     action_id: "CA-06".into(),
@@ -245,34 +253,79 @@ fn range_overlaps_lsp(lsp: &Range, model_r: MRange) -> bool {
     lsp.start.line <= model_r.end_line && lsp.end.line >= model_r.start_line
 }
 
-fn resolve_back_populates_counterpart(
+/// The relationship on `target` that points back at `model_name` and may be paired with
+/// `rel_name`: unpaired, or already pointing back. Already-paired ones win; ties break by name.
+fn back_populates_candidate<'a>(
+    model_name: &str,
+    rel_name: &str,
+    target: &'a Model,
+) -> Option<&'a Relationship> {
+    target
+        .relationships
+        .values()
+        .chain(target.inherited.relationships.values())
+        .filter(|r| r.target_model == model_name)
+        .filter(|r| !(target.name == model_name && r.name == rel_name))
+        .filter(|r| r.back_populates.is_none() || r.back_populates.as_deref() == Some(rel_name))
+        .min_by(|a, b| {
+            (a.back_populates.is_none(), &a.name).cmp(&(b.back_populates.is_none(), &b.name))
+        })
+}
+
+/// REQ-CA-06: the counterpart attribute name to wire `rel` to, if any.
+fn ca_06_counterpart(model: &Model, rel: &Relationship, state: &WorkspaceState) -> Option<String> {
+    let (_, target) = state.find_model(&rel.target_model)?;
+    back_populates_candidate(&model.name, &rel.name, &target).map(|r| r.name.clone())
+}
+
+/// How REQ-CA-04 repairs a flagged `back_populates`.
+enum Ca04Plan {
+    /// The named attribute is missing on the target (W403): point THIS relationship at an
+    /// existing counterpart attribute.
+    ThisSide { counterpart: String },
+    /// The named counterpart exists but does not point back (W402): set the COUNTERPART's
+    /// `back_populates` to this relationship's name (the counterpart may live in another file).
+    Counterpart {
+        uri: Uri,
+        model: String,
+        rel: Box<Relationship>,
+        value: String,
+    },
+}
+
+fn plan_ca_04(
+    uri: &Uri,
     model_name: &str,
     rel_name: &str,
     state: &WorkspaceState,
-) -> Option<String> {
-    // Find the model
-    let loc = state.model_index.get(model_name)?;
-    let uri = loc.uri.clone();
-    drop(loc);
-    let file_models = state.file_models.get(&uri)?;
-    let model = file_models.iter().find(|m| m.name == model_name)?;
-    let rel = model.relationships.get(rel_name)?;
-    let target_name = rel.target_model.clone();
-    drop(file_models);
+) -> Option<Ca04Plan> {
+    let model = state
+        .file_models
+        .get(uri)
+        .and_then(|ms| ms.iter().find(|m| m.name == model_name).cloned())?;
+    let rel = model.relationship(rel_name)?;
+    let (target_uri, target) = state.find_model(&rel.target_model)?;
 
-    // Find the target model
-    let target_loc = state.model_index.get(&target_name)?;
-    let target_uri = target_loc.uri.clone();
-    drop(target_loc);
-    let target_models = state.file_models.get(&target_uri)?;
-    let target = target_models.iter().find(|m| m.name == target_name)?;
-
-    // Find the counterpart relationship: one that targets the source model
-    let counterpart = target
-        .relationships
-        .values()
-        .find(|r| r.target_model == model_name)?;
-    Some(counterpart.name.clone())
+    if let Some(cp) = rel
+        .back_populates
+        .as_deref()
+        .and_then(|bp| target.relationship(bp))
+    {
+        if (target.name == model.name && cp.name == rel.name)
+            || cp.back_populates.as_deref() == Some(rel.name.as_str())
+        {
+            return None;
+        }
+        return Some(Ca04Plan::Counterpart {
+            uri: cp.origin.clone().unwrap_or(target_uri),
+            model: target.name.clone(),
+            rel: Box::new(cp.clone()),
+            value: rel.name.clone(),
+        });
+    }
+    back_populates_candidate(model_name, rel_name, &target).map(|r| Ca04Plan::ThisSide {
+        counterpart: r.name.clone(),
+    })
 }
 
 // ── codeAction/resolve ────────────────────────────────────────────────────────
@@ -323,70 +376,72 @@ pub fn resolve_code_action(mut action: CodeAction, state: &WorkspaceState) -> Co
 
 // ── Fix implementations ───────────────────────────────────────────────────────
 
-/// REQ-CA-03: insert `    __tablename__ = "table_name"\n` after the class header.
+/// REQ-CA-03: insert `__tablename__ = "table_name"` as the first class-body statement
+/// (after the docstring when present), using the body's own indentation.
 fn build_ca_03_edit(uri: &Uri, model_name: &str, state: &WorkspaceState) -> Option<WorkspaceEdit> {
     let source = state.file_sources.get(uri)?.clone();
-    let file_models = state.file_models.get(uri)?;
-    let model = file_models.iter().find(|m| m.name == model_name)?;
+    let name_range = state
+        .file_models
+        .get(uri)?
+        .iter()
+        .find(|m| m.name == model_name)?
+        .name_range;
 
-    let table_name = to_snake_case(model_name) + "s";
+    let tree = parse_python(&source)?;
+    let class = find_class_node(&tree, name_range)?;
+    let body = class.child_by_field_name("body")?;
+    let mut c = body.walk();
+    let stmts: Vec<Node> = body
+        .named_children(&mut c)
+        .filter(|n| n.kind() != "comment")
+        .collect();
+    let first = *stmts.first()?;
 
-    // Find the end of the class header: scan from name_range.start_line for ':'
-    let header_line = model.name_range.start_line;
-    let insert_line = find_class_header_end(&source, header_line) + 1;
+    let mut cc = class.walk();
+    let colon_row = class
+        .children(&mut cc)
+        .find(|n| n.kind() == ":")?
+        .start_position()
+        .row;
+    let inline = first.start_position().row == colon_row;
+    let stmt = format!("__tablename__ = \"{}s\"", to_snake_case(model_name));
 
-    let edit = TextEdit {
-        range: Range {
-            start: Position {
-                line: insert_line,
-                character: 0,
-            },
-            end: Position {
-                line: insert_line,
-                character: 0,
-            },
-        },
-        new_text: format!("    __tablename__ = \"{table_name}\"\n"),
-    };
-    let mut changes = HashMap::new();
-    changes.insert(uri.clone(), vec![edit]);
-    Some(WorkspaceEdit::new(changes))
-}
+    let is_docstring = first.kind() == "expression_statement"
+        && first.named_child_count() == 1
+        && first.named_child(0).is_some_and(|n| n.kind() == "string");
 
-/// Scan source lines starting from `start_line` to find the line containing the class header `:`.
-fn find_class_header_end(source: &str, start_line: u32) -> u32 {
-    for (line_num, line) in source.lines().enumerate() {
-        let line_num = line_num as u32;
-        if line_num >= start_line && line.trim_end().ends_with(':') {
-            return line_num;
+    let (at, new_text) = match (is_docstring, inline) {
+        (false, true) => (point_pos(first.start_position()), format!("{stmt}; ")),
+        (false, false) => {
+            let row = first.start_position().row;
+            let line = source.lines().nth(row)?;
+            let indent = line.get(..first.start_position().column)?;
+            (
+                Position {
+                    line: row as u32,
+                    character: 0,
+                },
+                format!("{indent}{stmt}\n"),
+            )
         }
-    }
-    start_line
-}
-
-/// REQ-CA-04: replace back_populates string with the resolved counterpart name.
-fn build_ca_04_edit(
-    uri: &Uri,
-    model_name: &str,
-    rel_name: &str,
-    state: &WorkspaceState,
-) -> Option<WorkspaceEdit> {
-    let source = state.file_sources.get(uri)?.clone();
-    let file_models = state.file_models.get(uri)?;
-    let model = file_models.iter().find(|m| m.name == model_name)?;
-    let rel = model.relationships.get(rel_name)?;
-    let bp_range = rel.back_populates_range?;
-
-    let counterpart = resolve_back_populates_counterpart(model_name, rel_name, state)?;
-    let new_text = quoted(
-        &source,
-        bp_range.start_line,
-        bp_range.start_col,
-        &counterpart,
-    );
+        (true, true) => (point_pos(first.end_position()), format!("; {stmt}")),
+        (true, false) => {
+            let row = first.end_position().row;
+            let line = source.lines().nth(row)?;
+            let start_line = source.lines().nth(first.start_position().row)?;
+            let indent = start_line.get(..first.start_position().column)?;
+            (
+                Position {
+                    line: row as u32,
+                    character: line.len() as u32,
+                },
+                format!("\n{indent}{stmt}"),
+            )
+        }
+    };
 
     let edit = TextEdit {
-        range: lsp_range(bp_range),
+        range: Range { start: at, end: at },
         new_text,
     };
     let mut changes = HashMap::new();
@@ -394,7 +449,58 @@ fn build_ca_04_edit(
     Some(WorkspaceEdit::new(changes))
 }
 
-/// REQ-CA-06: append `, back_populates="…"` inside the relationship's closing paren.
+/// REQ-CA-04: repair a flagged `back_populates` (see [`Ca04Plan`]).
+fn build_ca_04_edit(
+    uri: &Uri,
+    model_name: &str,
+    rel_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+    match plan_ca_04(uri, model_name, rel_name, state)? {
+        Ca04Plan::ThisSide { counterpart } => {
+            let source = state.file_sources.get(uri)?.clone();
+            let bp_range = state
+                .file_models
+                .get(uri)?
+                .iter()
+                .find(|m| m.name == model_name)?
+                .relationship(rel_name)?
+                .back_populates_range?;
+            changes.insert(
+                uri.clone(),
+                vec![TextEdit {
+                    range: lsp_range(bp_range),
+                    new_text: quoted(
+                        &source,
+                        bp_range.start_line,
+                        bp_range.start_col,
+                        &counterpart,
+                    ),
+                }],
+            );
+        }
+        Ca04Plan::Counterpart {
+            uri: cp_uri,
+            rel: cp,
+            value,
+            ..
+        } => {
+            let source = state.file_sources.get(&cp_uri)?.clone();
+            let edits = match cp.back_populates_range {
+                Some(r) => vec![TextEdit {
+                    range: lsp_range(r),
+                    new_text: quoted(&source, r.start_line, r.start_col, &value),
+                }],
+                None => insert_back_populates_edits(&source, cp.full_range, &value)?,
+            };
+            changes.insert(cp_uri, edits);
+        }
+    }
+    Some(WorkspaceEdit::new(changes))
+}
+
+/// REQ-CA-06: add `back_populates="…"` to the relationship call.
 fn build_ca_06_edit(
     uri: &Uri,
     model_name: &str,
@@ -402,25 +508,16 @@ fn build_ca_06_edit(
     state: &WorkspaceState,
 ) -> Option<WorkspaceEdit> {
     let source = state.file_sources.get(uri)?.clone();
-    let file_models = state.file_models.get(uri)?;
-    let model = file_models.iter().find(|m| m.name == model_name)?;
-    let rel = model.relationships.get(rel_name)?;
+    let model = state
+        .file_models
+        .get(uri)
+        .and_then(|ms| ms.iter().find(|m| m.name == model_name).cloned())?;
+    let rel = model.relationship(rel_name)?;
+    let counterpart = ca_06_counterpart(&model, rel, state)?;
 
-    let counterpart = resolve_back_populates_counterpart(model_name, rel_name, state)?;
-
-    // Find the closing `)` of the relationship call by scanning from full_range end backwards
-    let close_pos = find_closing_paren_of_call(&source, rel.full_range)?;
-
-    let new_text = format!(", back_populates=\"{counterpart}\"");
-    let edit = TextEdit {
-        range: Range {
-            start: close_pos,
-            end: close_pos,
-        },
-        new_text,
-    };
+    let edits = insert_back_populates_edits(&source, rel.full_range, &counterpart)?;
     let mut changes = HashMap::new();
-    changes.insert(uri.clone(), vec![edit]);
+    changes.insert(uri.clone(), edits);
     Some(WorkspaceEdit::new(changes))
 }
 
@@ -452,30 +549,123 @@ fn build_ca_09_edit(
     Some(WorkspaceEdit::new(changes))
 }
 
-/// Scan `source` from `full_range.end` backward to find the position of the last `)` that
-/// closes the `relationship(...)` call. Returns the position just before that `)`.
-fn find_closing_paren_of_call(source: &str, full_range: MRange) -> Option<Position> {
-    // Collect lines from start to end of the full_range
-    let end_line = full_range.end_line as usize;
-    let lines: Vec<&str> = source.lines().collect();
-    if end_line >= lines.len() {
+// ── Tree helpers ──────────────────────────────────────────────────────────────
+
+fn parse_python(source: &str) -> Option<Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .ok()?;
+    parser.parse(source, None)
+}
+
+fn point_pos(p: Point) -> Position {
+    Position {
+        line: p.row as u32,
+        character: p.column as u32,
+    }
+}
+
+/// The `class_definition` whose name identifier is at `name_range`.
+fn find_class_node(tree: &Tree, name_range: MRange) -> Option<Node<'_>> {
+    let at = Point {
+        row: name_range.start_line as usize,
+        column: name_range.start_col as usize,
+    };
+    let mut node = tree.root_node().descendant_for_point_range(at, at)?;
+    loop {
+        if node.kind() == "class_definition"
+            && node
+                .child_by_field_name("name")
+                .is_some_and(|n| n.start_position() == at)
+        {
+            return Some(node);
+        }
+        node = node.parent()?;
+    }
+}
+
+/// Edits adding `back_populates="<value>"` after the last argument of the
+/// `relationship(...)` call assigned in `full_range`: no leading comma for an empty call,
+/// no extra comma after an existing trailing comma, and one-per-line layouts keep their
+/// indentation (the new argument goes on its own line).
+fn insert_back_populates_edits(
+    source: &str,
+    full_range: MRange,
+    value: &str,
+) -> Option<Vec<TextEdit>> {
+    let tree = parse_python(source)?;
+    let start = Point {
+        row: full_range.start_line as usize,
+        column: full_range.start_col as usize,
+    };
+    let end = Point {
+        row: full_range.end_line as usize,
+        column: full_range.end_col as usize,
+    };
+    let mut node = tree.root_node().descendant_for_point_range(start, end)?;
+    while node.kind() != "assignment" {
+        node = node.parent()?;
+    }
+    let call = node.child_by_field_name("right")?;
+    if call.kind() != "call" {
         return None;
     }
-
-    // Scan the end line backwards for ')'
-    let line = lines[end_line];
-    let end_col = if end_line == full_range.end_line as usize {
-        full_range.end_col as usize
-    } else {
-        line.len()
+    let args = call.child_by_field_name("arguments")?;
+    if args.kind() != "argument_list" {
+        return None;
+    }
+    let kw = format!("back_populates=\"{value}\"");
+    let insert = |at: Position, new_text: String| TextEdit {
+        range: Range { start: at, end: at },
+        new_text,
     };
-    let search_col = crate::util::positions::safe_byte_col(line, end_col);
 
-    // Search backwards for the last ')' on the end line
-    let pos = line[..search_col].rfind(')')?;
-    Some(Position {
-        line: full_range.end_line,
-        character: pos as u32,
+    let mut c = args.walk();
+    let items: Vec<Node> = args
+        .named_children(&mut c)
+        .filter(|n| n.kind() != "comment")
+        .collect();
+    let Some(&last) = items.last() else {
+        let open = Position {
+            line: args.start_position().row as u32,
+            character: args.start_position().column as u32 + 1,
+        };
+        return Some(vec![insert(open, kw)]);
+    };
+
+    let comma = last.next_sibling().filter(|n| n.kind() == ",");
+    let anchor = comma.unwrap_or(last);
+    let comment = anchor
+        .next_sibling()
+        .filter(|n| n.kind() == "comment" && n.start_position().row == anchor.end_position().row);
+    let line = source.lines().nth(last.start_position().row)?;
+    let prefix = line.get(..last.start_position().column)?;
+
+    if prefix.trim().is_empty() {
+        // One argument per line: the new argument gets its own line at the same indent.
+        let new_line = format!("\n{prefix}{kw}");
+        return Some(match (comma, comment) {
+            (Some(cm), None) => vec![insert(point_pos(cm.end_position()), format!("{new_line},"))],
+            (Some(_), Some(cmt)) => {
+                vec![insert(
+                    point_pos(cmt.end_position()),
+                    format!("{new_line},"),
+                )]
+            }
+            (None, None) => vec![insert(
+                point_pos(last.end_position()),
+                format!(",{new_line}"),
+            )],
+            (None, Some(cmt)) => vec![
+                insert(point_pos(last.end_position()), ",".to_string()),
+                insert(point_pos(cmt.end_position()), new_line),
+            ],
+        });
+    }
+    Some(match comma {
+        Some(cm) => vec![insert(point_pos(cm.end_position()), format!(" {kw}"))],
+        None => vec![insert(point_pos(last.end_position()), format!(", {kw}"))],
     })
 }
 
@@ -663,30 +853,127 @@ mod tests {
         assert_eq!(edits[0].range.start.line, 1);
     }
 
-    // ── REQ-CA-04: fix back_populates ────────────────────────────────────────
+    /// Apply edits to `src` (byte columns).
+    fn apply(src: &str, edits: &[TextEdit]) -> String {
+        use crate::util::positions::position_to_offset;
+        use tower_lsp_server::ls_types::PositionEncodingKind;
+        let enc = PositionEncodingKind::UTF8;
+        let mut spans: Vec<(usize, usize, &str)> = edits
+            .iter()
+            .map(|e| {
+                (
+                    position_to_offset(src, e.range.start, &enc),
+                    position_to_offset(src, e.range.end, &enc),
+                    e.new_text.as_str(),
+                )
+            })
+            .collect();
+        spans.sort_by_key(|s| s.0);
+        let mut out = src.to_string();
+        for (a, b, t) in spans.into_iter().rev() {
+            out.replace_range(a..b, t);
+        }
+        out
+    }
+
+    fn whole(src: &str, needle: &str) -> MRange {
+        let off = src.find(needle).expect("needle");
+        let pos = |o: usize| {
+            let line = src[..o].matches('\n').count() as u32;
+            let ls = src[..o].rfind('\n').map_or(0, |i| i + 1);
+            (line, (o - ls) as u32)
+        };
+        let (sl, sc) = pos(off);
+        let (el, ec) = pos(src.trim_end().len());
+        rng(sl, sc, el, ec)
+    }
+
+    // ── REQ-CA-03 edge cases ──────────────────────────────────────────────────
+
+    fn ca03_edit(src: &str, class_line: u32, name: &str) -> String {
+        let state = WorkspaceState::new();
+        let u = uri("file:///a.py");
+        let mut m = base_model(name, "t", class_line);
+        m.name_range = rng(class_line, 6, class_line, 6 + name.len() as u32);
+        state.update_file(&u, vec![m]);
+        state.file_sources.insert(u.clone(), src.to_string());
+        let we = build_ca_03_edit(&u, name, &state).expect("edit");
+        apply(src, &we.changes.unwrap()[&u])
+    }
 
     #[test]
-    fn req_ca_04_offered_for_w402() {
-        let state = WorkspaceState::new();
+    fn req_ca_03_header_comment_does_not_hit_next_class() {
+        let src = "class A(Base):  # c\n    id = 1\n\n\nclass B(Base):\n    id = 2\n";
+        assert_eq!(
+            ca03_edit(src, 0, "A"),
+            "class A(Base):  # c\n    __tablename__ = \"as\"\n    id = 1\n\n\nclass B(Base):\n    id = 2\n"
+        );
+    }
 
-        // Set up Post model with "author" rel pointing to User
+    #[test]
+    fn req_ca_03_goes_after_docstring_with_body_indent() {
+        let src = "class A(Base):\n  \"\"\"Doc.\"\"\"  # c\n  id = 1\n";
+        assert_eq!(
+            ca03_edit(src, 0, "A"),
+            "class A(Base):\n  \"\"\"Doc.\"\"\"  # c\n  __tablename__ = \"as\"\n  id = 1\n"
+        );
+        let only_doc = "class A(Base):\n    \"\"\"Doc.\"\"\"";
+        assert_eq!(
+            ca03_edit(only_doc, 0, "A"),
+            "class A(Base):\n    \"\"\"Doc.\"\"\"\n    __tablename__ = \"as\""
+        );
+    }
+
+    // ── REQ-CA-06 insertion (98e) ─────────────────────────────────────────────
+
+    fn insert_bp(src: &str, needle: &str) -> String {
+        let edits = insert_back_populates_edits(src, whole(src, needle), "posts").expect("edits");
+        apply(src, &edits)
+    }
+
+    #[test]
+    fn req_ca_06_empty_call_has_no_leading_comma() {
+        let src = "class P(Base):\n    author: Mapped[\"U\"] = relationship()\n";
+        assert_eq!(
+            insert_bp(src, "author"),
+            "class P(Base):\n    author: Mapped[\"U\"] = relationship(back_populates=\"posts\")\n"
+        );
+    }
+
+    #[test]
+    fn req_ca_06_trailing_comma_multiline_keeps_layout() {
+        let src = "class P(Base):\n    owner: Mapped[\"U\"] = relationship(\n        \"U\",\n        cascade=\"all\",\n    )\n";
+        assert_eq!(
+            insert_bp(src, "owner"),
+            "class P(Base):\n    owner: Mapped[\"U\"] = relationship(\n        \"U\",\n        cascade=\"all\",\n        back_populates=\"posts\",\n    )\n"
+        );
+        let no_comma = "class P(Base):\n    owner: Mapped[\"U\"] = relationship(\n        \"U\",\n        cascade=\"all\"\n    )\n";
+        assert_eq!(
+            insert_bp(no_comma, "owner"),
+            "class P(Base):\n    owner: Mapped[\"U\"] = relationship(\n        \"U\",\n        cascade=\"all\",\n        back_populates=\"posts\"\n    )\n"
+        );
+    }
+
+    #[test]
+    fn req_ca_06_single_line_trailing_comma() {
+        let src = "class P(Base):\n    owner: Mapped[\"U\"] = relationship(\"U\",)\n";
+        assert_eq!(
+            insert_bp(src, "owner"),
+            "class P(Base):\n    owner: Mapped[\"U\"] = relationship(\"U\", back_populates=\"posts\")\n"
+        );
+    }
+
+    #[test]
+    fn req_ca_06_skips_counterpart_paired_elsewhere() {
+        // Post.editor has no back_populates; User.posts already pairs with Post.author.
+        let state = WorkspaceState::new();
         let post_uri = uri("file:///post.py");
-        let mut post = base_model("Post", "posts", 2);
+        let mut post = base_model("Post", "posts", 0);
         post.relationships.insert(
-            "author".into(),
-            rel(
-                "author",
-                "User",
-                Some("wrong_posts"),     // wrong back_populates
-                Some(rng(4, 31, 4, 44)), // range of "wrong_posts" string including quotes
-                None,
-                None,
-                rng(4, 0, 4, 60),
-            ),
+            "editor".into(),
+            rel("editor", "User", None, None, None, None, rng(3, 0, 3, 60)),
         );
         state.update_file(&post_uri, vec![post]);
-
-        // Set up User model with "posts" rel pointing to Post
         let user_uri = uri("file:///user.py");
         let mut user = base_model("User", "users", 0);
         user.relationships.insert(
@@ -703,22 +990,15 @@ mod tests {
         );
         state.update_file(&user_uri, vec![user]);
 
-        let diag = dummy_diag("SQLA-W402", lsp_rng(4, 31, 4, 44));
-        let params = mk_params(post_uri, vec![diag], lsp_rng(4, 0, 4, 60));
-        let actions = provide_code_actions(&params, &state);
-        assert_eq!(actions.len(), 1);
-        if let CodeActionOrCommand::CodeAction(a) = &actions[0] {
-            assert!(a.title.contains("posts"), "title: {}", a.title);
-            assert_eq!(a.is_preferred, Some(true)); // Safe fix
-        } else {
-            panic!();
-        }
+        let params = mk_params(post_uri, vec![], lsp_rng(3, 0, 3, 60));
+        assert!(provide_code_actions(&params, &state).is_empty());
     }
 
-    #[test]
-    fn req_ca_04_resolve_replaces_string() {
-        let state = WorkspaceState::new();
+    // ── REQ-CA-04: fix back_populates ────────────────────────────────────────
 
+    /// Post.author (post.py) says back_populates="posts"; User.posts (user.py) says "wrong".
+    fn w402_state() -> (WorkspaceState, Uri, Uri, &'static str) {
+        let state = WorkspaceState::new();
         let post_uri = uri("file:///post.py");
         let mut post = base_model("Post", "posts", 2);
         post.relationships.insert(
@@ -726,7 +1006,7 @@ mod tests {
             rel(
                 "author",
                 "User",
-                Some("wrong"),
+                Some("posts"),
                 Some(rng(4, 31, 4, 38)),
                 None,
                 None,
@@ -735,6 +1015,7 @@ mod tests {
         );
         state.update_file(&post_uri, vec![post]);
 
+        let user_src = "class User(Base):\n    pass\n    posts = relationship(\"Post\", back_populates=\"wrong\")\n";
         let user_uri = uri("file:///user.py");
         let mut user = base_model("User", "users", 0);
         user.relationships.insert(
@@ -742,36 +1023,120 @@ mod tests {
             rel(
                 "posts",
                 "Post",
-                Some("author"),
+                Some("wrong"),
+                Some(rng(2, 48, 2, 55)),
                 None,
                 None,
-                None,
-                rng(2, 0, 2, 50),
+                rng(2, 4, 2, 50),
             ),
         );
         state.update_file(&user_uri, vec![user]);
+        state
+            .file_sources
+            .insert(user_uri.clone(), user_src.to_string());
+        (state, post_uri, user_uri, user_src)
+    }
 
-        let src = "class Post(Base):\n    pass\n    author = relationship(\"User\", back_populates=\"wrong\")\n".to_string();
-        state.file_sources.insert(post_uri.clone(), src);
+    #[test]
+    fn req_ca_04_offered_for_w402() {
+        let (state, post_uri, _, _) = w402_state();
+        let diag = dummy_diag("SQLA-W402", lsp_rng(4, 31, 4, 38));
+        let params = mk_params(post_uri, vec![diag], lsp_rng(4, 0, 4, 60));
+        let actions = provide_code_actions(&params, &state);
+        assert_eq!(actions.len(), 1);
+        if let CodeActionOrCommand::CodeAction(a) = &actions[0] {
+            assert!(
+                a.title.contains("posts") && a.title.contains("author"),
+                "title: {}",
+                a.title
+            );
+            assert_eq!(a.is_preferred, Some(true)); // Safe fix
+        } else {
+            panic!();
+        }
+    }
 
+    #[test]
+    fn req_ca_04_w402_edit_lands_on_counterpart_in_other_file() {
+        let (state, post_uri, user_uri, user_src) = w402_state();
         let diag = dummy_diag("SQLA-W402", lsp_rng(4, 31, 4, 38));
         let params = mk_params(post_uri.clone(), vec![diag], lsp_rng(4, 0, 4, 60));
-        let actions = provide_code_actions(&params, &state);
-        let action = if let CodeActionOrCommand::CodeAction(a) = actions.into_iter().next().unwrap()
+        let action = match provide_code_actions(&params, &state)
+            .into_iter()
+            .next()
+            .unwrap()
         {
-            a
-        } else {
-            panic!()
+            CodeActionOrCommand::CodeAction(a) => a,
+            _ => panic!(),
         };
-
-        let resolved = resolve_code_action(action, &state);
-        let edit = resolved.edit.expect("edit");
-        let changes = edit.changes.expect("changes");
-        let edits = &changes[&post_uri];
+        let changes = resolve_code_action(action, &state)
+            .edit
+            .expect("edit")
+            .changes
+            .expect("changes");
         assert!(
-            edits[0].new_text.contains("posts"),
-            "new_text: {}",
-            edits[0].new_text
+            !changes.contains_key(&post_uri),
+            "this side must not be touched"
+        );
+        assert_eq!(
+            apply(user_src, &changes[&user_uri]),
+            user_src.replace("\"wrong\"", "\"author\"")
+        );
+    }
+
+    #[test]
+    fn req_ca_04_w403_points_this_side_at_existing_counterpart() {
+        let state = WorkspaceState::new();
+        let post_uri = uri("file:///post.py");
+        let post_src = "class Post(Base):\n    pass\n    author = relationship(\"User\", back_populates=\"nope\")\n";
+        let mut post = base_model("Post", "posts", 0);
+        post.relationships.insert(
+            "author".into(),
+            rel(
+                "author",
+                "User",
+                Some("nope"),
+                Some(rng(2, 49, 2, 55)),
+                None,
+                None,
+                rng(2, 4, 2, 50),
+            ),
+        );
+        state.update_file(&post_uri, vec![post]);
+        state
+            .file_sources
+            .insert(post_uri.clone(), post_src.to_string());
+        let user_uri = uri("file:///user.py");
+        let mut user = base_model("User", "users", 0);
+        user.relationships.insert(
+            "zeta".into(),
+            rel("zeta", "Post", None, None, None, None, rng(2, 0, 2, 5)),
+        );
+        user.relationships.insert(
+            "posts".into(),
+            rel("posts", "Post", None, None, None, None, rng(3, 0, 3, 5)),
+        );
+        state.update_file(&user_uri, vec![user]);
+
+        let diag = dummy_diag("SQLA-W403", lsp_rng(2, 49, 2, 55));
+        let params = mk_params(post_uri.clone(), vec![diag], lsp_rng(2, 0, 2, 60));
+        let action = match provide_code_actions(&params, &state)
+            .into_iter()
+            .next()
+            .unwrap()
+        {
+            CodeActionOrCommand::CodeAction(a) => a,
+            _ => panic!(),
+        };
+        let changes = resolve_code_action(action, &state)
+            .edit
+            .unwrap()
+            .changes
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            apply(post_src, &changes[&post_uri]),
+            post_src.replace("\"nope\"", "\"posts\"")
         );
     }
 

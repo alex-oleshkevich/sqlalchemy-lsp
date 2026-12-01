@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.3   ·   **Last updated:** 2026-06-18
+> **Version:** 0.4   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The quick fixes the server offers to repair a SQLAlchemy finding — generate a `__tablename__`, fix a `back_populates`, add a missing foreign-key column, modernize a `backref` — each tagged Safe or Unsafe, resolved lazily, and byte-identical to what `check --fix` applies.
 >
@@ -122,13 +122,16 @@ These four are carried over from the legacy server, refined to the `SQLA-` codes
 
 **REQ-CA-03 — Generate `__tablename__` from a snake_case plural.**
 
-When `SQLA-W101` flags a model with no `__tablename__`, the fix inserts one as the first line of the class body. The table name is the model's class name converted to snake_case and pluralized with a trailing `s` — `User` → `"users"`, `BlogPost` → `"blog_posts"`. The edit inserts `    __tablename__ = "<name>"\n` at column 0 of the line after the class header, so it lands at the top of the body with four-space indentation. See the before/after in [§6.1](#61-quick-fix-menu-on-a-diagnostic) and [§6.2](#62-applying-generate-__tablename__).
+When `SQLA-W101` flags a model with no `__tablename__`, the fix inserts one as the first statement of the class body. The table name is the model's class name converted to snake_case and pluralized with a trailing `s` — `User` → `"users"`, `BlogPost` → `"blog_posts"`. The insertion point comes from the parse tree's class body block, not from scanning lines: the line goes before the body's first statement (after the docstring when one leads the body, and after a trailing comment on the class header line), using the body's own indentation; a one-line body (`class A(Base): pass`) gets `__tablename__ = "…"; ` prefixed on the same line. See the before/after in [§6.1](#61-quick-fix-menu-on-a-diagnostic) and [§6.2](#62-applying-generate-__tablename__).
 
 > **Note:** The pluralization is the simple trailing-`s` rule the legacy server used (`Category` → `"categorys"`, not `"categories"`). It is intentionally naive and predictable — the user edits the rare irregular case, and a predictable rule is what keeps the edit byte-identical to `check --fix`. The action title shows the exact name so there is no surprise.
 
 **REQ-CA-04 — Fix a `back_populates` to the resolved counterpart.**
 
-When `SQLA-W402` (mismatch) or `SQLA-W403` (not-found) flags a relationship's `back_populates`, the fix replaces the wrong string with the correct one. It resolves the relationship's target model through the index ([E07 §5.7](../foundations/E07-data-model.md#57-the-workspace-index)), finds the counterpart relationship on that model that points back at this one, and replaces the `back_populates` string literal with the counterpart's attribute name. For `clean-blog`, a `Post.author` that wrongly says `back_populates="post"` is rewritten to `back_populates="posts"`. The edit replaces only the string-literal range, so quoting and surrounding args are untouched.
+When `SQLA-W402` (mismatch) or `SQLA-W403` (not-found) flags a relationship's `back_populates`, the fix repairs the side that is actually wrong. It resolves the relationship's target model through the index ([E07 §5.7](../foundations/E07-data-model.md#57-the-workspace-index)).
+
+- **`SQLA-W402`** (the named counterpart exists but does not point back): the edit targets the **counterpart** relationship — possibly in another file, so the `WorkspaceEdit` may carry a different URI than the diagnostic's — setting its `back_populates` to this relationship's name. An existing value is replaced (string-literal range only, quoting preserved); an absent one is inserted with the REQ-CA-06 insertion rules. For `clean-blog`, `Post.author` says `back_populates="posts"` and `User.posts` says `back_populates="post"`: the fix rewrites `User.posts` to `back_populates="author"`. A relationship whose counterpart is itself (self-referential, same name) gets no action.
+- **`SQLA-W403`** (the named attribute does not exist on the target): the edit replaces THIS relationship's `back_populates` with an existing attribute of the target that points back at this model and is unpaired or already points back at this relationship. Candidates are sorted (already-paired first, then by name), so the choice is deterministic; with no candidate, no action is offered.
 
 **REQ-CA-05 — Add the missing foreign-key column for a relationship.**
 
@@ -136,7 +139,7 @@ When `SQLA-H406` flags a `relationship` whose two models share no foreign key, t
 
 **REQ-CA-06 — Proactively suggest a `back_populates` (refactor, no diagnostic).**
 
-This action is offered with no diagnostic attached. When the cursor sits inside a `relationship(...)` that has no `back_populates`, and the target model exposes a counterpart relationship pointing back at this model, the handler offers to wire the pair. It locates the closing paren of the `relationship` call from the parse tree and appends `, back_populates="<counterpart>"` just inside it. Because nothing is *wrong* — a one-sided relationship is valid — this is a `Refactor`, not a `QuickFix`, and it is the only action this feature offers off a cursor rather than a finding. When the counterpart can't be resolved, the action is not offered (P4).
+This action is offered with no diagnostic attached. When the cursor sits inside a `relationship(...)` that has no `back_populates`, and the target model exposes a counterpart relationship pointing back at this model, the handler offers to wire the pair. The counterpart must be unpaired or already point back at this relationship (a `User.posts` that pairs with `Post.author` is never offered to `Post.editor`); ties break by attribute name. The edit is built from the parse tree after the call's last argument: an empty call gets `back_populates="…"` with no leading comma; an existing trailing comma is not doubled; when the arguments are one per line, the new argument goes on its own line with the same indentation (and a trailing comma is kept if one was there); a comment trailing the last argument stays on its line. Because nothing is *wrong* — a one-sided relationship is valid — this is a `Refactor`, not a `QuickFix`, and it is the only action this feature offers off a cursor rather than a finding. When the counterpart can't be resolved, the action is not offered (P4).
 
 ### 5.4 The new-lint fixes
 
@@ -175,6 +178,36 @@ Actions return in a stable order, and they share the diagnostics engine so a fix
 **REQ-CA-20 — Actions return in catalog order; the fix engine is shared.**
 
 When a range carries more than one fixable diagnostic, the actions return in the catalog order of [§5.2](#52-the-fix-catalog) (by resolved code), so the menu is deterministic across editors and across runs. The fix functions live in the same engine that produces the diagnostics ([F01 §5.6](F01-orm-correctness-diagnostics.md#56-engine-ordering-and-parity)), so `check --fix` and the editor call the identical code path (REQ-CA-02).
+
+### 5.6 The `source.fixAll.sqlalchemy` action
+
+Besides the per-finding quick fixes, the server offers one document-wide action of kind `source.fixAll.sqlalchemy` that applies every **Safe** fix in the file at once — the editor-side counterpart of `sqlalchemy-lsp check --fix` ([F14](F14-cli-linter.md)), and the hook for `editor.codeActionsOnSave`. This resolves [OQ-CA-1](#14-open-questions--decisions).
+
+**REQ-CA-21 — `source.fixAll.sqlalchemy` is advertised and offered only on request, only when a Safe fix exists.**
+
+The server lists `source.fixAll.sqlalchemy` in `codeActionProvider.codeActionKinds` (alongside `quickfix` and `refactor`). It returns the action when `context.only` contains `source.fixAll.sqlalchemy` or its parent `source.fixAll` (kinds are hierarchical), and **not** when `only` is absent — an unfiltered request (cursor movement, lightbulb) would otherwise carry a document-wide action on every position. It is offered only when the document has at least one diagnostic whose code has a Safe fix registered ([§5.2](#52-the-fix-catalog)); otherwise the response omits it (no empty action). The title is `Fix all auto-fixable SQLAlchemy problems`.
+
+**REQ-CA-22 — The action applies exactly the Safe fixes, never Unsafe fixes or cursor refactors.**
+
+The fixes come from the live diagnostics engine for this document — not from `context.diagnostics` — so the result does not depend on which squiggles the editor happens to send, and matches `check --fix` on the same file. Only fixes whose `FixKind` is `Safe` ([REQ-CA-1A](#51-how-an-action-is-offered)) are included. Unsafe fixes (REQ-CA-03/05/08/09/10/11/12/16/17/18) and proactive refactors with no diagnostic (REQ-CA-06) are excluded. Diagnostics disabled by config, suppressed by `# noqa`, or excluded by `overrides` never produce a fix, because the engine never publishes them. Fixes whose edit touches another file are excluded: the action is document-scoped and its `WorkspaceEdit` carries edits for this URI only.
+
+**REQ-CA-23 — Fixes merge into one non-overlapping edit set, deterministically.**
+
+All collected Safe fixes' text edits are ordered by start offset, then by [catalog order](#52-the-fix-catalog) of the resolving code. A fix is accepted greedily if none of its edits overlaps — or is an insertion at the same offset as — an edit of an already-accepted fix; otherwise the whole fix is **skipped** (a fix is atomic: all its edits or none). The accepted edits form a single `WorkspaceEdit` for the document. Skipped fixes are not lost: after the client applies the edit and the server relinks, their diagnostics re-publish and the action can run again. The same merge function is shared with `check --fix` ([REQ-CA-02](#51-how-an-action-is-offered)), so a single editor pass and a single `check --fix` pass produce byte-identical files.
+
+**REQ-CA-24 — The action resolves lazily and is idempotent on a clean file.**
+
+`textDocument/codeAction` returns metadata only (title, kind), with no `edit` and no `diagnostics` field; `codeAction/resolve` runs the collection and merge of REQ-CA-22/23 and returns the `WorkspaceEdit`, with `diagnostics` listing every finding the accepted fixes resolve ([REQ-CA-1B](#51-how-an-action-is-offered)). If the document changed between list and resolve so that no Safe fix remains, resolve returns the action with an empty edit (`changes: {}`) rather than an error. Applying the result to a file with no Safe findings is a no-op.
+
+```jsonc
+// codeAction/resolve response — two Safe fixes merged (W201 + I505), one Unsafe (W101) excluded
+{
+  "title": "Fix all auto-fixable SQLAlchemy problems",
+  "kind": "source.fixAll.sqlalchemy",
+  "diagnostics": [ { "code": "SQLA-W201", "range": { "...": "..." } }, { "code": "SQLA-I505", "range": { "...": "..." } } ],
+  "edit": { "changes": { "file:///clean-blog/models/user.py": [ { "range": { "...": "..." }, "newText": "Optional[str]" } ] } }
+}
+```
 
 ## 6. UI Mockups
 
@@ -334,6 +367,10 @@ Finally, your teammate runs the same checks in CI with `sqlalchemy-lsp check --f
 - A `Mapped[...]` fix where the SQL type can't be classified to a Python type → no action offered (P4).
 - The proactive `back_populates` refactor where the relationship already has `back_populates`, or no counterpart exists → not offered (REQ-CA-06).
 - Several fixable diagnostics on one line → one action each, in catalog order (REQ-CA-20).
+- `source.fixAll.sqlalchemy` requested with `only: ["source.fixAll"]` → returned (parent kind); with `only: ["quickfix"]` or no `only` → not returned (REQ-CA-21).
+- Two Safe fixes whose edits overlap, or insert at the same offset → the earlier (by position, then catalog order) is applied, the other skipped whole; it re-offers after relink (REQ-CA-23).
+- A file whose only findings are Unsafe → `source.fixAll.sqlalchemy` is not offered (REQ-CA-21/22).
+- A Safe fix that edits a second file → excluded from the document-scoped fix-all (REQ-CA-22).
 - A half-typed file with `ERROR` nodes around the diagnostic → a fix is offered only when the node it must edit was recovered by extraction; otherwise nothing (constitution P3).
 - A diagnostic the editor reports that the current index no longer produces (a stale squiggle after an edit) → the handler finds no matching fact and offers nothing rather than editing the wrong range.
 - Multi-byte identifiers (the `non-ascii` fixture) → every inserted/replaced range is correct under both negotiated encodings.
@@ -374,6 +411,10 @@ Each row is a behavior under test. Computing an edit from the index needs cross-
 | Add `foreign_keys=` for ambiguous/composite FKs | integration | [ambiguous-foreign-keys](../foundations/E17-testing.md#ambiguous-foreign-keys) | REQ-CA-18 |
 | Rename import alias to `sa` across the file | unit | [import-alias](../foundations/E17-testing.md#import-alias) | REQ-CA-19 |
 | Actions return in catalog order; engine shared | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-CA-20 |
+| `source.fixAll.sqlalchemy` advertised; offered with `only` = kind or `source.fixAll`; absent without `only`; absent when no Safe fix | integration | [nullable-not-optional](../foundations/E17-testing.md#nullable-not-optional) | REQ-CA-21 |
+| Fix-all applies only Safe fixes; Unsafe and refactors excluded; noqa/disabled rules produce nothing; cross-file Safe fix excluded | integration | [mutable-default](../foundations/E17-testing.md#mutable-default), [missing-tablename](../foundations/E17-testing.md#missing-tablename), [import-alias](../foundations/E17-testing.md#import-alias) | REQ-CA-22 |
+| Overlapping and same-offset Safe fixes merge deterministically; skipped fix re-offers after relink; result byte-identical to one `check --fix` pass | integration | [nullable-not-optional](../foundations/E17-testing.md#nullable-not-optional), [import-alias](../foundations/E17-testing.md#import-alias) | REQ-CA-23 |
+| Fix-all list response has no `edit`; `resolve` returns edit + diagnostics; stale resolve → empty edit; clean file no-op | integration | [nullable-not-optional](../foundations/E17-testing.md#nullable-not-optional) | REQ-CA-24 |
 | Edit ranges correct under UTF-8 and UTF-16 | integration | [non-ascii](../foundations/E17-testing.md#non-ascii) | REQ-CA-02 |
 
 ### 11.3 Fixtures
@@ -408,6 +449,10 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-CA-18 | `req_ca_18_add_foreign_keys` |
 | REQ-CA-19 | `req_ca_19_rename_import_alias` |
 | REQ-CA-20 | `req_ca_20_catalog_order_shared_engine` |
+| REQ-CA-21 | `req_ca_21_fixall_kind_and_only_filter` |
+| REQ-CA-22 | `req_ca_22_fixall_safe_only` |
+| REQ-CA-23 | `req_ca_23_fixall_merge_parity_with_check_fix` |
+| REQ-CA-24 | `req_ca_24_fixall_lazy_resolve_idempotent` |
 
 ## 12. End-to-End Test Plan
 
@@ -438,6 +483,8 @@ Each scenario seeds a fixture from the [E17 registry](../foundations/E17-testing
 | E2E-13 | Run `check --fix` on a fixture with an Unsafe finding (`SQLA-W101`) | happy | The Unsafe fix is skipped, the file is untouched, and the finding is reported as unfixed-without-`--unsafe` |
 | E2E-14 | Run `check --fix --unsafe` on the same Unsafe fixture | happy | The Unsafe fix applies; the written bytes match the editor's resolved edit (REQ-CA-02) |
 | E2E-15 | Request actions, then `codeAction/resolve` the chosen one | happy | The `textDocument/codeAction` response carries no `edit`; `resolve` returns the `WorkspaceEdit` that, applied, clears the finding (REQ-CA-1B) |
+| E2E-16 | Request `source.fixAll.sqlalchemy` on a file with two Safe findings and one Unsafe finding, resolve, apply | happy | Both Safe findings clear; the Unsafe finding remains; bytes match one `check --fix` pass |
+| E2E-17 | Request fix-all on a file with only Unsafe findings | error | The action is not offered |
 
 ### 12.3 Acceptance criteria & Definition of Done
 
@@ -472,7 +519,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 - **Decision — naive trailing-`s` pluralization for `__tablename__`.** The generated table name uses the legacy server's simple snake_case + `s` rule, not an English pluralizer. It is predictable, keeps the edit byte-identical to `check --fix`, and the action title shows the exact result, so the user can decline the rare irregular case.
 - **Decision — the proactive `back_populates` action is a `Refactor`, not a `QuickFix`.** A one-sided relationship is valid, so there is no diagnostic to attach; offering it as a refactor keeps it out of the "errors to fix" affordance while still surfacing it at the cursor.
-- **OQ-CA-1** — Whether to offer a workspace-wide "fix all `SQLA-Xxxx` in this file/workspace" aggregate action (the `source.fixAll` code-action kind) in addition to the per-finding fixes. Deferred; `check --fix` covers the batch case headlessly for now ([F14](F14-cli-linter.md)).
+- **Decision — `source.fixAll.sqlalchemy` is document-scoped and Safe-only** (resolves OQ-CA-1). It mirrors `check --fix`; the workspace-wide batch case stays with `check --fix` ([F14](F14-cli-linter.md)) because an editor `WorkspaceEdit` over every file is neither previewable nor safe to apply blind.
 - **OQ-CA-2** — Whether the `declarative_base()`→`DeclarativeBase` fix should also migrate any mixins defined against the old base. Deferred; v1 rewrites only the base definition and leaves mixins to the user.
 
 ## 15. Cross-References
@@ -482,6 +529,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-01** — v0.4: added the `source.fixAll.sqlalchemy` code-action kind (REQ-CA-21..24): document-wide, Safe fixes only, merged non-overlapping, lazily resolved, byte-identical to a `check --fix` pass; resolved OQ-CA-1. Bead `sqlalchemy-lsp-njq.2`.
+- **2026-12-01** — REQ-CA-03 inserts using the class body block (header comments, docstrings, body indentation); REQ-CA-04 for W402 edits the counterpart relationship (possibly another file) and W403 picks a sorted, unpaired-or-pointing-back candidate; REQ-CA-06 builds its insertion from the call's argument nodes (empty call, trailing comma, multi-line layout) and only offers an unpaired or pointing-back counterpart.
 - **2026-06-18** — Approved.
 - **2026-06-18** — v0.3: adapted two Biome patterns. Tagged every action with a `FixKind` (the Safe / Unsafe enum owned by [E16](../foundations/E16-conventions.md)) and added the FixKind column to the catalog plus a dedicated Safe / Unsafe mapping table with rationale (REQ-CA-1A); `check --fix` now applies Safe only, `check --fix --unsafe` opts into the rest, and parity (REQ-CA-02) holds per FixKind. Added lazy code-action resolution (REQ-CA-1B): `textDocument/codeAction` returns metadata only and the `WorkspaceEdit` is built on `codeAction/resolve` (`resolveProvider = true`, [E01 REQ-ARCH-15](../foundations/E01-architecture.md#5-detailed-specification)), with the preview rendered from the E16 `Diff` advice. Reworked the Data Shapes to show the metadata→resolve two-stage response. Extended the test plan, E2E scenarios (E2E-12…E2E-15), acceptance criteria (AC-06, AC-07), and requirement coverage to cover Safe auto-apply, Unsafe skip without `--unsafe`, and resolve-produces-the-edit. Added E01 and E16 to Depends-on.
 - **2026-06-18** — v0.2: the `SQLA-H107` scaffold (REQ-CA-17) now inserts a conventional default `naming_convention` map; the dropped `naming_convention` config key ([E15](../foundations/E15-app-config.md) v0.2) is no longer a source. Reworded the E15 dependency.

@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-06-18
+> **Version:** 0.3   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The hover cards the server renders for SQLAlchemy constructs — models, columns, relationships, foreign keys, cascade tokens, and `back_populates` — including the cross-referenced attribute-access card for `User.name` that joins facts from across the workspace.
 >
@@ -72,6 +72,8 @@ Hovering a column attribute renders the richest card in the suite, because a col
 
 When you hover `User.name`, the card names the owning model and its table, then the column's type. It shows the **DB-column alias** when the `mapped_column(name=…)`/`key=` override makes the Python attribute (`name`) differ from the database column (`full_name`) — reading `Column.key` from the fact ([E07 REQ-DATA-02](../foundations/E07-data-model.md#52-the-column-fact)). It renders nullability, uniqueness, primary-key, and default flags from `ColumnArgs`, the `comment=` string, and the Python `doc=`/inline comment. See the card in [§6.1](#61-column-card--username).
 
+The alias row appears whenever `Column.key` (the database name) differs from the attribute name. A `server_default` row renders the server-side default expression, and a `comment` row renders the `comment=` string. Attribute-expression hover is also supported: hovering `id` in `User.id` — inside `ForeignKey(User.id)`, `order_by=User.id`, or `primaryjoin=...` — shows the column card for `id` on `User`, inherited columns included (and the relationship card when the attribute is a relationship).
+
 Each flag is shown in words, never by color alone — `nullable false`, `unique true` — so the card is readable in any theme and by a screen reader (constitution §4.6 content rule).
 
 **REQ-HOV-03 — The column card resolves cross-file references: index membership, FK target, and relationships that use it.**
@@ -84,6 +86,8 @@ The cross-referenced half of the card is what the legacy server lacked. From the
 
 When a cross-reference can't be resolved — an FK to a table no model defines, a forward-ref target the index doesn't know — that line is omitted or marked unresolved rather than guessed (constitution P4). The column's own facts always render; only the cross-referenced lines depend on resolution.
 
+FK targets are resolved with `WorkspaceState::resolve_fk_target`, which handles `"table.col"`, `"schema.table.col"` and the attribute form `ForeignKey(Model.col)`; the column is matched by DB name and may be inherited. The `used by` list includes self-references (an FK on the same model pointing at this column), is sorted deterministically, and never repeats a line: a relationship appears once even when several FK columns point at the model.
+
 ### 5.3 The foreign-key string card
 
 Hovering inside the `"users.id"` literal of a `ForeignKey(...)` renders a focused card about the target.
@@ -92,6 +96,8 @@ Hovering inside the `"users.id"` literal of a `ForeignKey(...)` renders a focuse
 
 The card splits the literal into its table and column halves (`users` / `id`) from the `ForeignKeyRef`, then resolves the table through `table_index` → `model_index` to name the target model and the file it lives in. When the target table resolves, the card reads `→ users.id (User.id)`; when it doesn't, the card states the table is not found in the workspace rather than inventing a target (P4). This is the same resolution the FK column card's "foreign" line uses; see [§6.2](#62-fk-column-card--postauthor_id).
 
+The card resolves the target through `resolve_fk_target`, so the attribute form and schema-qualified strings resolve too. The line is rendered `→ users.id (User.id)` — no stray whitespace — and a resolved table with a missing column says the column was not found on the model.
+
 ### 5.4 The relationship card
 
 Hovering a relationship attribute renders its target and wiring.
@@ -99,6 +105,8 @@ Hovering a relationship attribute renders its target and wiring.
 **REQ-HOV-05 — The relationship card shows the target model, cardinality, and wiring kwargs.**
 
 The card names the relationship and its resolved target model, the cardinality from `is_list` (`list[Post]` for a collection, `→ User` for a scalar), and the wiring kwargs that are present — `back_populates`, `lazy`, `uselist`, `secondary`, `cascade`. A many-to-many through a `secondary` association table is rendered as `list[Tag] (m2m)`. When the target model is not in the index, the target line is marked unresolved (P4) and the rest of the card still renders.
+
+The `uselist` row is shown when `uselist=` is written. The relationship is looked up with inheritance (`Model::relationship`), so relationships inherited from a mixin or abstract base render the same card.
 
 ### 5.5 The cascade-token card
 
@@ -116,6 +124,8 @@ Hovering a `back_populates` value resolves the counterpart relationship it names
 
 From `Post.author`'s `back_populates="posts"`, the handler resolves the target model (`User`) through the index, then looks up the named attribute (`posts`) among that model's relationships and renders the counterpart's card. When the counterpart exists, you see `User.posts` and its wiring; when the named attribute doesn't exist on the target (the `SQLA-W403` case) or the target model isn't indexed, the card states the counterpart was not found rather than fabricating one (P4).
 
+The counterpart lookup uses `Model::relationship`, so a counterpart inherited from a base is found, and the counterpart card shows its `secondary` association table for many-to-many relationships.
+
 ### 5.7 Recognizing `sa.`-prefixed forms
 
 Hover fires the same whether the construct is imported bare or used through a module alias.
@@ -132,6 +142,8 @@ Hover stays silent on anything we don't own.
 
 A plain local variable, an imported function, a stdlib type, a keyword, a string that isn't an FK literal — none of these produce a card. The handler returns `None`, and the editor falls through to the user's Python LSP, which answers generic Python hover (constitution P5). This is the companion principle made concrete: we add a card only where we have something SQLAlchemy-specific to say, and we get out of the way everywhere else.
 
+The identifier fallback (model name → model card, `Model.attr` → attribute card) fires only on a Python identifier in code, or on a string that consists of exactly a model name used as a forward reference (`relationship("User")`, `Mapped["User"]`). A word inside a comment or any other string literal never hovers.
+
 ### 5.9 The model card
 
 Hovering a model's class name renders a card that *summarizes* the model — it never dumps every column.
@@ -139,6 +151,25 @@ Hovering a model's class name renders a card that *summarizes* the model — it 
 **REQ-HOV-10 — The model card summarizes columns and relations; it never lists every column inline.**
 
 When you hover a model class, the card shows its table, a **column summary**, a **relationship summary**, and the docstring. A model can have dozens of columns, so the card does not print them all. The `columns` line leads with the **count** and the load-bearing highlights — the primary key, the unique columns, and the foreign keys — then a capped preview of about six column names followed by `+N more`. The `relations` line caps the same way. The card answers "what shape is this model?"; the **full, ordered enumeration is the editor's own document outline (provided by your Python LSP) or go-to-definition**, which is where a reader goes to see every column. A model with no `__tablename__` shows `— (no __tablename__)` on the table line rather than a guessed name (P4). The card is shown in [§6.3](#63-model-card--user).
+
+The card title uses the model's real bases (`class User(Subject)`), the columns and relationships include inherited ones (an inherited primary key is counted and highlighted), and previews are in deterministic declaration order — inherited first, then the model's own, each by source range then name — capped at six columns and three relations.
+
+### 5.10 Hover extensions: revisions, `op.*` strings, string-kwarg mentions
+
+Three more constructs get cards. Their rules are normative in the owning specs; this subsection registers them with the hit-test of [REQ-HOV-01](#51-hit-testing-under-the-cursor).
+
+**REQ-HOV-11 — A revision id in a migration renders the revision card.**
+
+On the `revision` literal or a `down_revision` / `depends_on` member, hover returns the card of [F17 REQ-ARN-04](../features/F17-alembic-navigation.md#54-hover-on-a-revision-id): message, file, role (`head` / `base` / `merge` / `branch point`), parents, and children count. A dangling id returns `null`.
+
+**REQ-HOV-12 — The table or column string of an `op.*` call renders a model/column card or says no model maps it.**
+
+Per [F17 REQ-ARN-05/06](../features/F17-alembic-navigation.md#55-hover-on-op-table-and-column-strings): the table string renders the model card (REQ-HOV-10) prefixed `` Table `posts` → model `Post` ``, or `` No indexed model maps table `x`. ``; the column string renders the column card (REQ-HOV-02/03) or `` No column `x` on model `Post` … ``. This is the one place hover answers where go-to-definition returns `null`, because an explanation is the useful answer.
+
+**REQ-HOV-13 — A `Model.col` mention inside a string-evaluated relationship kwarg renders the model or column card.**
+
+Per [F21 REQ-SEK-05](../features/F21-relationship-string-expressions.md#55-hover): the model half renders the model card, the attribute half the column card; `secondary="post_tags"` renders the owning model's card, or a Core-table card when no model owns it.
+
 
 ## 6. UI Mockups
 
@@ -313,6 +344,9 @@ Hover a plain local variable in the same file — say a helper `now = datetime.u
 - A half-typed file with `ERROR` nodes around the hovered construct → the handler renders whatever facts extraction recovered, or returns null if the construct itself didn't parse (constitution P3).
 - Multi-byte identifiers (the `non-ascii` fixture) → the returned range lands on the right characters under both negotiated encodings.
 - A model with no `__tablename__` → the model card's `table` line reads `— (no __tablename__)`.
+- `op.add_column("postz", …)` → hover reads `No indexed model maps table \`postz\`.` rather than `null` (REQ-HOV-12).
+- Hover on a dangling `down_revision` → `null` (REQ-HOV-11).
+- Hover inside a string-kwarg expression on a non-model head (`desc(`) → `null` (REQ-HOV-13).
 
 ## 11. Testing
 
@@ -343,6 +377,9 @@ Each row is a behavior under test. Rendered cards are snapshotted with `insta` (
 | Column card `used by` populated by FKs + relationships, capped at six with `+N more` | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-HOV-03 |
 | Model card summarizes a wide model: count + pk/unique/fk highlights + capped preview (`+N more`) | integration | [large-workspace](../foundations/E17-testing.md#large-workspace) | REQ-HOV-10 |
 | Model card with no `__tablename__` → `— (no __tablename__)` | integration | [missing-tablename](../foundations/E17-testing.md#missing-tablename) | REQ-HOV-10 |
+| Hover on a revision id: card with message, file, role, children; dangling → null | integration | [fork-history](../features/F17-alembic-navigation.md#113-fixtures) | REQ-HOV-11 |
+| Hover on `op.*` table/column strings: model card, column card, explanatory "no model"/"no column" text | integration | [column-db-name](../features/F17-alembic-navigation.md#113-fixtures), [unknown-migration-table](../foundations/E17-testing.md#unknown-migration-table) | REQ-HOV-12 |
+| Hover on `Post.author_id` inside `foreign_keys="[…]"`; `secondary="post_tags"` Core card | integration | [string-kwargs](../features/F21-relationship-string-expressions.md#113-fixtures) | REQ-HOV-13 |
 
 ### 11.3 Fixtures
 
@@ -364,6 +401,9 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-HOV-08 | `req_hov_08_sa_prefixed_forms` |
 | REQ-HOV-09 | `req_hov_09_non_sa_returns_null` |
 | REQ-HOV-10 | `req_hov_10_model_card_summary_capped`, `req_hov_10_model_card_no_tablename` |
+| REQ-HOV-11 | `req_hov_11_revision_card` ([F17](../features/F17-alembic-navigation.md) REQ-ARN-04) |
+| REQ-HOV-12 | `req_hov_12_op_string_cards` ([F17](../features/F17-alembic-navigation.md) REQ-ARN-05/06) |
+| REQ-HOV-13 | `req_hov_13_string_kwarg_mention_cards` ([F21](../features/F21-relationship-string-expressions.md) REQ-SEK-05) |
 
 ## 12. End-to-End Test Plan
 
@@ -430,6 +470,9 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-01** — v0.3: added §5.10 — revision-id card (REQ-HOV-11), `op.*` table/column hover (REQ-HOV-12), and `Model.col` mention hover in string-evaluated relationship kwargs (REQ-HOV-13); normative rules in [F17](F17-alembic-navigation.md) and [F21](F21-relationship-string-expressions.md). Beads `njq.1`, `njq.3`, `njq.4`.
+
+- **2026-12-01** — Hover review fixes: alias/`comment`/`server_default` rows on the column card (REQ-HOV-02); FK targets resolved via `resolve_fk_target` including `ForeignKey(Model.col)` and attribute-expression hover `User.id` (REQ-HOV-02/03/04); `used by` includes self-references with no duplicate lines; FK card typo fixed (REQ-HOV-04); `uselist` row (REQ-HOV-05); `back_populates` counterpart is inheritance-aware and shows `secondary` (REQ-HOV-07); the identifier fallback ignores comments and non-forward-ref strings (REQ-HOV-09); the model card shows real bases, inherited columns/relations and a deterministic six-column preview (REQ-HOV-10).
 - **2026-06-18** — v0.2: added the explicit model-card requirement (REQ-HOV-10) — the card **summarizes** columns (count + pk/unique/fk highlights + a capped preview with `+N more`) instead of listing every column, deferring the full enumeration to the editor's own outline / go-to-definition. Extended REQ-HOV-03 so the column card's `used by` line also lists foreign keys that point *at* the column (e.g. every `FK → User.id`) and caps long lists at six. Added the §6.1 populated-`used by` variant card, rebuilt the §6.3 model card for wide models, and added the matching test rows. Repointed the model-card outline reference (REQ-HOV-10, §6.3) away from F08 to the editor's own document outline / go-to-definition, since F08 is now narrowed to Alembic-revision workspace symbols.
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft. Ported the legacy hover cards (model, column, FK string, relationship, cascade, `back_populates`) and specified the new cross-referenced column card — DB alias, index/constraint membership, cross-file FK target, and relationships-that-use — plus the `sa.`-prefixed-form rule and the null-on-non-SQLAlchemy companion rule. Added the three canonical ASCII cards (column, FK column, model), the cascade and relationship card sketches, the testing and E2E plans, and the §13.1/§13.2 non-functional sections.

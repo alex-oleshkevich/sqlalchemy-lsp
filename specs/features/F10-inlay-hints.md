@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.1   ·   **Last updated:** 2026-06-18
+> **Version:** 0.2   ·   **Last updated:** 2026-12-01
 >
 > **Purpose:** The inline hints the server renders at the end of a column or relationship line — `→ User.id` for a foreign key, `list[Comment]` or `→ User` for a relationship — and the refresh it fires after a re-index so those hints never go stale.
 >
@@ -60,6 +60,8 @@ Hints are produced only for the constructs we own, only when they resolve, and o
 
 The editor requests inlay hints for a visible range, and the handler returns hints only for the columns and relationships whose declaration falls inside it — a large file never resolves hints for off-screen lines. A column produces a hint only when it carries a `ForeignKeyRef` that resolves to an indexed model; a relationship produces one only when its target model resolves. When a target can't be resolved — an FK to a table no model defines, a forward-ref the index doesn't know — **no hint is rendered** (constitution P4). We print an answer or nothing; we never print a guess.
 
+A column's hint additionally requires that the FK's target **column** exists on the resolved model (declared or inherited); an FK to an existing table but a missing column renders no hint.
+
 ### 5.2 The foreign-key hint
 
 A column carrying a foreign key gets a hint naming the column it points at.
@@ -67,6 +69,8 @@ A column carrying a foreign key gets a hint naming the column it points at.
 **REQ-HINT-02 — A foreign-key column renders `→ Model.column` at end-of-line.**
 
 For a column whose `ForeignKeyRef` resolves, the handler renders `→ <Model>.<column>` — the *model* name, not the raw table name, so the hint reads in the ORM's vocabulary. It resolves the target by following `table_index` then `model_index` ([E07 §5.7](../foundations/E07-data-model.md#57-the-workspace-index)): `ForeignKey("users.id")` becomes `→ User.id`. The hint's column half comes from the FK's column (`id`); its model half from the resolved model (`User`). See [§6.1](#61-inline-hints-in-a-model).
+
+Targets are resolved with `WorkspaceState::resolve_fk_target`, so the attribute form `ForeignKey(User.id)` gets the same hint as `ForeignKey("users.id")`. The label uses the resolved model and column attribute name. Hints are returned sorted by position.
 
 ### 5.3 The relationship hint
 
@@ -99,6 +103,23 @@ Pulled hints can go stale when cross-file facts change, so the server nudges the
 Inlay hints are a pull capability: the editor caches what it pulled. When a relink (Pass 2) changes the index — a renamed model, a new or removed column, a watcher event from a teammate's commit — those cached hints can be wrong. So when the client advertised `workspace.inlayHint.refreshSupport`, the server fires `inlayHint/refresh` after each relink, and the client re-pulls the visible ranges against the rebuilt index ([E01 REQ-ARCH-13](../foundations/E01-architecture.md#56-protocol-conduct)). The server **re-parses nothing** to do this — refresh is a one-line nudge; the work happens when the client re-asks. When the client did not advertise refresh support, the server skips the request and the client refreshes on its own cadence (typically the next edit or scroll).
 
 This is the consumer side of the architecture's refresh hook. The cross-file freshness guarantee — edit a model in file A and a hint in file B updates without reopening B — rests on it, and an [E29](../foundations/E29-e2e-testing.md) journey pins it.
+
+### 5.6 The database-column-name hint
+
+A Python attribute and its database column can have different names. The attribute is what you read in the class body; the column name is what appears in migrations and SQL. When they differ, a hint bridges the two.
+
+**REQ-HINT-06 — A column whose database name differs from its attribute renders `→ db: <name>` at end-of-line.**
+
+For a column whose explicit database name — the first positional string of `mapped_column("full_name", …)` / `Column("full_name", …)`, or the `name="full_name"` keyword — is a string literal that differs from the attribute name (exact, case-sensitive comparison), the handler emits a hint with label `→ db: full_name`, positioned at the end of the declaration line under the same rules as [REQ-HINT-04](#54-positioning-and-kind) (inside the requested range only, [REQ-HINT-01](#51-which-lines-get-a-hint)). Tooltip: `` Database column `full_name` (attribute `full_name_attr`) ``. No hint when the name is absent, equals the attribute, or is not a string literal (a variable, an f-string — P4: the name is unknowable). The hint needs no cross-file resolution, so it is produced even when the model's base or table is unresolved. A column that also carries a foreign-key hint ([REQ-HINT-02](#52-the-foreign-key-hint)) yields two hints at the same position, ordered `→ db: …` first, then `→ Model.column`; each stays an independent `InlayHint`.
+
+### 5.7 The model hint in migrations
+
+The same bridge, pointed the other way: in a migration, a table-name string says nothing about which class it belongs to.
+
+**REQ-HINT-07 — In migrations, the table string of an `op.*` call renders `→ Model` immediately after the literal.**
+
+In an Alembic-candidate file, for each `OpCall` whose `TableRef` falls inside the requested range ([REQ-HINT-01](#51-which-lines-get-a-hint)) and resolves through `table_index → model_index` ([E07 REQ-DATA-10](../foundations/E07-data-model.md)), the handler emits a hint labelled `→ Model` positioned immediately after the closing quote of the table string (not at end-of-line: one call can carry several strings, and the hint must sit beside the one it explains). Tooltip: `` Table `posts` → model `Post` (models/post.py) ``. No hint when the table does not resolve — including `op.create_table` of a table no model owns yet — or when the file is not a migration (P5). Column strings get no hint in v1. After a relink that changes `table_index`, the refresh of [REQ-HINT-05](#55-refresh-after-a-re-index) covers these hints, since they depend on models in other files.
+
 
 ## 6. UI Mockups
 
@@ -204,6 +225,12 @@ Now a teammate's `git pull` renames `User` to `Account` on disk. The file watche
 - A request whose range covers no models → empty hint list, no error.
 - A half-typed file with `ERROR` nodes → hints for the constructs extraction recovered; the unparsed region contributes none (constitution P3).
 - The client did not advertise refresh support → the server skips `inlayHint/refresh`; hints refresh on the client's own cadence (REQ-HINT-05).
+- A column with `mapped_column("full_name")` on attribute `full_name_attr` → `→ db: full_name`; with `mapped_column("full_name")` on `full_name` → no db hint (REQ-HINT-06).
+- A db name given as a variable or f-string → no db hint (REQ-HINT-06).
+- A column with both an alias and an FK → two hints at one position, db first (REQ-HINT-06).
+- `op.add_column("posts", …)` where `posts` resolves → `→ Post` right after `"posts"`; `op.add_column("postz", …)` → none; `op.create_table("badges", …)` with no model → none (REQ-HINT-07).
+- Two table strings in one call (`op.create_foreign_key("fk", "posts", "users", …)`) → each resolving string gets its own hint (REQ-HINT-07).
+- `op.*` text in a non-migration module → no hint (REQ-HINT-07, P5).
 - Multi-byte identifiers (the `non-ascii` fixture) → the end-of-line position is correct under both negotiated encodings.
 
 ## 11. Testing
@@ -228,6 +255,9 @@ Each row is a behavior under test. Label resolution needs the cross-file index, 
 | `inlayHint/refresh` fires after a relink (client supports it) | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-HINT-05 |
 | No refresh fired when client lacks support | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-HINT-05 |
 | Positions correct under UTF-8 and UTF-16 | integration | [non-ascii](../foundations/E17-testing.md#non-ascii) | REQ-HINT-04 |
+| `→ db: <name>` when alias differs; none when equal, absent, or non-literal; coexists with FK hint (order) | integration | [column-db-name](F17-alembic-navigation.md#113-fixtures), [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-HINT-06 |
+| `→ Model` after `op.*` table strings: resolved, unresolved, `create_table`, multiple strings per call, range filtering, non-migration file | integration | [clean-blog](../foundations/E17-testing.md#clean-blog), [unknown-migration-table](../foundations/E17-testing.md#unknown-migration-table) | REQ-HINT-07 |
+| Migration hints refresh after a relink that renames a table | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-HINT-07, REQ-HINT-05 |
 
 ### 11.3 Fixtures
 
@@ -244,6 +274,8 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-HINT-03 | `req_hint_03_cardinality_labels` |
 | REQ-HINT-04 | `req_hint_04_position_kind_tooltip`, `req_hint_04_position_both_encodings` |
 | REQ-HINT-05 | `req_hint_05_refresh_after_relink`, `req_hint_05_no_refresh_without_support` |
+| REQ-HINT-06 | `req_hint_06_db_name_hint`, `req_hint_06_no_hint_equal_or_dynamic` |
+| REQ-HINT-07 | `req_hint_07_op_table_model_hint`, `req_hint_07_unresolved_and_non_migration` |
 
 ## 12. End-to-End Test Plan
 
@@ -268,6 +300,9 @@ Each scenario seeds a fixture from the [E17 registry](../foundations/E17-testing
 | E2E-07 | Client without refresh support; edit a model | error | Server sends no `inlayHint/refresh`; the next pull still returns correct hints |
 | E2E-08 | Request hints in the `non-ascii` fixture | happy | End-of-line positions correct under both negotiated encodings |
 | E2E-09 | Request hints in a file mid-edit with `ERROR` nodes | error | Hints for recovered constructs only; no crash (P3) |
+| E2E-10 | Request hints over a model with `mapped_column("full_name")` on a differently named attribute | happy | `→ db: full_name` at the end of the line |
+| E2E-11 | Request hints over a migration with `op.add_column("posts", …)` | happy | `→ Post` directly after `"posts"` |
+| E2E-12 | `op.add_column("postz", …)` | error | No hint on that string (P4) |
 
 ### 12.3 Acceptance criteria & Definition of Done
 
@@ -307,5 +342,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-01** — v0.2: added the database-column-name hint `→ db: <name>` (REQ-HINT-06) and the `→ Model` hint after table strings of `op.*` calls in migrations (REQ-HINT-07). Bead `sqlalchemy-lsp-njq.9`.
+
+- **2026-12-01** — Inlay review fixes: FK targets resolve via `resolve_fk_target` (attribute-form FKs now get hints, REQ-HINT-02); a hint is shown only when the target column exists (REQ-HINT-01); hints are sorted by position.
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft. Ported the legacy FK and relationship inlay hints, refined the labels to `→ Model.column` and Python-shaped `list[Model]` / `→ Model`, added the `(m2m)` marker for `secondary` relationships, and specified the `inlayHint/refresh`-after-relink consumer rule (cross-linking [E01](../foundations/E01-architecture.md)). Added the inline `‹ ›` mockup and the tooltip sketch, the cardinality decision diagram, the testing and E2E plans (including the refresh-after-reindex journey), and the §13.1/§13.2 non-functional sections.

@@ -2,7 +2,7 @@
 
 > **Status:** Living (continuously maintained)
 >
-> **Last updated:** 2026-06-17
+> **Last updated:** 2026-12-01
 >
 > **Purpose:** The map of the whole specification suite — every spec, what it defines, when to load it, and how finished it is. Start here.
 
@@ -32,7 +32,7 @@
 
 | Spec | Purpose | Load this when | Status |
 |---|---|---|---|
-| [E01-architecture](foundations/E01-architecture.md) | Process model, two-pass pipeline, protocol conduct, perf budgets | Understanding how it all fits | ✅ |
+| [E01-architecture](foundations/E01-architecture.md) | Process model, two-pass pipeline, protocol conduct (incl. workspace pull diagnostics), perf budgets | Understanding how it all fits | ✅ |
 | [E02-folder-structure](foundations/E02-folder-structure.md) | `src/` layout, layering rule, test split | Adding a module | ✅ |
 | [E03-tech-stack](foundations/E03-tech-stack.md) | Crates, versions, MSRV, license | Touching dependencies | ✅ |
 | [E07-data-model](foundations/E07-data-model.md) | Model/column/relationship/Alembic types, workspace index | Touching extracted data | ✅ |
@@ -49,20 +49,25 @@
 | [F00-template](features/F00-template.md) | Boilerplate for new feature specs | Starting a new feature | — |
 | [F01-orm-correctness-diagnostics](features/F01-orm-correctness-diagnostics.md) | Correctness findings (`SQLA-1xx`–`4xx`) | Working on diagnostics | ✅ |
 | [F02-best-practice-lints](features/F02-best-practice-lints.md) | Best-practice lints (`SQLA-5xx`/`6xx` + more) | Working on lints | ✅ |
-| [F03-completions](features/F03-completions.md) | Context-aware completions + snippets | Working on completion | ✅ |
-| [F04-hover](features/F04-hover.md) | Model/column/relationship hover cards | Working on hover | ✅ |
-| [F05-go-to-definition](features/F05-go-to-definition.md) | Jump to model/column/counterpart | Working on navigation | ✅ |
-| [F06-find-references](features/F06-find-references.md) | Find model/column/relationship refs | Working on references | ✅ |
-| [F07-rename](features/F07-rename.md) | Workspace rename of models/columns/relationships | Working on rename | ✅ |
+| [F03-completions](features/F03-completions.md) | Context-aware completions + snippets (incl. string-evaluated relationship kwargs) | Working on completion | ✅ |
+| [F04-hover](features/F04-hover.md) | Model/column/relationship hover cards; revision and `op.*` cards | Working on hover | ✅ |
+| [F05-go-to-definition](features/F05-go-to-definition.md) | Jump to model/column/counterpart; revision strings; string-kwarg mentions | Working on navigation | ✅ |
+| [F06-find-references](features/F06-find-references.md) | Find model/column/relationship refs; revision children; `op.*` mentions | Working on references | ✅ |
+| [F07-rename](features/F07-rename.md) | Workspace rename of models/columns/relationships (never rewrites migrations) | Working on rename | ✅ |
 | [F08-symbols](features/F08-symbols.md) | Alembic revision symbols (by id / message) | Finding a migration by id or message | ✅ |
 | [F09-signature-help](features/F09-signature-help.md) | Signatures for FK/relationship/mapped_column/op/constructor | Working on signature help | ✅ |
-| [F10-inlay-hints](features/F10-inlay-hints.md) | Inline FK/relationship hints | Working on inlay hints | ✅ |
-| [F11-code-actions](features/F11-code-actions.md) | Quick fixes (parity with `--fix`) | Working on code actions | ✅ |
-| [F12-schema-visualization](features/F12-schema-visualization.md) | Schema diagram (Mermaid/Graphviz/ASCII) | Working on schema view | ✅ |
-| [F13-alembic-support](features/F13-alembic-support.md) | Migration diagnostics, op completions, jump-to-model | Working on Alembic | ✅ |
+| [F10-inlay-hints](features/F10-inlay-hints.md) | Inline FK/relationship hints; `→ db:` column names; `→ Model` in migrations | Working on inlay hints | ✅ |
+| [F11-code-actions](features/F11-code-actions.md) | Quick fixes (parity with `--fix`); `source.fixAll.sqlalchemy` | Working on code actions | ✅ |
+| [F12-schema-visualization](features/F12-schema-visualization.md) | Schema diagram (Mermaid/Graphviz/ASCII), scoped `model`/`hops`; migration graph | Working on schema view | ✅ |
+| [F13-alembic-support](features/F13-alembic-support.md) | Migration diagnostics (`7xx`), op completions, jump-to-model, `create_table` extraction | Working on Alembic | ✅ |
 | [F14-cli-linter](features/F14-cli-linter.md) | Headless `check`/`schema`/`stats` | Working on the CLI | ✅ |
 | [F15-editor-integration](features/F15-editor-integration.md) | Zed/Helix/Neovim/VS Code + marketplace | Packaging for an editor | ✅ |
 | [F16-release-ci](features/F16-release-ci.md) | Cross-compile, AUR, Homebrew, version gate | Working on release/CI | ✅ |
+| [F17-alembic-navigation](features/F17-alembic-navigation.md) | Revision definition/references/hover, `op.*` hover, `op.*` mentions in references | Navigating the migration graph or migrations ↔ models | ✏️ |
+| [F18-code-lens](features/F18-code-lens.md) | `N FKs in · M relationships · K migrations` and `head`/`N children` lenses | Working on code lens | ✏️ |
+| [F19-document-links](features/F19-document-links.md) | Clickable FK / relationship / `op.*` table strings | Working on document links | ✏️ |
+| [F20-model-migration-consistency](features/F20-model-migration-consistency.md) | Opt-in `SQLA-I705`/`I706`: model vs migration-history text | Working on model↔migration checks | ✏️ |
+| [F21-relationship-string-expressions](features/F21-relationship-string-expressions.md) | Completion/definition/hover inside `secondary=`/`foreign_keys=`/… strings | Working on string-evaluated relationship kwargs | ✏️ |
 
 ## Decisions
 
@@ -78,6 +83,7 @@
 | [ADR-008](decisions/ADR-008-default-off-missing-column-comment.md) | `SQLA-I207` ships off by default (amends ADR-003) | 2026-06-18 | ✅ |
 | [ADR-009](decisions/ADR-009-default-off-default-and-server-default.md) | `SQLA-W204` ships off by default (amends ADR-003) | 2026-09-21 | ✅ |
 | [ADR-010](decisions/ADR-010-default-off-lazy-select-scalar.md) | `SQLA-H414` ships off by default (amends ADR-003, ADR-009) | 2026-09-30 | ✅ |
+| [ADR-011](decisions/ADR-011-default-off-migration-history-consistency.md) | `SQLA-I705`/`I706` (static model↔migration-history checks) ship off by default; not drift detection (amends ADR-003, ADR-010) | 2026-12-01 | ✅ |
 
 ## Deprecated
 
@@ -101,6 +107,7 @@ When you author or change a spec, update its row here in the same edit. When a s
 
 ## Changelog
 
+- **2026-12-01** — Eleven new capabilities specced (beads `sqlalchemy-lsp-njq.1`–`.11`). New specs: [F17](features/F17-alembic-navigation.md) (revision navigation, `op.*` hover, `op.*` references), [F18](features/F18-code-lens.md), [F19](features/F19-document-links.md), [F20](features/F20-model-migration-consistency.md) (`SQLA-I705`/`I706`, off by default, [ADR-011](decisions/ADR-011-default-off-migration-history-consistency.md)), [F21](features/F21-relationship-string-expressions.md). Amended: F03/F04/F05/F06/F07 (delegating REQs; REQ-RN-10 rename never rewrites migrations), F10 (`→ db:` and `→ Model` hints), F11 (`source.fixAll.sqlalchemy`, resolves OQ-CA-1), F12 (`showMigrationGraph`, scoped `showSchema`, resolves OQ-SCHEMA-1), F13 (`create_table` column extraction), F15 (capability set), E01 (REQ-ARCH-17 workspace pull diagnostics), E07/E30 (new facts, REQ-EXTRACT-12), E15 (seven off-by-default rules), E17/E29 (fixtures, workspace-pull journey). Code Lens and Document Links leave the roadmap's parked list.
 - **2026-09-30** — `SQLA-H414` (lazy-select-scalar) now ships **off by default** ([ADR-010](decisions/ADR-010-default-off-lazy-select-scalar.md)): the off-by-default set is now five rules. Propagated through `F02` and `E15`.
 - **2026-09-21** — `SQLA-W204` (default-and-server-default) now ships **off by default** ([ADR-009](decisions/ADR-009-default-off-default-and-server-default.md), amending ADR-003): the off-by-default set is now four rules (`H416`/`H602` as shaky heuristics, `I207`/`W204` as opt-in style). Propagated through `F02` (v0.5) and `E15` (v0.5).
 - **2026-06-18** — **Approved the whole suite:** F06–F16 flipped to ✅ (all features and foundations are now Approved; only the `F00` template remains a boilerplate).

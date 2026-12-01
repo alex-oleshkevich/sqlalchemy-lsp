@@ -185,6 +185,16 @@ pub struct Relationship {
 
 `__table_args__` carries table-level constructs — indexes, unique constraints, primary keys.
 
+**REQ-DATA-05a — A `Relationship` also records the string values of its string-evaluated kwargs.**
+
+`Relationship.string_kwargs: Vec<StringKwarg>` carries, for `secondary`, `foreign_keys`, `order_by`, `remote_side`, `primaryjoin`, and `secondaryjoin` given as a single plain string literal, the kwarg name, the decoded text, its content range, and the `Mention`s (model/attribute halves with ranges) the tokenizer found ([E30 REQ-EXTRACT-12](E30-extraction-and-indexing.md), [F21](../features/F21-relationship-string-expressions.md)):
+
+```rust
+// src/model/types.rs
+pub struct StringKwarg { pub kwarg: String, pub text: String, pub content_range: Range, pub mentions: Vec<Mention> }
+pub struct Mention { pub model: String, pub model_range: Range, pub attr: Option<String>, pub attr_range: Option<Range> }
+```
+
 **REQ-DATA-06 — A `TableArg` records a construct's kind and the columns it names.**
 
 Each entry in `__table_args__` becomes one `TableArg`. We keep the construct kind (`"Index"`, `"UniqueConstraint"`, `"PrimaryKeyConstraint"`), the column names it references, the range of each column string (so an unresolved column can be diagnosed precisely), and the whole construct's range:
@@ -277,6 +287,28 @@ pub struct ColumnRef { pub name: String, pub range: Range }
 ```
 
 `table_name` and `column_name` are optional because not every operation names both — `op.create_table("posts", …)` names a table but no single column.
+
+**REQ-DATA-09a — `OpCall` and `MigrationFile` carry the columns and revision references added for navigation and history checks.**
+
+```rust
+// src/alembic/mod.rs — additions (E30 REQ-EXTRACT-12, F13 REQ-ALM-12)
+pub struct OpCall {
+    // …operation, full_range, table_name, column_name as above…
+    pub columns: Vec<OpColumn>,            // create_table: each positional Column("name", …)
+    pub opaque_columns: bool,              // a create_table argument the extractor could not read
+    pub new_column_name: Option<ColumnRef>, // alter_column(new_column_name="…")
+}
+pub struct OpColumn { pub name: String, pub range: Range }
+
+pub struct MigrationFile {
+    // …revision, down_revision, message, ranges, op_calls as above…
+    pub down_revision_refs: Vec<RevisionRef>, // one per string member, content range
+    pub depends_on_refs: Vec<RevisionRef>,
+}
+pub struct RevisionRef { pub id: String, pub range: Range }
+```
+
+`down_revision` (the enum) stays the semantic value; `down_revision_refs` is the positional view features navigate. See [F17](../features/F17-alembic-navigation.md), [F20](../features/F20-model-migration-consistency.md).
 
 ### 5.7 The workspace index
 
@@ -427,6 +459,8 @@ When you hover `Post.author_id`, the hover feature reads the `Column`, sees the 
 
 ## 17. Changelog
 
+- **2026-12-01** — Added `Relationship.string_kwargs` (`StringKwarg`, `Mention`; REQ-DATA-05a) and `OpCall.columns` / `opaque_columns` / `new_column_name`, `MigrationFile.down_revision_refs` / `depends_on_refs` (`RevisionRef`; REQ-DATA-09a). Beads `njq.1`, `njq.3`, `njq.11`.
+- **2026-12-01** — v0.5: `Mixin` gains `is_abstract`, `name_range`, `full_range` (used to promote it to a model at link time); `WorkspaceState` gains per-file alias tracking (`file_aliases`, `update_aliases`), link-promotion bookkeeping, and the lookups `find_model`, `model_for_table`, `resolve_fk_target` (schema prefix stripped, DB-name column match) and `table_exists` (ORM tables plus Core `Table(...)`); index removal is owner-aware.
 - **2026-12-01** — v0.4: documented the new fact fields: `Model.schema`, `declarative_root`, `has_repr`, `methods` (`DecoratedMethod`), `association_proxies` (`AssociationProxy`); `Column.sql_type`, `comment`, `annotated`, `origin` and `Column::db_name()`; `Relationship.primaryjoin`, `secondaryjoin`, `order_by`, `origin`; `TableArg.name_range`, `referred_columns`; the `FileFacts` shape (§5.8, REQ-DATA-14/15) and `WorkspaceState.file_facts` with `update_facts`, purged by `remove_file`.
 - **2026-12-01** — v0.3: added `Model.inherited` (attributes of bases in other files, filled by the pass-2 link step) and `WorkspaceState.file_mixins` (per-file table-less classes those bases come from, kept by `update_mixins` and purged by `remove_file`).
 - **2026-06-18** — v0.2: added a `message` field to `MigrationFile` (REQ-DATA-08) — the revision's human label, taken from the filename slug and/or the module docstring's first line — so a migration can be found by message, feeding the narrowed [F08](../features/F08-symbols.md) Alembic-revision workspace symbols.

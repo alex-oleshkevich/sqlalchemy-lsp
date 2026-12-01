@@ -1,6 +1,9 @@
 use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
 
-use crate::{model::types::Model, state::WorkspaceState};
+use crate::{
+    model::types::{Column, ForeignKeyRef, Model},
+    state::WorkspaceState,
+};
 
 // ── Range helpers ─────────────────────────────────────────────────────────────
 
@@ -17,10 +20,11 @@ fn lsp_range(r: crate::model::types::Range) -> Range {
     }
 }
 
+/// End-inclusive containment: a caret directly after an identifier still counts as on it.
 fn pos_in(pos: Position, r: crate::model::types::Range) -> bool {
     let after =
         pos.line > r.start_line || (pos.line == r.start_line && pos.character >= r.start_col);
-    let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character < r.end_col);
+    let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character <= r.end_col);
     after && before
 }
 
@@ -34,22 +38,29 @@ fn model_location(model_name: &str, state: &WorkspaceState) -> Option<Location> 
     })
 }
 
-fn column_location(model_name: &str, col_name: &str, state: &WorkspaceState) -> Option<Location> {
-    let loc = state.model_index.get(model_name)?;
-    let uri = loc.uri.clone();
-    drop(loc);
-    let file_models = state.file_models.get(&uri)?;
-    let model = file_models.iter().find(|m| m.name == model_name)?;
-    let col = model.columns.get(col_name)?;
-    Some(Location {
-        uri,
+/// Location of a column's name: in the base file for inherited columns, else the model's file.
+fn column_loc(model_uri: &Uri, col: &Column) -> Location {
+    Location {
+        uri: col.origin.clone().unwrap_or_else(|| model_uri.clone()),
         range: lsp_range(col.name_range),
-    })
+    }
 }
 
-fn resolve_fk(table: &str, column: &str, state: &WorkspaceState) -> Option<Location> {
-    let model_name = state.table_index.get(table)?.value().clone();
-    column_location(&model_name, column, state).or_else(|| model_location(&model_name, state))
+fn column_location(model_name: &str, col_name: &str, state: &WorkspaceState) -> Option<Location> {
+    let (uri, model) = state.find_model(model_name)?;
+    let col = model
+        .column(col_name)
+        .or_else(|| model.column_by_db_name(col_name))?;
+    Some(column_loc(&uri, col))
+}
+
+/// Resolve a foreign key to its target column, falling back to the target model's class.
+fn resolve_fk(fk: &ForeignKeyRef, state: &WorkspaceState) -> Option<Location> {
+    let (uri, model, col) = state.resolve_fk_target(fk)?;
+    match col {
+        Some(c) => Some(column_loc(&uri, &c)),
+        None => model_location(&model.name, state),
+    }
 }
 
 fn resolve_back_populates(
@@ -57,14 +68,10 @@ fn resolve_back_populates(
     bp_name: &str,
     state: &WorkspaceState,
 ) -> Option<Location> {
-    let loc = state.model_index.get(target_model)?;
-    let uri = loc.uri.clone();
-    drop(loc);
-    let file_models = state.file_models.get(&uri)?;
-    let model = file_models.iter().find(|m| m.name == target_model)?;
-    let rel = model.relationships.get(bp_name)?;
+    let (uri, model) = state.find_model(target_model)?;
+    let rel = model.relationship(bp_name)?;
     Some(Location {
-        uri,
+        uri: rel.origin.clone().unwrap_or(uri),
         range: lsp_range(rel.name_range),
     })
 }
@@ -99,7 +106,7 @@ fn check_model(
     for col in model.columns.values() {
         if let Some(ref fk) = col.foreign_key {
             if pos_in(pos, fk.range) {
-                return resolve_fk(&fk.table, &fk.column, state);
+                return resolve_fk(fk, state);
             }
         }
     }
@@ -108,11 +115,11 @@ fn check_model(
     for ta in &model.table_args {
         for (col_name, &col_range) in ta.columns.iter().zip(ta.column_ranges.iter()) {
             if pos_in(pos, col_range) {
-                if let Some(col) = model.columns.get(col_name) {
-                    return Some(Location {
-                        uri: uri.clone(),
-                        range: lsp_range(col.name_range),
-                    });
+                if let Some(col) = model
+                    .column(col_name)
+                    .or_else(|| model.column_by_db_name(col_name))
+                {
+                    return Some(column_loc(uri, col));
                 }
             }
         }
@@ -134,12 +141,12 @@ pub fn resolve_definition(
         let mf = state.migration_files.get(uri)?;
         for op in &mf.op_calls {
             if let Some(ref tref) = op.table_name {
-                if position_in_range(pos, tref.range) {
+                if pos_in(pos, tref.range) {
                     return resolve_table(tref.name.as_str(), state);
                 }
             }
             if let Some(ref cref) = op.column_name {
-                if position_in_range(pos, cref.range) {
+                if pos_in(pos, cref.range) {
                     let table_name = op.table_name.as_ref().map(|t| t.name.as_str())?;
                     return resolve_column(table_name, cref.name.as_str(), state);
                 }
@@ -162,51 +169,70 @@ pub fn resolve_definition(
     let source = state.file_sources.get(uri)?;
     let source_bytes = source.as_bytes();
     let root = tree_ref.root_node();
-    let cursor_pt = tree_sitter::Point {
-        row: pos.line as usize,
-        column: pos.character as usize,
-    };
-    if let Some(leaf) = root.descendant_for_point_range(cursor_pt, cursor_pt) {
-        let text = crate::parsing::python::node_text(leaf, source_bytes);
-        let bare = text.trim_matches('"').trim_matches('\'');
-        if state.model_index.contains_key(bare) {
-            return model_location(bare, state);
+    // The caret may sit just past the end of an identifier: try the column itself, then the one before.
+    let cols = [pos.character, pos.character.saturating_sub(1)];
+    for (i, &col) in cols.iter().enumerate() {
+        if i == 1 && col == pos.character {
+            break;
+        }
+        let pt = tree_sitter::Point {
+            row: pos.line as usize,
+            column: col as usize,
+        };
+        if let Some(leaf) = root.descendant_for_point_range(pt, pt) {
+            if let Some(loc) = leaf_definition(leaf, source_bytes, state) {
+                return Some(loc);
+            }
         }
     }
 
     None
 }
 
-fn position_in_range(pos: Position, r: crate::model::types::Range) -> bool {
-    let on_start_line = pos.line == r.start_line && pos.character >= r.start_col;
-    let on_end_line = pos.line == r.end_line && pos.character < r.end_col;
-    let between = pos.line > r.start_line && pos.line < r.end_line;
-    on_start_line || on_end_line || between
+/// Definition of the leaf under the caret: `Model.attr` expressions, then bare (quoted) model names.
+fn leaf_definition(
+    leaf: tree_sitter::Node,
+    source: &[u8],
+    state: &WorkspaceState,
+) -> Option<Location> {
+    let text = crate::parsing::python::node_text(leaf, source);
+    if let Some(parent) = leaf.parent() {
+        if parent.kind() == "attribute" {
+            if let (Some(obj), Some(attr)) = (
+                parent.child_by_field_name("object"),
+                parent.child_by_field_name("attribute"),
+            ) {
+                if obj.kind() == "identifier" {
+                    let model_name = crate::parsing::python::node_text(obj, source);
+                    if state.model_index.contains_key(model_name) {
+                        if leaf.id() == attr.id() {
+                            return column_location(model_name, text, state);
+                        }
+                        if leaf.id() == obj.id() {
+                            return model_location(model_name, state);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bare = text.trim_matches('"').trim_matches('\'');
+    if state.model_index.contains_key(bare) {
+        return model_location(bare, state);
+    }
+    None
 }
 
 fn resolve_table(table: &str, state: &WorkspaceState) -> Option<Location> {
-    let model_name = state.table_index.get(table)?;
-    let loc = state.model_index.get(&*model_name)?;
-    Some(Location {
-        uri: loc.uri.clone(),
-        range: lsp_range(loc.range),
-    })
+    let (_, model) = state.model_for_table(table)?;
+    model_location(&model.name, state)
 }
 
+/// Alembic column refs carry DB names, so match by DB name (inherited columns included).
 fn resolve_column(table: &str, column: &str, state: &WorkspaceState) -> Option<Location> {
-    let model_name = state.table_index.get(table)?;
-    let loc = state.model_index.get(&*model_name)?;
-    let file_uri = loc.uri.clone();
-    drop(loc);
-    let file_models = state.file_models.get(&file_uri)?;
-    let model = file_models
-        .iter()
-        .find(|m| m.table_name.as_deref() == Some(table))?;
-    let col = model.columns.get(column)?;
-    Some(Location {
-        uri: file_uri,
-        range: lsp_range(col.name_range),
-    })
+    let (uri, model) = state.model_for_table(table)?;
+    let col = model.column_by_db_name(column)?;
+    Some(column_loc(&uri, col))
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────────────
@@ -635,5 +661,131 @@ mod tests {
         let col_loc = resolve_definition(&app_u, "", pos(8, 70), &state).unwrap();
         assert_eq!(col_loc.uri, cc_u);
         assert_eq!(col_loc.range.start.line, 4);
+    }
+
+    // ── Caret / range edge cases ─────────────────────────────────────────────
+
+    #[test]
+    fn caret_at_end_of_fk_string_resolves() {
+        let state = WorkspaceState::new();
+        let user_u = uri("file:///user.py");
+        state.update_file(
+            &user_u,
+            vec![simple_model("User", "users", &[("id", rng(5, 4, 5, 6))])],
+        );
+        let post_u = uri("file:///post.py");
+        let mut col = simple_col("author_id", rng(3, 4, 3, 13));
+        col.foreign_key = Some(ForeignKeyRef {
+            table: "users".into(),
+            column: "id".into(),
+            raw_text: "users.id".into(),
+            range: rng(3, 30, 3, 45),
+        });
+        let mut post = simple_model("Post", "posts", &[]);
+        post.columns.insert("author_id".into(), col);
+        state.update_file(&post_u, vec![post]);
+
+        let loc = resolve_definition(&post_u, "", pos(3, 45), &state).unwrap();
+        assert_eq!(loc.uri, user_u);
+        assert_eq!(loc.range.start.line, 5);
+        assert!(resolve_definition(&post_u, "", pos(3, 46), &state).is_none());
+    }
+
+    #[test]
+    fn caret_at_end_of_attribute_model_name_resolves() {
+        let source = "class Post(Base):\n    x = relationship(order_by=User.id)\n";
+        let state = WorkspaceState::new();
+        let user_u = uri("file:///user.py");
+        let mut user = simple_model("User", "users", &[("id", rng(5, 4, 5, 6))]);
+        user.name_range = rng(0, 6, 0, 10);
+        state.update_file(&user_u, vec![user]);
+        let post_u = uri("file:///post.py");
+        state.update_file(&post_u, vec![simple_model("Post", "posts", &[])]);
+        state.parse_trees.insert(post_u.clone(), parse_tree(source));
+        state
+            .file_sources
+            .insert(post_u.clone(), source.to_string());
+
+        // "    x = relationship(order_by=User.id)": `User` spans 30..34, `id` 35..37.
+        let model = resolve_definition(&post_u, "", pos(1, 34), &state).unwrap();
+        assert_eq!(model.uri, user_u);
+        assert_eq!(model.range.start.line, 0);
+        // DEF attribute expression: `User.id` lands on the column.
+        let col = resolve_definition(&post_u, "", pos(1, 36), &state).unwrap();
+        assert_eq!(col.uri, user_u);
+        assert_eq!(col.range.start.line, 5);
+    }
+
+    #[test]
+    fn alembic_column_on_single_line_ignores_text_right_of_range() {
+        use crate::alembic::{ColumnRef, MigrationFile, OpCall, TableRef};
+        let state = WorkspaceState::new();
+        let post_u = uri("file:///post.py");
+        state.update_file(
+            &post_u,
+            vec![simple_model("Post", "posts", &[("x", rng(5, 4, 5, 5))])],
+        );
+        let mig_u = uri("file:///versions/001.py");
+        state.update_migration(
+            &mig_u,
+            MigrationFile {
+                revision: Some("001".into()),
+                down_revision: crate::alembic::DownRevision::None,
+                message: None,
+                revision_range: None,
+                down_revision_range: None,
+                branch_labels: vec![],
+                depends_on: vec![],
+                op_calls: vec![OpCall {
+                    operation: "add_column".into(),
+                    full_range: rng(2, 4, 2, 60),
+                    table_name: Some(TableRef {
+                        name: "posts".into(),
+                        range: rng(2, 18, 2, 25),
+                    }),
+                    column_name: Some(ColumnRef {
+                        name: "x".into(),
+                        range: rng(2, 38, 2, 41),
+                    }),
+                    null_constraint_name_range: None,
+                }],
+            },
+        );
+        // On the column string → the model column.
+        let col = resolve_definition(&mig_u, "", pos(2, 39), &state).unwrap();
+        assert_eq!(col.uri, post_u);
+        assert_eq!(col.range.start.line, 5);
+        // Right of the table string, before the column string → nothing.
+        assert!(resolve_definition(&mig_u, "", pos(2, 30), &state).is_none());
+        // Past the column string → nothing.
+        assert!(resolve_definition(&mig_u, "", pos(2, 50), &state).is_none());
+    }
+
+    #[test]
+    fn inherited_column_resolves_to_base_file() {
+        let state = WorkspaceState::new();
+        let base_u = uri("file:///base.py");
+        let user_u = uri("file:///user.py");
+        let mut user = simple_model("User", "users", &[]);
+        let mut id = simple_col("id", rng(2, 4, 2, 6));
+        id.origin = Some(base_u.clone());
+        user.inherited.columns.insert("id".into(), id);
+        state.update_file(&user_u, vec![user]);
+
+        let post_u = uri("file:///post.py");
+        let mut col = simple_col("author_id", rng(3, 4, 3, 13));
+        col.foreign_key = Some(ForeignKeyRef {
+            table: "users".into(),
+            column: "id".into(),
+            raw_text: "users.id".into(),
+            range: rng(3, 30, 3, 45),
+        });
+        let mut post = simple_model("Post", "posts", &[]);
+        post.columns.insert("author_id".into(), col);
+        state.update_file(&post_u, vec![post]);
+
+        let loc = resolve_definition(&post_u, "", pos(3, 35), &state).unwrap();
+        assert_eq!(loc.uri, base_u);
+        assert_eq!(loc.range.start.line, 2);
     }
 }

@@ -7,7 +7,11 @@ use tower_lsp_server::ls_types::{
     Position, Uri,
 };
 
-use crate::{parsing::python::node_text, state::WorkspaceState};
+use crate::{
+    model::types::{Column, Model, Relationship},
+    parsing::python::node_text,
+    state::WorkspaceState,
+};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -98,6 +102,20 @@ struct Snippet {
 const SNIPPETS: &[Snippet] = &[
     Snippet {
         prefix: "sa",
+        label: "sa",
+        body: "import sqlalchemy as sa",
+        root_only: true,
+        class_only: false,
+    },
+    Snippet {
+        prefix: "saorm",
+        label: "saorm",
+        body: "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship",
+        root_only: true,
+        class_only: false,
+    },
+    Snippet {
+        prefix: "saimport",
         label: "saimport",
         body: "import sqlalchemy as sa\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship",
         root_only: true,
@@ -353,43 +371,135 @@ fn current_word(source: &str, line: u32, col: u32) -> String {
         .collect()
 }
 
-/// Detect the target model from a `Mapped["Target"]` or `Mapped[list["Target"]]`
-/// annotation on the same source line.
-fn extract_mapped_target(source: &str, line: u32) -> Option<String> {
-    let l = source.lines().nth(line as usize)?;
-    // Patterns: Mapped["Target"] or Mapped[Optional["Target"]] or Mapped[list["Target"]]
-    let mapped_start = l.find("Mapped[")?;
-    let after = &l[mapped_start + 7..]; // skip "Mapped["
-    // Remove Optional[ or list[ wrappers
-    let inner = if let Some(s) = after.strip_prefix("list[") {
-        s
-    } else if let Some(s) = after.strip_prefix("Optional[") {
-        s
-    } else {
-        after
-    };
-    // Extract string: "Target" or 'Target'
-    let (quote, rest) = if let Some(s) = inner.strip_prefix('"') {
-        ('"', s)
-    } else if let Some(s) = inner.strip_prefix('\'') {
-        ('\'', s)
-    } else if inner
+/// Wrappers that may surround the target model inside `Mapped[...]`.
+const MAPPED_WRAPPERS: &[&str] = &[
+    "list[",
+    "List[",
+    "Optional[",
+    "Sequence[",
+    "set[",
+    "Set[",
+    "Collection[",
+];
+
+/// Extract the target model from an annotation such as `Mapped["X"]`, `Mapped[List["X"]]` or
+/// `Mapped[Optional[X]]`.
+fn mapped_target_from_annotation(annotation: &str) -> Option<String> {
+    let start = annotation.find("Mapped[")?;
+    let mut rest = &annotation[start + "Mapped[".len()..];
+    loop {
+        rest = rest.trim_start();
+        match MAPPED_WRAPPERS.iter().find_map(|w| rest.strip_prefix(w)) {
+            Some(inner) => rest = inner,
+            None => break,
+        }
+    }
+    let rest = rest.trim_start_matches(['"', '\'']);
+    let name: String = rest
         .chars()
-        .next()
-        .map(|c| c.is_alphabetic())
-        .unwrap_or(false)
-    {
-        // Bare name: Mapped[User]
-        let name: String = inner
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        return if name.is_empty() { None } else { Some(name) };
-    } else {
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() { None } else { Some(name) }
+}
+
+/// Net count of unclosed `(` on a line.
+fn paren_balance(line: &str) -> i32 {
+    line.chars().fold(0, |d, c| match c {
+        '(' => d + 1,
+        ')' => d - 1,
+        _ => d,
+    })
+}
+
+/// Text fallback for a broken parse tree: the `Mapped[...]` annotation on the cursor line, or on
+/// the line that opened the call the cursor line continues.
+fn back_populates_target_from_text(source: &str, line: u32) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let cur = *lines.get(line as usize)?;
+    if cur.contains("Mapped[") {
+        return mapped_target_from_annotation(cur);
+    }
+    let mut depth = 0i32;
+    for k in (line.saturating_sub(8) as usize..(line as usize).min(lines.len())).rev() {
+        depth += paren_balance(lines[k]);
+        if depth > 0 {
+            return mapped_target_from_annotation(lines[k]);
+        }
+    }
+    None
+}
+
+/// First positional (non-keyword, non-comment) argument of an `argument_list`.
+fn first_positional_arg(args: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let mut c = args.walk();
+    args.named_children(&mut c)
+        .find(|n| !matches!(n.kind(), "comment" | "keyword_argument"))
+}
+
+/// The text of a string literal node without its quotes, or `None` for other nodes.
+fn string_literal_value(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() != "string" {
         return None;
+    }
+    Some(
+        node_text(node, source)
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string(),
+    )
+}
+
+/// Resolve the relationship target around `leaf` through the tree: the enclosing
+/// `relationship(...)` call's first positional argument, else the `Mapped[...]` annotation of the
+/// assignment that call is the value of.
+fn back_populates_target_from_tree(leaf: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let mut node = leaf;
+    let call = loop {
+        if node.kind() == "call"
+            && node
+                .child_by_field_name("function")
+                .is_some_and(|f| node_text(f, source).rsplit('.').next() == Some("relationship"))
+        {
+            break node;
+        }
+        if matches!(
+            node.kind(),
+            "module" | "class_definition" | "function_definition"
+        ) {
+            return None;
+        }
+        node = node.parent()?;
     };
-    let end = rest.find(quote)?;
-    Some(rest[..end].to_string())
+    if let Some(first) = call
+        .child_by_field_name("arguments")
+        .and_then(first_positional_arg)
+    {
+        match first.kind() {
+            "string" => return string_literal_value(first, source).filter(|s| !s.is_empty()),
+            // A bare identifier is a target only when a `,`/`)` follows it. In a broken parse
+            // `back_populates=)` yields `(identifier) (ERROR)` — a kwarg key, not a target.
+            "identifier"
+                if first
+                    .next_sibling()
+                    .is_none_or(|s| matches!(s.kind(), "," | ")")) =>
+            {
+                return Some(node_text(first, source).to_string());
+            }
+            _ => {}
+        }
+    }
+    let mut n = call;
+    while let Some(p) = n.parent() {
+        match p.kind() {
+            "assignment" => {
+                let ann = p.child_by_field_name("type")?;
+                return mapped_target_from_annotation(node_text(ann, source));
+            }
+            "expression_statement" | "block" | "module" | "class_definition" => return None,
+            _ => n = p,
+        }
+    }
+    None
 }
 
 // ── Context classification via tree-sitter ────────────────────────────────────
@@ -428,17 +538,50 @@ fn find_enclosing_call(leaf: tree_sitter::Node) -> Option<tree_sitter::Node> {
     }
 }
 
-/// Whether we are currently inside a class body.
-fn cursor_in_class(leaf: tree_sitter::Node) -> bool {
+/// Scope of a statement-level cursor: `Some(true)` in a class body, `Some(false)` at module
+/// level, `None` inside a function body, string or comment (no snippets there).
+fn snippet_scope(leaf: tree_sitter::Node) -> Option<bool> {
     let mut node = leaf;
-    while let Some(parent) = node.parent() {
-        match parent.kind() {
-            "class_definition" => return true,
-            "module" => return false,
-            _ => node = parent,
+    loop {
+        match node.kind() {
+            "comment" | "string" | "function_definition" | "lambda" => return None,
+            "class_definition" => return Some(true),
+            "module" => return Some(false),
+            _ => node = node.parent()?,
+        }
+    }
+}
+
+/// True when `prefix` has a `#` comment start outside any string literal.
+fn in_line_comment(prefix: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for ch in prefix.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '#' => return true,
+                _ => {}
+            },
         }
     }
     false
+}
+
+/// True when the text before the cursor ends in `op.` at a word boundary (`loop.` and `x.op.`
+/// do not qualify).
+fn ends_with_op_dot(prefix: &str) -> bool {
+    let Some(before) = prefix.trim_end().strip_suffix("op.") else {
+        return false;
+    };
+    !before
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
 }
 
 /// Determine the kwarg position relative to the cursor inside a call's argument list.
@@ -524,25 +667,86 @@ fn positional_arg_index(args_node: tree_sitter::Node, pos: Position, source: &[u
 
 // ── Completion sets ───────────────────────────────────────────────────────────
 
-fn complete_fk(prefix: &str, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
-    let items: Vec<CompletionItem> = state
-        .file_models
+/// Sort deterministically (sortText, else label), drop duplicate labels, and fill sortText.
+/// Returns `None` for an empty list so the Python LSP keeps the floor.
+fn finalize(mut items: Vec<CompletionItem>) -> Option<Vec<CompletionItem>> {
+    fn key(i: &CompletionItem) -> &str {
+        i.sort_text.as_deref().unwrap_or(&i.label)
+    }
+    items.sort_by(|a, b| key(a).cmp(key(b)).then_with(|| a.label.cmp(&b.label)));
+    items.dedup_by(|a, b| a.label == b.label);
+    if items.is_empty() {
+        return None;
+    }
+    for item in &mut items {
+        if item.sort_text.is_none() {
+            item.sort_text = Some(item.label.clone());
+        }
+    }
+    Some(items)
+}
+
+/// Declared and inherited columns, each attribute once (declared wins).
+fn model_columns(model: &Model) -> Vec<&Column> {
+    let mut seen = std::collections::HashSet::new();
+    model
+        .all_columns()
+        .filter(|c| seen.insert(c.name.as_str()))
+        .collect()
+}
+
+/// Declared and inherited relationships, each attribute once (declared wins).
+fn model_relationships(model: &Model) -> Vec<(&String, &Relationship)> {
+    let mut seen = std::collections::HashSet::new();
+    model
+        .relationships
         .iter()
-        .flat_map(|entry| {
-            let models = entry.value().clone();
-            models.into_iter().filter_map(|m| {
-                let table = m.table_name.clone()?;
-                Some(m.columns.into_iter().map(move |(col_name, col)| {
-                    let label = format!("{}.{}", table, col_name);
-                    let detail = format!("{}.{} ({})", m.name, col_name, col.mapped_type);
-                    reference_item(&label, &detail)
-                }))
-            })
+        .chain(model.inherited.relationships.iter())
+        .filter(|(k, _)| seen.insert(k.as_str()))
+        .collect()
+}
+
+/// Rewrite each item's insert text as the quoted string of its label.
+fn quote_items(items: Vec<CompletionItem>) -> Vec<CompletionItem> {
+    items
+        .into_iter()
+        .map(|mut i| {
+            i.insert_text = Some(format!("\"{}\"", i.label));
+            i
         })
-        .flatten()
-        .filter(|item| item.label.starts_with(prefix))
-        .collect();
-    if items.is_empty() { None } else { Some(items) }
+        .collect()
+}
+
+/// Everything the completion sets need to know about the cursor.
+#[derive(Clone, Copy)]
+struct Site<'a> {
+    source: &'a str,
+    pos: Position,
+    prefix: &'a str,
+    str_pfx: &'a str,
+    word_pfx: &'a str,
+    in_string: bool,
+    leaf: Option<tree_sitter::Node<'a>>,
+}
+
+fn complete_fk(prefix: &str, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
+    let mut items = Vec::new();
+    for entry in state.file_models.iter() {
+        for m in entry.value() {
+            let Some(table) = m.table_name.as_deref() else {
+                continue;
+            };
+            for col in model_columns(m) {
+                let label = format!("{table}.{}", col.db_name());
+                if !label.starts_with(prefix) {
+                    continue;
+                }
+                let detail = format!("{}.{} ({})", m.name, col.name, col.mapped_type);
+                items.push(reference_item(&label, &detail));
+            }
+        }
+    }
+    finalize(items)
 }
 
 fn complete_relationship_kwargs(prefix: &str) -> Option<Vec<CompletionItem>> {
@@ -579,18 +783,74 @@ fn complete_back_populates(
     prefix: &str,
     state: &WorkspaceState,
 ) -> Option<Vec<CompletionItem>> {
-    let loc = state.model_index.get(target_model)?;
-    let uri = loc.uri.clone();
-    drop(loc);
-    let file_models = state.file_models.get(&uri)?;
-    let model = file_models.iter().find(|m| m.name == target_model)?;
-    let items: Vec<CompletionItem> = model
-        .relationships
-        .keys()
-        .filter(|k| k.starts_with(prefix))
-        .map(|k| field_item(k, &format!("{}.{}", target_model, k)))
+    let (_, model) = state.find_model(target_model)?;
+    let items: Vec<CompletionItem> = model_relationships(&model)
+        .into_iter()
+        .filter(|(k, _)| k.starts_with(prefix))
+        .map(|(k, _)| field_item(k, &format!("{target_model}.{k}")))
         .collect();
-    if items.is_empty() { None } else { Some(items) }
+    finalize(items)
+}
+
+/// The relationship target at the cursor: from the tree, else from the source text.
+fn back_populates_target(site: &Site) -> Option<String> {
+    site.leaf
+        .and_then(|l| back_populates_target_from_tree(l, site.source.as_bytes()))
+        .or_else(|| back_populates_target_from_text(site.source, site.pos.line))
+}
+
+/// If the text before the cursor ends in `key=` (optionally followed by a partially typed bare
+/// value), return `key`: the cursor is in a kwarg value, not on a kwarg key.
+fn kwarg_key_before_value(prefix: &str) -> Option<String> {
+    let t = prefix
+        .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+        .trim_end();
+    let t = t.strip_suffix('=')?;
+    if t.ends_with(['=', '!', '<', '>']) {
+        return None;
+    }
+    let key: String = t
+        .trim_end()
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if key.is_empty() { None } else { Some(key) }
+}
+
+/// REQ-CMP-06..10 for the cursor inside a `relationship(...)` call.
+fn complete_relationship_site(site: &Site, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
+    if site.in_string {
+        let key = kwarg_key_for_string_value(site.prefix).or_else(|| {
+            site.leaf
+                .and_then(|l| kwarg_key_from_ast(l, site.source.as_bytes()))
+        });
+        return match key.as_deref() {
+            Some("lazy") => complete_lazy_values(site.str_pfx),
+            Some("cascade") => complete_cascade_values(site.str_pfx),
+            Some("back_populates") => {
+                let target = back_populates_target(site)?;
+                complete_back_populates(&target, site.str_pfx, state)
+            }
+            None => complete_rel_target_models(site.str_pfx, state),
+            _ => None,
+        };
+    }
+    if let Some(key) = kwarg_key_before_value(site.prefix) {
+        return match key.as_str() {
+            "lazy" => complete_lazy_values(site.word_pfx).map(quote_items),
+            "cascade" => complete_cascade_values(site.word_pfx).map(quote_items),
+            "back_populates" => {
+                let target = back_populates_target(site)?;
+                complete_back_populates(&target, site.word_pfx, state).map(quote_items)
+            }
+            _ => None,
+        };
+    }
+    complete_relationship_kwargs(site.word_pfx)
 }
 
 fn complete_rel_target_models(prefix: &str, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
@@ -604,7 +864,7 @@ fn complete_rel_target_models(prefix: &str, state: &WorkspaceState) -> Option<Ve
             ..Default::default()
         })
         .collect();
-    if items.is_empty() { None } else { Some(items) }
+    finalize(items)
 }
 
 fn complete_mapped_column_kwargs(prefix: &str) -> Option<Vec<CompletionItem>> {
@@ -616,8 +876,37 @@ fn complete_mapped_column_kwargs(prefix: &str) -> Option<Vec<CompletionItem>> {
     if items.is_empty() { None } else { Some(items) }
 }
 
+/// REQ-CMP-11: kwargs at a key position; nothing after `key=` (no value vocabulary).
+fn complete_mapped_column_site(prefix: &str, word_pfx: &str) -> Option<Vec<CompletionItem>> {
+    if kwarg_key_before_value(prefix).is_some() {
+        return None;
+    }
+    complete_mapped_column_kwargs(word_pfx)
+}
+
+/// The `keyword_argument` of `call`'s own argument list that contains `leaf`, as its key.
+fn kwarg_key_in_call(
+    leaf: tree_sitter::Node,
+    call: tree_sitter::Node,
+    source: &[u8],
+) -> Option<String> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut node = leaf;
+    loop {
+        if node.id() == call.id() {
+            return None;
+        }
+        if node.kind() == "keyword_argument" && node.parent().map(|p| p.id()) == Some(args.id()) {
+            return node
+                .child_by_field_name("name")
+                .map(|n| node_text(n, source).to_string());
+        }
+        node = node.parent()?;
+    }
+}
+
+/// REQ-CMP-12: column strings in `Index`/`UniqueConstraint`/`PrimaryKeyConstraint`.
 fn complete_table_arg_columns(
-    _source_line: u32,
     prefix: &str,
     leaf: tree_sitter::Node,
     source: &[u8],
@@ -635,18 +924,13 @@ fn complete_table_arg_columns(
             _ => node = node.parent()?,
         }
     };
-    let loc = state.model_index.get(&class_name)?;
-    let uri = loc.uri.clone();
-    drop(loc);
-    let file_models = state.file_models.get(&uri)?;
-    let model = file_models.iter().find(|m| m.name == class_name)?;
-    let items: Vec<CompletionItem> = model
-        .columns
-        .iter()
-        .filter(|(k, _)| k.starts_with(prefix))
-        .map(|(k, col)| field_item(k, &format!("{}", col.mapped_type)))
+    let (_, model) = state.find_model(&class_name)?;
+    let items: Vec<CompletionItem> = model_columns(&model)
+        .into_iter()
+        .filter(|c| c.db_name().starts_with(prefix))
+        .map(|c| field_item(c.db_name(), &c.mapped_type.to_string()))
         .collect();
-    if items.is_empty() { None } else { Some(items) }
+    finalize(items)
 }
 
 fn complete_model_constructor(
@@ -654,26 +938,21 @@ fn complete_model_constructor(
     prefix: &str,
     state: &WorkspaceState,
 ) -> Option<Vec<CompletionItem>> {
-    let loc = state.model_index.get(model_name)?;
-    let uri = loc.uri.clone();
-    drop(loc);
-    let file_models = state.file_models.get(&uri)?;
-    let model = file_models.iter().find(|m| m.name == model_name)?;
-    let mut items: Vec<CompletionItem> = model
-        .columns
-        .iter()
-        .filter(|(k, _)| k.starts_with(prefix))
-        .map(|(k, col)| {
-            let mut item = kwarg_item(k, &format!("{k}=$1"), &col.mapped_type.to_string());
+    let (_, model) = state.find_model(model_name)?;
+    let mut items: Vec<CompletionItem> = model_columns(&model)
+        .into_iter()
+        .filter(|c| c.name.starts_with(prefix))
+        .map(|c| {
+            let k = &c.name;
+            let mut item = kwarg_item(k, &format!("{k}=$1"), &c.mapped_type.to_string());
             // sort_text: "0" prefix so columns appear before relationships
             item.sort_text = Some(format!("0{k}"));
             item
         })
         .collect();
     items.extend(
-        model
-            .relationships
-            .iter()
+        model_relationships(&model)
+            .into_iter()
             .filter(|(k, _)| k.starts_with(prefix))
             .map(|(k, rel)| {
                 let detail = if rel.is_list {
@@ -686,78 +965,171 @@ fn complete_model_constructor(
                 item
             }),
     );
-    if items.is_empty() { None } else { Some(items) }
+    finalize(items)
 }
 
-fn complete_op_table_or_column(
-    op_name: &str,
+/// An `op.<name>(...)` / `batch_op.<name>(...)` call under the cursor.
+struct OpCall<'a> {
+    batch: bool,
+    name: &'a str,
+    call: tree_sitter::Node<'a>,
+    leaf: tree_sitter::Node<'a>,
     arg_idx: usize,
-    partial: &str,
-    state: &WorkspaceState,
-    call_node: tree_sitter::Node,
-    source: &[u8],
-) -> Option<Vec<CompletionItem>> {
-    // Determine which arg position carries a table name for this op.
-    let table_arg_idx = match op_name {
-        "create_index" | "create_unique_constraint" => 1,
-        "create_foreign_key" => 1,
-        _ => 0,
-    };
-    let col_arg_idx = match op_name {
-        "drop_column" | "alter_column" => table_arg_idx + 1,
-        _ => usize::MAX,
-    };
+}
 
-    if arg_idx == table_arg_idx {
-        // Offer table names.
-        let items: Vec<CompletionItem> = state
-            .table_index
-            .iter()
-            .filter(|e| e.key().starts_with(partial))
-            .map(|e| CompletionItem {
-                label: e.key().clone(),
-                kind: Some(CompletionItemKind::VALUE),
-                ..Default::default()
-            })
-            .collect();
-        return if items.is_empty() { None } else { Some(items) };
+/// Split a callee `op.<name>` / `batch_op.<name>` into (is_batch, name).
+fn op_callee(func_text: &str) -> Option<(bool, &str)> {
+    let (recv, name) = func_text.trim().split_once('.')?;
+    if name.is_empty() || name.contains('.') {
+        return None;
     }
+    match recv {
+        "op" => Some((false, name)),
+        "batch_op" => Some((true, name)),
+        _ => None,
+    }
+}
 
-    if arg_idx == col_arg_idx {
-        // Find the table name from the table_arg_idx positional argument.
-        let args = call_node.child_by_field_name("arguments")?;
-        let mut c = args.walk();
-        let positional: Vec<_> = args
-            .named_children(&mut c)
-            .filter(|n| n.kind() != "keyword_argument")
-            .collect();
-        let table_node = positional.get(table_arg_idx)?;
-        if table_node.kind() != "string" {
-            return None;
+enum OpSlot {
+    Table,
+    Column,
+}
+
+/// Which kind of name (if any) the op's argument at the cursor takes.
+fn op_slot(batch: bool, op_name: &str, kwarg: Option<&str>, arg_idx: usize) -> Option<OpSlot> {
+    let table_args: &[usize] = if batch {
+        &[]
+    } else {
+        match op_name {
+            "create_table" | "drop_table" | "rename_table" | "add_column" | "drop_column"
+            | "alter_column" => &[0],
+            "create_index" | "create_unique_constraint" => &[1],
+            "create_foreign_key" => &[1, 2],
+            _ => &[],
         }
-        let table_text = node_text(*table_node, source);
-        let table = table_text.trim_matches('"').trim_matches('\'').to_string();
-        let model_name = state.table_index.get(&table)?;
-        let loc = state.model_index.get(&*model_name)?;
-        let uri = loc.uri.clone();
-        drop(loc);
-        let file_models = state.file_models.get(&uri)?;
-        let model = file_models
-            .iter()
-            .find(|m| m.table_name.as_deref() == Some(&table))?;
-        let items: Vec<CompletionItem> = model
-            .columns
-            .keys()
-            .filter(|k| k.starts_with(partial))
-            .map(|k| CompletionItem {
-                label: k.clone(),
-                kind: Some(CompletionItemKind::FIELD),
-                ..Default::default()
-            })
-            .collect();
-        return if items.is_empty() { None } else { Some(items) };
+    };
+    let column_arg = match (op_name, batch) {
+        ("drop_column" | "alter_column", false) => Some(1),
+        ("drop_column" | "alter_column", true) => Some(0),
+        _ => None,
+    };
+    if let Some(k) = kwarg {
+        return match k {
+            "table_name" | "source_table" | "referent_table" if !table_args.is_empty() => {
+                Some(OpSlot::Table)
+            }
+            "column_name" if column_arg.is_some() => Some(OpSlot::Column),
+            _ => None,
+        };
+    }
+    if table_args.contains(&arg_idx) {
+        Some(OpSlot::Table)
+    } else if column_arg == Some(arg_idx) {
+        Some(OpSlot::Column)
+    } else {
+        None
+    }
+}
+
+fn find_batch_call<'t>(
+    node: tree_sitter::Node<'t>,
+    source: &[u8],
+) -> Option<tree_sitter::Node<'t>> {
+    if node.kind() == "call"
+        && node
+            .child_by_field_name("function")
+            .is_some_and(|f| node_text(f, source).ends_with("batch_alter_table"))
+    {
+        return Some(node);
+    }
+    let mut c = node.walk();
+    for child in node.named_children(&mut c) {
+        if let Some(found) = find_batch_call(child, source) {
+            return Some(found);
+        }
     }
     None
+}
+
+/// Table of a `batch_op.*` call: the first argument of the enclosing
+/// `with op.batch_alter_table("t") as batch_op:`.
+fn batch_table_name(call: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let mut node = call;
+    let with = loop {
+        node = node.parent()?;
+        match node.kind() {
+            "with_statement" => break node,
+            "module" | "function_definition" => return None,
+            _ => {}
+        }
+    };
+    let mut c = with.walk();
+    let clause = with
+        .named_children(&mut c)
+        .find(|n| n.kind() == "with_clause")?;
+    let batch_call = find_batch_call(clause, source)?;
+    let first = first_positional_arg(batch_call.child_by_field_name("arguments")?)?;
+    string_literal_value(first, source)
+}
+
+/// The table an op call names: a `table_name=` kwarg, else the first positional string.
+fn op_table_name(op: &OpCall, source: &[u8]) -> Option<String> {
+    if op.batch {
+        return batch_table_name(op.call, source);
+    }
+    let args = op.call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    for child in args.named_children(&mut c) {
+        if child.kind() != "keyword_argument"
+            || child
+                .child_by_field_name("name")
+                .is_none_or(|n| node_text(n, source) != "table_name")
+        {
+            continue;
+        }
+        if let Some(v) = child
+            .child_by_field_name("value")
+            .and_then(|v| string_literal_value(v, source))
+        {
+            return Some(v);
+        }
+    }
+    string_literal_value(first_positional_arg(args)?, source)
+}
+
+/// REQ-CMP-04: table / column names inside an `op.*` string argument.
+fn complete_op_table_or_column(
+    op: &OpCall,
+    partial: &str,
+    state: &WorkspaceState,
+    source: &[u8],
+) -> Option<Vec<CompletionItem>> {
+    let kwarg = kwarg_key_in_call(op.leaf, op.call, source);
+    match op_slot(op.batch, op.name, kwarg.as_deref(), op.arg_idx)? {
+        OpSlot::Table => {
+            let items: Vec<CompletionItem> = state
+                .table_index
+                .iter()
+                .filter(|e| e.key().starts_with(partial))
+                .map(|e| CompletionItem {
+                    label: e.key().clone(),
+                    kind: Some(CompletionItemKind::VALUE),
+                    ..Default::default()
+                })
+                .collect();
+            finalize(items)
+        }
+        OpSlot::Column => {
+            let table = op_table_name(op, source)?;
+            let (_, model) = state.model_for_table(&table)?;
+            let items: Vec<CompletionItem> = model_columns(&model)
+                .into_iter()
+                .filter(|c| c.db_name().starts_with(partial))
+                .map(|c| field_item(c.db_name(), &c.mapped_type.to_string()))
+                .collect();
+            finalize(items)
+        }
+    }
 }
 
 fn complete_snippets(prefix: &str, in_class: bool) -> Option<Vec<CompletionItem>> {
@@ -777,7 +1149,29 @@ fn complete_snippets(prefix: &str, in_class: bool) -> Option<Vec<CompletionItem>
         })
         .map(|s| snippet_item(s.label, s.body))
         .collect();
-    if items.is_empty() { None } else { Some(items) }
+    finalize(items)
+}
+
+/// REQ-CMP-14: snippets only at module/class-body statement level — never inside comments,
+/// strings, function bodies or expressions.
+fn complete_snippets_at(site: &Site) -> Option<Vec<CompletionItem>> {
+    if site.in_string || in_line_comment(site.prefix) || site.prefix.trim_start() != site.word_pfx {
+        return None;
+    }
+    // The cursor sits at the word's end, where the tree lookup can land on the enclosing
+    // module/ERROR node; resolve scope from a point inside the word instead.
+    let mut root = site.leaf?;
+    while let Some(p) = root.parent() {
+        root = p;
+    }
+    let col = (site.pos.character as usize).saturating_sub(site.word_pfx.len());
+    let pt = tree_sitter::Point {
+        row: site.pos.line as usize,
+        column: col,
+    };
+    let inside = root.descendant_for_point_range(pt, pt)?;
+    let in_class = snippet_scope(inside)?;
+    complete_snippets(site.word_pfx, in_class)
 }
 
 // ── String-content extraction ─────────────────────────────────────────────────
@@ -930,9 +1324,30 @@ pub fn provide_completions(
     let in_open_str = is_in_open_string(&prefix);
 
     // REQ-CMP-03: `op.` → Alembic operation names.
-    if prefix.trim_end().ends_with("op.") && state.migration_files.contains_key(uri) {
+    if ends_with_op_dot(&prefix) && state.migration_files.contains_key(uri) {
         return Some(op_items());
     }
+
+    let source_bytes = source.as_bytes();
+    let tree_ref = state.parse_trees.get(uri);
+    let leaf = tree_ref.as_ref().map(|t| {
+        let root = t.root_node();
+        let cursor_pt = tree_sitter::Point {
+            row: pos.line as usize,
+            column: pos.character as usize,
+        };
+        root.descendant_for_point_range(cursor_pt, cursor_pt)
+            .unwrap_or(root)
+    });
+    let site = Site {
+        source,
+        pos,
+        prefix: &prefix,
+        str_pfx: &str_pfx,
+        word_pfx: &word_pfx,
+        in_string: in_open_str,
+        leaf,
+    };
 
     // Text-based context detection — robust against incomplete source.
     match innermost_call_name(&prefix).as_deref() {
@@ -940,53 +1355,31 @@ pub fn provide_completions(
         Some("ForeignKey") if in_open_str => return complete_fk(&str_pfx, state),
 
         // REQ-CMP-06..10: relationship(…)
-        Some("relationship") => {
-            if in_open_str {
-                match kwarg_key_for_string_value(&prefix).as_deref() {
-                    Some("lazy") => return complete_lazy_values(&str_pfx), // REQ-CMP-07
-                    Some("cascade") => return complete_cascade_values(&str_pfx), // REQ-CMP-08
-                    Some("back_populates") => {
-                        // REQ-CMP-09
-                        let target = extract_mapped_target(source, pos.line)?;
-                        return complete_back_populates(&target, &str_pfx, state);
-                    }
-                    None => return complete_rel_target_models(&str_pfx, state), // REQ-CMP-10
-                    _ => return None,
-                }
-            } else {
-                return complete_relationship_kwargs(&word_pfx); // REQ-CMP-06
-            }
-        }
+        Some("relationship") => return complete_relationship_site(&site, state),
 
         // REQ-CMP-11: mapped_column(…) kwargs (not inside a string)
-        Some("mapped_column") if !in_open_str => return complete_mapped_column_kwargs(&word_pfx),
+        Some("mapped_column") if !in_open_str => {
+            return complete_mapped_column_site(&prefix, &word_pfx);
+        }
 
         _ => {}
     }
 
     // Tree-sitter for structural queries that need the full parse tree.
-    let source_bytes = source.as_bytes();
-    let tree_ref = state.parse_trees.get(uri)?;
-    let root = tree_ref.root_node();
-    let cursor_pt = tree_sitter::Point {
-        row: pos.line as usize,
-        column: pos.character as usize,
-    };
-    let leaf = root
-        .descendant_for_point_range(cursor_pt, cursor_pt)
-        .unwrap_or(root);
+    let leaf = leaf?;
 
     let Some(call_node) = find_enclosing_call(leaf) else {
         // REQ-CMP-14: snippets at a non-call position
-        let in_class = cursor_in_class(leaf);
-        return complete_snippets(&word_pfx, in_class);
+        return complete_snippets_at(&site);
     };
 
     let func_node = call_node.child_by_field_name("function")?;
-    let base_name = {
-        let ft = node_text(func_node, source_bytes);
-        ft.rsplit('.').next().unwrap_or(ft).to_string()
-    };
+    let func_text = node_text(func_node, source_bytes);
+    let base_name = func_text
+        .rsplit('.')
+        .next()
+        .unwrap_or(func_text)
+        .to_string();
     let args_node = call_node.child_by_field_name("arguments");
     let arg_idx = args_node
         .map(|a| positional_arg_index(a, pos, source_bytes))
@@ -996,29 +1389,31 @@ pub fn provide_completions(
         "string" | "string_content" | "string_end" | "string_start"
     );
 
-    match base_name.as_str() {
-        // REQ-CMP-12: __table_args__ constraint column strings
-        "Index" | "UniqueConstraint" | "PrimaryKeyConstraint" if in_string_ts => {
-            let name_arg_count = if base_name != "PrimaryKeyConstraint" {
-                1
-            } else {
-                0
-            };
-            if arg_idx > name_arg_count {
-                return complete_table_arg_columns(pos.line, &str_pfx, leaf, source_bytes, state);
-            }
-        }
-
-        // REQ-CMP-04: op.xxx args → table/column
-        op_name if state.migration_files.contains_key(uri) && in_string_ts => {
-            return complete_op_table_or_column(
-                op_name,
+    // REQ-CMP-04: op.<name>(...) / batch_op.<name>(...) args → table/column. Any other callee
+    // (`sa.Column`, `foo`) gets nothing from this rule.
+    if in_string_ts && state.migration_files.contains_key(uri) {
+        if let Some((batch, name)) = op_callee(func_text) {
+            let op = OpCall {
+                batch,
+                name,
+                call: call_node,
+                leaf,
                 arg_idx,
-                &str_pfx,
-                state,
-                call_node,
-                source_bytes,
-            );
+            };
+            return complete_op_table_or_column(&op, &str_pfx, state, source_bytes);
+        }
+    }
+
+    match base_name.as_str() {
+        // REQ-CMP-12: __table_args__ constraint column strings. `Index`'s first positional is
+        // its name; every other positional string of the constructs is a column.
+        "Index" | "UniqueConstraint" | "PrimaryKeyConstraint" if in_string_ts => {
+            let first_col_arg = usize::from(base_name == "Index");
+            if arg_idx >= first_col_arg
+                && kwarg_key_in_call(leaf, call_node, source_bytes).is_none()
+            {
+                return complete_table_arg_columns(&str_pfx, leaf, source_bytes, state);
+            }
         }
 
         // REQ-CMP-05 (multi-line): ForeignKey("…") → table.column targets
@@ -1026,25 +1421,18 @@ pub fn provide_completions(
 
         // REQ-CMP-06..10 (multi-line): relationship(…) kwarg completions via AST
         "relationship" => {
-            if in_string_ts {
-                let kwarg_key = kwarg_key_from_ast(leaf, source_bytes);
-                match kwarg_key.as_deref() {
-                    Some("lazy") => return complete_lazy_values(&str_pfx),
-                    Some("cascade") => return complete_cascade_values(&str_pfx),
-                    Some("back_populates") => {
-                        let target = extract_mapped_target(source, pos.line)?;
-                        return complete_back_populates(&target, &str_pfx, state);
-                    }
-                    None => return complete_rel_target_models(&str_pfx, state),
-                    _ => return None,
-                }
-            } else {
-                return complete_relationship_kwargs(&word_pfx);
-            }
+            let site = Site {
+                in_string: in_string_ts,
+                leaf: Some(leaf),
+                ..site
+            };
+            return complete_relationship_site(&site, state);
         }
 
         // REQ-CMP-11 (multi-line): mapped_column(…) kwargs
-        "mapped_column" if !in_string_ts => return complete_mapped_column_kwargs(&word_pfx),
+        "mapped_column" if !in_string_ts => {
+            return complete_mapped_column_site(&prefix, &word_pfx);
+        }
 
         // REQ-CMP-13: Model constructor → column/relationship keywords
         model_name if state.model_index.contains_key(model_name) => {
@@ -1087,42 +1475,59 @@ mod tests {
         state.file_sources.insert(u.clone(), src.to_string());
     }
 
-    fn make_model_with_cols(
-        state: &WorkspaceState,
-        u: &Uri,
-        name: &str,
-        table: &str,
-        cols: &[&str],
-    ) {
-        use crate::model::types::{Column, Model};
-        let columns: HashMap<String, Column> = cols
-            .iter()
-            .map(|c| {
-                (
-                    c.to_string(),
-                    Column {
-                        name: c.to_string(),
-                        key: None,
-                        mapped_type: MappedType::Str,
-                        args: ColumnArgs::default(),
-                        foreign_key: None,
-                        doc: None,
-                        name_range: def_range(),
-                        full_range: def_range(),
-                        sql_type: None,
-                        comment: None,
-                        annotated: false,
-                        origin: None,
-                    },
-                )
-            })
-            .collect();
-        let model = Model {
+    fn col(name: &str, key: Option<&str>) -> Column {
+        Column {
+            name: name.to_string(),
+            key: key.map(str::to_string),
+            mapped_type: MappedType::Str,
+            args: ColumnArgs::default(),
+            foreign_key: None,
+            doc: None,
+            name_range: def_range(),
+            full_range: def_range(),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
+        }
+    }
+
+    fn rel(name: &str, target: &str, is_list: bool) -> Relationship {
+        Relationship {
+            name: name.to_string(),
+            target_model: target.to_string(),
+            explicit_target: None,
+            annotation_target: None,
+            back_populates: None,
+            lazy: None,
+            uselist: None,
+            secondary: None,
+            cascade: None,
+            is_list,
+            backref: None,
+            remote_side: false,
+            has_foreign_keys: false,
+            string_fk_refs: vec![],
+            viewonly: None,
+            name_range: def_range(),
+            full_range: def_range(),
+            target_range: None,
+            back_populates_range: None,
+            cascade_range: None,
+            primaryjoin: None,
+            secondaryjoin: None,
+            order_by: None,
+            origin: None,
+        }
+    }
+
+    fn new_model(name: &str, table: &str, cols: Vec<Column>) -> Model {
+        Model {
             name: name.to_string(),
             table_name: Some(table.to_string()),
             bases: vec![],
             inherited: Default::default(),
-            columns,
+            columns: cols.into_iter().map(|c| (c.name.clone(), c)).collect(),
             relationships: HashMap::new(),
             table_args: vec![],
             duplicate_columns: vec![],
@@ -1134,8 +1539,78 @@ mod tests {
             has_repr: false,
             methods: Vec::new(),
             association_proxies: Vec::new(),
-        };
-        state.update_file(u, vec![model]);
+        }
+    }
+
+    fn make_model_with_cols(
+        state: &WorkspaceState,
+        u: &Uri,
+        name: &str,
+        table: &str,
+        cols: &[&str],
+    ) {
+        let cols = cols.iter().map(|c| col(c, None)).collect();
+        state.update_file(u, vec![new_model(name, table, cols)]);
+    }
+
+    /// `User` (table `users`): own `email` stored as DB column `email_addr`, inherited `id`,
+    /// own relationship `posts`, inherited relationship `audit`.
+    fn make_user_with_inherited(state: &WorkspaceState, u: &Uri) {
+        let mut m = new_model("User", "users", vec![col("email", Some("email_addr"))]);
+        m.inherited
+            .columns
+            .insert("id".to_string(), col("id", None));
+        m.relationships
+            .insert("posts".to_string(), rel("posts", "Post", true));
+        m.inherited
+            .relationships
+            .insert("audit".to_string(), rel("audit", "Audit", true));
+        state.update_file(u, vec![m]);
+    }
+
+    fn mark_migration(state: &WorkspaceState, u: &Uri) {
+        use crate::alembic::{DownRevision, MigrationFile};
+        state.migration_files.insert(
+            u.clone(),
+            MigrationFile {
+                revision: Some("a1".to_string()),
+                down_revision: DownRevision::None,
+                message: None,
+                revision_range: None,
+                down_revision_range: None,
+                branch_labels: Vec::new(),
+                depends_on: Vec::new(),
+                op_calls: vec![],
+            },
+        );
+    }
+
+    /// Split `marked` at the `¦` cursor marker into (source, byte-column position).
+    fn cursor(marked: &str) -> (String, Position) {
+        let idx = marked.find('¦').unwrap();
+        let before = &marked[..idx];
+        let line = before.matches('\n').count() as u32;
+        let col = (idx - before.rfind('\n').map(|i| i + 1).unwrap_or(0)) as u32;
+        (
+            marked.replacen('¦', "", 1),
+            Position {
+                line,
+                character: col,
+            },
+        )
+    }
+
+    fn complete_at(marked: &str, u: &Uri, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
+        let (src, pos) = cursor(marked);
+        parse_and_store(&src, u, state);
+        provide_completions(u, &src, pos, state)
+    }
+
+    fn labels(items: &Option<Vec<CompletionItem>>) -> Vec<String> {
+        items
+            .as_ref()
+            .map(|v| v.iter().map(|i| i.label.clone()).collect())
+            .unwrap_or_default()
     }
 
     // ── REQ-CMP-03: op. completions ───────────────────────────────────────────
@@ -1405,6 +1880,225 @@ mod tests {
         // This line ends with "title.lower()" and cursor is inside lower() call
         // but "lower" is not an SA call, so should return None
         assert!(provide_completions(&u, src, pos, &state).is_none());
+    }
+
+    // ── 95p.1: op. boundary, op-call gating, kwarg values ─────────────────────
+
+    #[test]
+    fn cmp_03_op_dot_requires_word_boundary() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///v1.py");
+        mark_migration(&state, &u);
+        assert!(complete_at("def upgrade():\n    loop.¦", &u, &state).is_none());
+        assert!(complete_at("def upgrade():\n    foo.op.¦", &u, &state).is_none());
+        let items = complete_at("def upgrade():\n    x = (op.¦", &u, &state);
+        assert!(labels(&items).contains(&"add_column".to_string()));
+    }
+
+    fn migration_with_users() -> (WorkspaceState, Uri) {
+        let state = WorkspaceState::new();
+        make_user_with_inherited(&state, &uri("file:///models.py"));
+        let u = uri("file:///v1.py");
+        mark_migration(&state, &u);
+        (state, u)
+    }
+
+    #[test]
+    fn cmp_04_op_string_completes_only_in_table_or_column_positions() {
+        let (state, u) = migration_with_users();
+        // Not table positions → nothing.
+        assert!(complete_at("def upgrade():\n    op.execute(\"¦\")", &u, &state).is_none());
+        assert!(complete_at("def upgrade():\n    sa.Column(\"¦x\")", &u, &state).is_none());
+        assert!(
+            complete_at(
+                "def upgrade():\n    op.create_index(\"¦\", \"users\", [\"a\"])",
+                &u,
+                &state
+            )
+            .is_none()
+        );
+        // Table positions.
+        let items = complete_at(
+            "def upgrade():\n    op.add_column(\"¦\", sa.Column(\"x\"))",
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), vec!["users"]);
+        let items = complete_at(
+            "def upgrade():\n    op.create_index(\"ix\", \"¦\", [\"a\"])",
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), vec!["users"]);
+    }
+
+    #[test]
+    fn cmp_04_op_drop_column_offers_db_names_with_inherited() {
+        let (state, u) = migration_with_users();
+        let items = complete_at(
+            "def upgrade():\n    op.drop_column(\"users\", \"¦\")",
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), vec!["email_addr", "id"]);
+        let items = complete_at(
+            "def upgrade():\n    op.drop_column(table_name=\"users\", column_name=\"¦\")",
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), vec!["email_addr", "id"]);
+        let items = complete_at(
+            "def upgrade():\n    with op.batch_alter_table(\"users\") as batch_op:\n        batch_op.drop_column(\"¦\")",
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), vec!["email_addr", "id"]);
+    }
+
+    #[test]
+    fn cmp_06_value_after_equals_offers_only_that_vocabulary() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///post.py");
+        let items = complete_at("author = relationship(lazy=¦)", &u, &state);
+        let l = labels(&items);
+        assert!(!l.is_empty());
+        assert!(
+            l.iter().all(|x| LAZY_VALUES.iter().any(|(v, _)| v == x)),
+            "{l:?}"
+        );
+        let sel = items
+            .unwrap()
+            .into_iter()
+            .find(|i| i.label == "selectin")
+            .unwrap();
+        assert_eq!(sel.insert_text.as_deref(), Some("\"selectin\""));
+
+        let items = complete_at("author = relationship(\"User\", cascade=¦)", &u, &state);
+        assert!(labels(&items).contains(&"delete-orphan".to_string()));
+        assert!(!labels(&items).contains(&"lazy".to_string()));
+
+        // Unknown value vocabulary → nothing, never the kwarg list.
+        assert!(complete_at("author = relationship(uselist=¦)", &u, &state).is_none());
+        assert!(complete_at("id = mapped_column(default=¦)", &u, &state).is_none());
+        // Key position still completes kwargs.
+        let items = complete_at("id = mapped_column(primary_key=True, ¦)", &u, &state);
+        assert!(labels(&items).contains(&"nullable".to_string()));
+    }
+
+    // ── 95p.2: __table_args__ columns ─────────────────────────────────────────
+
+    #[test]
+    fn cmp_12_table_args_columns_offer_db_names_with_inherited() {
+        let state = WorkspaceState::new();
+        let mut m = new_model("Post", "posts", vec![col("title", Some("post_title"))]);
+        m.inherited
+            .columns
+            .insert("id".to_string(), col("id", None));
+        state.update_file(&uri("file:///models.py"), vec![m]);
+        let u = uri("file:///post.py");
+        let wrap = |call: &str| {
+            format!(
+                "class Post(Base):\n    __tablename__ = \"posts\"\n    __table_args__ = ({call},)"
+            )
+        };
+        for call in [
+            "Index(\"ix\", \"¦\")",
+            "UniqueConstraint(\"¦\")",
+            "PrimaryKeyConstraint(\"¦\")",
+        ] {
+            let items = complete_at(&wrap(call), &u, &state);
+            assert_eq!(labels(&items), vec!["id", "post_title"], "{call}");
+        }
+        // Index name argument and `name=` kwarg are not columns.
+        assert!(complete_at(&wrap("Index(\"¦\")"), &u, &state).is_none());
+        assert!(complete_at(&wrap("UniqueConstraint(\"a\", name=\"¦\")"), &u, &state).is_none());
+    }
+
+    // ── 95p.3: back_populates target resolution ───────────────────────────────
+
+    #[test]
+    fn cmp_09_back_populates_reads_target_from_enclosing_assignment() {
+        let state = WorkspaceState::new();
+        make_user_with_inherited(&state, &uri("file:///user.py"));
+        let u = uri("file:///post.py");
+        for ann in [
+            "Mapped[\"User\"]",
+            "Mapped[List[\"User\"]]",
+            "Mapped[list[\"User\"]]",
+            "Mapped[Optional[\"User\"]]",
+        ] {
+            let src = format!(
+                "class Post(Base):\n    author: {ann} = relationship(\n        back_populates=\"¦\",\n    )"
+            );
+            let items = complete_at(&src, &u, &state);
+            assert_eq!(labels(&items), vec!["audit", "posts"], "{ann}");
+        }
+        // The relationship's positional target wins over the annotation.
+        let src = "class Post(Base):\n    x: Mapped[list[\"Wrong\"]] = relationship(\n        \"User\",\n        back_populates=\"¦\",\n    )";
+        assert_eq!(
+            labels(&complete_at(src, &u, &state)),
+            vec!["audit", "posts"]
+        );
+        // Unterminated source falls back to the text.
+        let src =
+            "class Post(Base):\n    author: Mapped[\"User\"] = relationship(back_populates=\"¦";
+        assert_eq!(
+            labels(&complete_at(src, &u, &state)),
+            vec!["audit", "posts"]
+        );
+        // After `=` (no quote yet) values are inserted quoted.
+        let src =
+            "class Post(Base):\n    author: Mapped[\"User\"] = relationship(back_populates=¦)";
+        let items = complete_at(src, &u, &state).unwrap();
+        assert_eq!(items[0].insert_text.as_deref(), Some("\"audit\""));
+    }
+
+    // ── 95p.4: snippets ───────────────────────────────────────────────────────
+
+    #[test]
+    fn cmp_14_snippets_only_at_statement_level() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///new.py");
+        assert!(complete_at("def f():\n    sa¦", &u, &state).is_none());
+        assert!(complete_at("class A:\n    def f(self):\n        sa¦", &u, &state).is_none());
+        assert!(complete_at("# sa¦", &u, &state).is_none());
+        assert!(complete_at("x = 1  # sa¦", &u, &state).is_none());
+        assert!(complete_at("x = \"sa¦\"", &u, &state).is_none());
+        assert!(complete_at("x = sa¦", &u, &state).is_none());
+    }
+
+    #[test]
+    fn cmp_14_root_and_class_snippet_sets() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///new.py");
+        let root = labels(&complete_at("sa¦", &u, &state));
+        assert_eq!(root, vec!["sa", "sabase", "saimport", "samodel", "saorm"]);
+        let class = labels(&complete_at("class A:\n    sa¦", &u, &state));
+        assert!(class.contains(&"sapk".to_string()) && class.contains(&"sacol".to_string()));
+        assert!(!class.contains(&"sabase".to_string()));
+    }
+
+    // ── 95p.5 / f5e: DB names, ordering, inherited attributes ─────────────────
+
+    #[test]
+    fn cmp_05_fk_targets_use_db_names_and_inherited_columns() {
+        let state = WorkspaceState::new();
+        make_user_with_inherited(&state, &uri("file:///user.py"));
+        let u = uri("file:///post.py");
+        let items = complete_at("author_id = mapped_column(ForeignKey(\"¦\"))", &u, &state);
+        assert_eq!(labels(&items), vec!["users.email_addr", "users.id"]);
+        let items = items.unwrap();
+        assert!(items.iter().all(|i| i.sort_text.is_some()));
+        assert_eq!(items[1].detail.as_deref(), Some("User.id (str)"));
+    }
+
+    #[test]
+    fn cmp_13_constructor_includes_inherited_attributes_in_order() {
+        let state = WorkspaceState::new();
+        make_user_with_inherited(&state, &uri("file:///user.py"));
+        let u = uri("file:///use.py");
+        let items = complete_at("u = User(¦)", &u, &state);
+        assert_eq!(labels(&items), vec!["email", "id", "audit", "posts"]);
     }
 
     // ── Non-char-boundary column safety ──────────────────────────────────────
