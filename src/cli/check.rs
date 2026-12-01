@@ -152,8 +152,7 @@ pub fn run_check(args: CheckArgs) -> i32 {
     };
 
     // Build the full workspace index
-    let state =
-        build_workspace_index_with(&resolved.root, resolved.config.target_dialect.as_deref());
+    let state = build_workspace_index_with(&resolved.root, &resolved.config);
     let files_checked = state.file_sources.len();
 
     // Findings under the target paths, with config select/ignore/severity,

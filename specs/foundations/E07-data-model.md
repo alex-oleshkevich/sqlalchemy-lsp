@@ -459,6 +459,8 @@ When you hover `Post.author_id`, the hover feature reads the `Column`, sees the 
 
 ## 17. Changelog
 
+- **2026-12-01** — `parse_trees` holds trees for open files only, in both the LSP and the `check` scan; every consumer goes through `WorkspaceState::tree_for`, which reparses a file whose tree was dropped (octo `check` peak RSS 289 MiB → 36 MiB).
+
 - **2026-12-01** — `MappedType::List` renders `list[Post]` (matching E30 §5.7); `Mixin.has_repr` and `DeclarativeBaseFact.has_repr` (the body defines `__repr__`, as `Model.has_repr`; `SQLA-I506` follows a model's bases into mixins and declarative bases); `ColumnArgs::over` takes the `explicit_nullable_*` flags from the layer that set `nullable=`; the alias index stores an `AliasDef { args, foreign_key, mapped_type }` per alias (E30 REQ-EXTRACT-08a). `Relationship.string_kwargs`, `StringKwarg` and `Mention` are implemented as REQ-DATA-05a.
 
 - **2026-12-01** — Added `Relationship.string_kwargs` (`StringKwarg`, `Mention`; REQ-DATA-05a) and `OpCall.columns` / `opaque_columns` / `new_column_name`, `MigrationFile.down_revision_refs` / `depends_on_refs` (`RevisionRef`; REQ-DATA-09a). Beads `njq.1`, `njq.3`, `njq.11`.

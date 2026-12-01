@@ -175,6 +175,19 @@ impl Config {
         out
     }
 
+    /// Whether `code` is enabled for at least one path: by the base config or by the base
+    /// with one `overrides` entry on top. Only a `select` can turn a code on, so a code no
+    /// single override enables is off under every combination of them too.
+    pub fn may_enable(&self, code: &str) -> bool {
+        let on = |d: &DiagnosticsConfig| is_code_enabled(code, &d.select, &d.ignore);
+        on(&self.diagnostics)
+            || self.overrides.iter().any(|o| {
+                let mut d = self.diagnostics.clone();
+                d.layer(o.diagnostics.clone());
+                on(&d)
+            })
+    }
+
     /// Human-readable config problems (unknown codes/tokens, bad severities,
     /// invalid globs).
     pub fn problems(&self) -> Vec<String> {
@@ -929,6 +942,24 @@ mod tests {
             cfg.diagnostics_for("loose/a.py").select,
             s(&["recommended"])
         );
+    }
+
+    #[test]
+    fn may_enable_sees_base_and_override_selects() {
+        assert!(!Config::default().may_enable("SQLA-I705"));
+        assert!(Config::default().may_enable("SQLA-W101"));
+        let base: Config = toml::from_str("[diagnostics]\nselect = [\"SQLA-I705\"]\n").unwrap();
+        assert!(base.may_enable("SQLA-I705"));
+        assert!(!base.may_enable("SQLA-I706"));
+        let scoped: Config = toml::from_str(
+            r#"
+            [[overrides]]
+            includes = ["models/**"]
+            diagnostics.select = ["SQLA-7xx"]
+            "#,
+        )
+        .unwrap();
+        assert!(scoped.may_enable("SQLA-I706"));
     }
 
     // ── config problems (REQ-CFG-08) ──────────────────────────────────────────

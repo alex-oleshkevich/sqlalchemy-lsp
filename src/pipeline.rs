@@ -47,15 +47,13 @@ fn uri_file_stem(uri: &Uri) -> Option<String> {
 /// migration metadata, and compute diagnostics — without any LSP client.
 /// Returns a fully indexed `WorkspaceState` ready for CLI reporting.
 pub fn build_workspace_index(root: &Path) -> Arc<WorkspaceState> {
-    build_workspace_index_with(root, None)
+    build_workspace_index_with(root, &Config::default())
 }
 
-/// Like [`build_workspace_index`], with the configured `target_dialect` that gates
-/// dialect-sensitive lints (`SQLA-H206`).
-pub fn build_workspace_index_with(
-    root: &Path,
-    target_dialect: Option<&str>,
-) -> Arc<WorkspaceState> {
+/// Like [`build_workspace_index`], with the project `config`: its `target_dialect` gates
+/// dialect-sensitive lints (`SQLA-H206`) and its code selection skips default-off rule
+/// families nobody enabled (`SQLA-I705`/`I706`).
+pub fn build_workspace_index_with(root: &Path, config: &Config) -> Arc<WorkspaceState> {
     let state = Arc::new(WorkspaceState::new());
     let py_files = collect_py_files(root);
 
@@ -114,8 +112,9 @@ pub fn build_workspace_index_with(
         };
         let facts = extract_file_facts(&source, &tree);
 
+        // The tree is dropped here (ild.11): the few consumers reparse on demand via
+        // `WorkspaceState::tree_for`, so a full-workspace scan never holds every tree.
         state.file_sources.insert(uri.clone(), source);
-        state.parse_trees.insert(uri.clone(), tree);
         state.update_file(&uri, models);
         state.update_mixins(&uri, mixins);
         state.update_facts(&uri, facts);
@@ -126,7 +125,7 @@ pub fn build_workspace_index_with(
 
     // Cross-file inheritance, then diagnostics (no client.publish_diagnostics needed for CLI).
     // Filtering and `# noqa` are applied by the caller, per file.
-    if let Some(all) = compute_raw_diagnostics(&state, target_dialect, &|| false) {
+    if let Some(all) = compute_raw_diagnostics(&state, config, &|| false) {
         for (uri, diags) in all {
             state.diagnostics.insert(uri, diags);
         }
@@ -341,7 +340,7 @@ fn compute_pass2(
     roots: &[PathBuf],
     cancelled: &dyn Fn() -> bool,
 ) -> Option<HashMap<Uri, Vec<Diagnostic>>> {
-    let mut all = compute_raw_diagnostics(state, config.target_dialect.as_deref(), cancelled)?;
+    let mut all = compute_raw_diagnostics(state, config, cancelled)?;
     for (uri, diags) in all.iter_mut() {
         if cancelled() {
             return None;
@@ -361,14 +360,17 @@ fn compute_pass2(
 /// `cancelled` turned true midway.
 fn compute_raw_diagnostics(
     state: &WorkspaceState,
-    target_dialect: Option<&str>,
+    config: &Config,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<HashMap<Uri, Vec<Diagnostic>>> {
+    let target_dialect = config.target_dialect.as_deref();
     state.link_inheritance();
     let f01_index = f01::Pass2Index::build(state);
     // F20: the migration ledger is built once from the settled index and shared by every model
-    // file; `check` and the LSP both get its (default-off) findings from here.
-    let migration_ledger = model_migration::Ledger::build(state);
+    // file; `check` and the LSP both get its findings from here. Its rules are off by default
+    // and reparse files, so the ledger is skipped unless some path enables one of them.
+    let migration_ledger = (config.may_enable("SQLA-I705") || config.may_enable("SQLA-I706"))
+        .then(|| model_migration::Ledger::build(state));
     let mut all: HashMap<Uri, Vec<Diagnostic>> = HashMap::new();
     let model_uris: Vec<Uri> = state.file_models.iter().map(|e| e.key().clone()).collect();
     for uri in model_uris {
@@ -383,11 +385,9 @@ fn compute_raw_diagnostics(
             Some(models) => {
                 let mut d = f01::check_file(&models, &f01_index);
                 d.extend(f02::check_file(&uri, &models, state, target_dialect));
-                d.extend(model_migration::check_file_with(
-                    &uri,
-                    state,
-                    &migration_ledger,
-                ));
+                if let Some(ledger) = &migration_ledger {
+                    d.extend(model_migration::check_file_with(&uri, state, ledger));
+                }
                 d
             }
             None => vec![],
