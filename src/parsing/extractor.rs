@@ -1,12 +1,10 @@
-#![allow(dead_code)]
-
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use dashmap::DashMap;
 use tree_sitter::{Node, Tree};
 
-use super::python::{node_text, ts_range};
+use super::python::{node_text, strip_string_quotes, ts_range, unwrap_expr_stmt};
 use crate::model::types::{
     AssociationProxy, Attributes, Column, ColumnArgs, DecoratedMethod, ForeignKeyRef, MappedType,
     Mention, Mixin, Model, Range, Relationship, StringFkRef, StringKwarg, TableArg,
@@ -112,12 +110,9 @@ impl SymbolTable {
         self.is_sa(name, last) || (self.is_unbound(name) && name.rsplit('.').next() == Some(last))
     }
 
+    #[cfg(test)]
     pub fn is_relationship(&self, local: &str) -> bool {
         self.is_sa(local, "relationship") || self.is_sa(local, "relation")
-    }
-
-    pub fn is_mapped_column(&self, local: &str) -> bool {
-        self.is_sa(local, "mapped_column")
     }
 
     pub fn is_column(&self, local: &str) -> bool {
@@ -146,6 +141,7 @@ impl SymbolTable {
         )
     }
 
+    #[cfg(test)]
     pub fn is_mapped(&self, local: &str) -> bool {
         matches!(
             self.resolve(local).as_deref(),
@@ -1342,17 +1338,6 @@ fn inherit_members(
     }
 }
 
-/// Unwrap an `expression_statement` node to its inner expression.
-/// In tree-sitter-python 0.25, assignments and other expressions are always
-/// wrapped in an `expression_statement` container node.
-fn unwrap_expr_stmt(node: Node) -> Node {
-    if node.kind() == "expression_statement" {
-        node.named_child(0).unwrap_or(node)
-    } else {
-        node
-    }
-}
-
 fn extract_base_names(class_node: &Node, source: &[u8]) -> Vec<String> {
     let Some(args) = class_node.child_by_field_name("superclasses") else {
         return vec![];
@@ -1361,26 +1346,6 @@ fn extract_base_names(class_node: &Node, source: &[u8]) -> Vec<String> {
     args.named_children(&mut c)
         .map(|n| node_text(n, source).to_string())
         .collect()
-}
-
-fn extract_docstring(stmt: &Node, source: &[u8]) -> Option<String> {
-    let expr = stmt.named_child(0)?;
-    if expr.kind() == "string" {
-        return Some(strip_string_quotes(node_text(expr, source)).to_string());
-    }
-    None
-}
-
-fn strip_string_quotes(s: &str) -> &str {
-    for delim in ["\"\"\"", "'''"] {
-        if let Some(inner) = s
-            .strip_prefix(delim)
-            .and_then(|rest| rest.strip_suffix(delim))
-        {
-            return inner.trim();
-        }
-    }
-    s.trim_matches('"').trim_matches('\'')
 }
 
 /// The value of a plain (non-interpolated) string literal node; `None` for f-strings,
@@ -1396,8 +1361,7 @@ fn plain_string(node: &Node, source: &[u8]) -> Option<String> {
     {
         return None;
     }
-    let raw = node_text(*node, source).trim_start_matches(|c: char| "rRbBuUfF".contains(c));
-    Some(strip_string_quotes(raw).to_string())
+    Some(strip_string_quotes(node_text(*node, source)).to_string())
 }
 
 // ── __tablename__ and __table_args__ ─────────────────────────────────────────
@@ -1698,7 +1662,7 @@ fn relationship_inner(s: &str, sym: &SymbolTable, depth: u8) -> RelAnnotation {
         return none;
     }
     let s = s.trim();
-    let unquoted = strip_quotes(s);
+    let unquoted = strip_string_quotes(s);
     let single_quoted = unquoted.len() + 2 == s.len() && !unquoted.contains(['"', '\'']);
     if single_quoted {
         // A whole quoted annotation: `Mapped["User | None"]`, `Mapped["list[User]"]`.
@@ -1744,7 +1708,7 @@ fn relationship_inner(s: &str, sym: &SymbolTable, depth: u8) -> RelAnnotation {
 /// imported name behind a local alias (`User as SomeUser` → `User`). `None` for anything that
 /// is not a plain name, and for builtin or `typing` names.
 fn class_name(s: &str, sym: &SymbolTable, via_bindings: bool) -> Option<String> {
-    let s = strip_quotes(s.trim());
+    let s = strip_string_quotes(s.trim());
     let plain = !s.is_empty()
         && !s.starts_with('.')
         && !s.ends_with('.')
@@ -2339,7 +2303,7 @@ fn annotation_type_key<'a>(annotation: &'a str, sym: &SymbolTable) -> &'a str {
         }
         break;
     }
-    strip_quotes(s)
+    strip_string_quotes(s)
 }
 
 /// Replaces the unresolved alias name in an annotation's type (`Unknown("IntPk")`, possibly
@@ -2555,7 +2519,7 @@ fn parse_foreign_key(fk_call: &Node, source: &[u8]) -> Option<ForeignKeyRef> {
 pub fn parse_mapped_type(annotation: &str, sym: &SymbolTable) -> MappedType {
     match mapped_family(annotation, sym) {
         // `WriteOnlyMapped[...]` / `DynamicMapped[...]` are collections of their element
-        Some((true, inner)) => MappedType::List(strip_quotes(inner.trim()).to_string()),
+        Some((true, inner)) => MappedType::List(strip_string_quotes(inner.trim()).to_string()),
         Some((false, inner)) => parse_inner_type(inner.trim(), sym),
         None => parse_inner_type(annotation.trim(), sym),
     }
@@ -2603,14 +2567,14 @@ pub fn parse_inner_type(type_str: &str, sym: &SymbolTable) -> MappedType {
         return MappedType::Optional(Box::new(parse_inner_type(&inner, sym)));
     }
     if let Some(inner) = strip_generic_wrapper(s, &["List", "list"], sym) {
-        let model = strip_quotes(inner.trim());
+        let model = strip_string_quotes(inner.trim());
         return MappedType::List(model.to_string());
     }
     if let Some(inner) = strip_annotated(s, sym) {
         return parse_inner_type(inner, sym);
     }
     if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-        let inner = strip_quotes(s);
+        let inner = strip_string_quotes(s);
         // A whole quoted annotation: `Mapped["User | None"]`, `Mapped["list[User]"]`.
         if inner.contains(['[', '|']) {
             return parse_inner_type(inner, sym);
@@ -2842,10 +2806,6 @@ fn find_top_level_comma(s: &str) -> Option<usize> {
         }
     }
     None
-}
-
-fn strip_quotes(s: &str) -> &str {
-    s.trim_matches('"').trim_matches('\'')
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -3412,15 +3372,6 @@ class Base(DeclarativeBase):
             }
             other => panic!("unexpected {other:?}"),
         }
-    }
-
-    #[test]
-    fn strip_string_quotes_handles_degenerate_triple_quotes() {
-        assert_eq!(strip_string_quotes("\"\"\""), "");
-        assert_eq!(strip_string_quotes("'''"), "");
-        assert_eq!(strip_string_quotes("\"\"\"\"\"\""), "");
-        assert_eq!(strip_string_quotes("\"\"\" doc \"\"\""), "doc");
-        assert_eq!(strip_string_quotes("\"users\""), "users");
     }
 
     #[test]

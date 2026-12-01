@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use crate::{features::schema::render_schema, pipeline::build_workspace_index};
+use crate::{
+    features::schema::{render_schema, render_schema_scoped},
+    pipeline::build_workspace_index,
+};
 
 #[derive(Debug, clap::Args)]
 pub struct SchemaArgs {
@@ -15,6 +18,14 @@ pub struct SchemaArgs {
     /// Write output to FILE instead of stdout
     #[arg(long, value_name = "FILE")]
     pub output: Option<PathBuf>,
+
+    /// Render only the neighborhood of this model class
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+
+    /// Neighborhood radius in relationship/foreign-key hops (default 1; requires --model)
+    #[arg(long, value_name = "N", requires = "model")]
+    pub hops: Option<usize>,
 }
 
 pub fn run_schema(args: SchemaArgs) -> i32 {
@@ -29,7 +40,17 @@ pub fn run_schema(args: SchemaArgs) -> i32 {
     };
 
     let state = build_workspace_index(&root);
-    let diagram = render_schema(&state, &args.format);
+    let rendered = match &args.model {
+        Some(model) => render_schema_scoped(&state, &args.format, model, args.hops.unwrap_or(1)),
+        None => Ok(render_schema(&state, &args.format)),
+    };
+    let diagram = match rendered {
+        Ok(d) => d,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 2;
+        }
+    };
 
     match args.output {
         Some(path) => {
@@ -54,6 +75,33 @@ mod tests {
     struct Wrapper {
         #[command(flatten)]
         args: SchemaArgs,
+    }
+
+    #[test]
+    fn hops_without_model_is_a_usage_error_exit_2() {
+        let err = Wrapper::try_parse_from(["schema", "--hops", "2"])
+            .err()
+            .expect("--hops needs --model");
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn bad_hops_values_are_usage_errors_exit_2() {
+        for bad in ["-1", "x", "1.5"] {
+            let err = Wrapper::try_parse_from(["schema", "--model", "User", "--hops", bad])
+                .err()
+                .expect("invalid --hops must be rejected");
+            assert_eq!(err.exit_code(), 2, "{bad}");
+        }
+    }
+
+    #[test]
+    fn model_with_optional_hops_parses() {
+        let w = Wrapper::try_parse_from(["schema", "--model", "User"]).unwrap();
+        assert_eq!(w.args.model.as_deref(), Some("User"));
+        assert_eq!(w.args.hops, None);
+        let w = Wrapper::try_parse_from(["schema", "--model", "User", "--hops", "0"]).unwrap();
+        assert_eq!(w.args.hops, Some(0));
     }
 
     #[test]

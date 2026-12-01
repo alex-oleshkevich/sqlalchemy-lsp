@@ -193,3 +193,4 @@ Shared: [clean-blog](../foundations/E17-testing.md#clean-blog), [non-ascii](../f
 ## 16. Changelog
 
 - **2026-12-01** — Initial draft (REQ-LENS-01..06): model and migration lenses, lazy resolve, `workspace/codeLens/refresh`. Moves "Code Lens" out of the roadmap's parked list. Bead `njq.6`.
+- **2026-12-01** — Implementation status: `features/code_lens.rs`. Command arguments are built with byte-column positions; the server converts them via `convert_command_positions`. The revision lens is ranged on the `revision` literal (`revision_range`, quotes included). Resolve never touches `lens.range`. `FKs in` counts distinct FK literal locations; `migrations` counts files, with every `op.*` table-string a reference location.

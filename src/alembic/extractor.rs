@@ -1,8 +1,6 @@
-#![allow(dead_code)]
-
 use tree_sitter::{Node, Tree};
 
-use crate::parsing::python::{node_text, ts_range};
+use crate::parsing::python::{node_text, strip_string_quotes, ts_range, unwrap_expr_stmt};
 
 use super::{ColumnRef, DownRevision, MigrationFile, OpCall, OpColumn, RevisionRef, TableRef};
 
@@ -141,33 +139,12 @@ fn slug_message(stem: &str) -> Option<String> {
     }
 }
 
-/// Unwrap an `expression_statement` to its inner node.
-fn unwrap_expr_stmt(node: Node) -> Node {
-    if node.kind() == "expression_statement" {
-        node.named_child(0).unwrap_or(node)
-    } else {
-        node
-    }
-}
-
 fn extract_string_value(node: &Node, source: &[u8]) -> Option<String> {
     if node.kind() == "string" {
         let text = node_text(*node, source);
         return Some(strip_string_quotes(text).to_string());
     }
     None
-}
-
-fn strip_string_quotes(s: &str) -> &str {
-    for delim in ["\"\"\"", "'''"] {
-        if let Some(inner) = s
-            .strip_prefix(delim)
-            .and_then(|rest| rest.strip_suffix(delim))
-        {
-            return inner.trim();
-        }
-    }
-    s.trim_matches('"').trim_matches('\'')
 }
 
 /// Strings of a string / tuple / list literal; anything else yields none.
@@ -1036,14 +1013,6 @@ def downgrade() -> None:
         let tree = parse(src);
         let mf = extract_migration(src, &tree, None).unwrap();
         assert!(mf.branch_labels.is_empty() && mf.depends_on.is_empty());
-    }
-
-    #[test]
-    fn degenerate_triple_quotes_do_not_panic() {
-        assert_eq!(strip_string_quotes("\"\"\""), "");
-        assert_eq!(strip_string_quotes("\"\"\"\""), "");
-        assert_eq!(strip_string_quotes("''''"), "");
-        assert_eq!(strip_string_quotes("\"\"\" hi \"\"\""), "hi");
     }
 
     // ── REQ-EXTRACT-12 / REQ-ALM-12 ───────────────────────────────────────────

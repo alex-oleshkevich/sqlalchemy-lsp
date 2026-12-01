@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use tower_lsp_server::ls_types::{Position, PositionEncodingKind, Range};
 
 // ── Byte offset → LSP position ────────────────────────────────────────────────
@@ -7,6 +5,7 @@ use tower_lsp_server::ls_types::{Position, PositionEncodingKind, Range};
 /// Convert a UTF-8 byte offset into the LSP `Position` (line/character) using
 /// the negotiated encoding. UTF-8 means byte column; UTF-16 means UTF-16
 /// code-unit column (matching what most editors historically expect).
+#[cfg(test)]
 pub fn offset_to_position(
     source: &str,
     byte_offset: usize,
@@ -164,6 +163,7 @@ impl<'a> LineIndex<'a> {
     }
 
     /// Client-encoding position → UTF-8 byte-column position.
+    #[cfg(test)]
     pub fn to_utf8(&self, pos: Position, encoding: &PositionEncodingKind) -> Position {
         if *encoding == PositionEncodingKind::UTF8 {
             return pos;
@@ -191,13 +191,6 @@ impl<'a> LineIndex<'a> {
                 }
             }
             None => pos,
-        }
-    }
-
-    pub fn range_to_utf8(&self, r: Range, encoding: &PositionEncodingKind) -> Range {
-        Range {
-            start: self.to_utf8(r.start, encoding),
-            end: self.to_utf8(r.end, encoding),
         }
     }
 

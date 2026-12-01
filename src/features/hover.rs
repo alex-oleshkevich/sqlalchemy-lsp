@@ -6,7 +6,11 @@ use tower_lsp_server::ls_types::{
     Hover, HoverContents, MarkupContent, MarkupKind, Position, Range, Uri,
 };
 
+use super::definition::{
+    content_of, op_column_mentions, revision_site, with_model, with_table_model,
+};
 use crate::{
+    alembic::DownRevision,
     model::types::{Column, ForeignKeyRef, Model, Relationship},
     state::WorkspaceState,
 };
@@ -357,30 +361,30 @@ fn back_populates_card(target_model: &str, counterpart: &str, state: &WorkspaceS
             counterpart, target_model
         )
     };
-    let Some((_, target)) = state.find_model(target_model) else {
-        return not_found();
-    };
-    if let Some(rel) = target.relationship(counterpart) {
-        // Render the counterpart relationship card
-        let mut md = format!(
-            "**back_populates** `\"{}\"` → **{}.{}**\n\n---\n",
-            counterpart, target_model, counterpart
-        );
-        md.push_str("| | |\n|---|---|\n");
-        md.push_str(&format!("| target | {} |\n", cardinality(rel)));
-        if let Some(ref sec) = rel.secondary {
-            md.push_str(&format!("| secondary | `{}` |\n", sec));
+    with_model(state, target_model, |_, target| {
+        if let Some(rel) = target.relationship(counterpart) {
+            // Render the counterpart relationship card
+            let mut md = format!(
+                "**back_populates** `\"{}\"` → **{}.{}**\n\n---\n",
+                counterpart, target_model, counterpart
+            );
+            md.push_str("| | |\n|---|---|\n");
+            md.push_str(&format!("| target | {} |\n", cardinality(rel)));
+            if let Some(ref sec) = rel.secondary {
+                md.push_str(&format!("| secondary | `{}` |\n", sec));
+            }
+            if let Some(ref lazy) = rel.lazy {
+                md.push_str(&format!("| lazy | `{}` |\n", lazy));
+            }
+            md
+        } else {
+            format!(
+                "**back_populates** `\"{}\"`\n\n*Counterpart `{}.{}` not found on target model.*",
+                counterpart, target_model, counterpart
+            )
         }
-        if let Some(ref lazy) = rel.lazy {
-            md.push_str(&format!("| lazy | `{}` |\n", lazy));
-        }
-        md
-    } else {
-        format!(
-            "**back_populates** `\"{}\"`\n\n*Counterpart `{}.{}` not found on target model.*",
-            counterpart, target_model, counterpart
-        )
-    }
+    })
+    .unwrap_or_else(not_found)
 }
 
 fn cascade_card(cascade_str: &str) -> String {
@@ -667,11 +671,307 @@ fn hover_response(md: String, range: crate::model::types::Range) -> Hover {
     }
 }
 
+// ── Alembic navigation cards (F17) ────────────────────────────────────────────
+
+/// Last two path segments of `uri` for cards (`versions/0002_add_posts.py`): the feature layer
+/// holds no workspace root to make the path relative to.
+fn file_label(uri: &Uri) -> String {
+    let Some(path) = uri.to_file_path() else {
+        return uri.as_str().to_string();
+    };
+    let parts: Vec<_> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    parts[parts.len().saturating_sub(2)..].join("/")
+}
+
+/// `versions/abc123_add_users.py` → `add users` (Alembic's default `%(rev)s_%(slug)s` template).
+fn filename_slug(label: &str) -> Option<String> {
+    let name = label.rsplit('/').next().unwrap_or(label);
+    let stem = name.strip_suffix(".py").unwrap_or(name);
+    let (_, slug) = stem.split_once('_')?;
+    let slug = slug.replace('_', " ");
+    let slug = slug.trim();
+    (!slug.is_empty()).then(|| slug.to_string())
+}
+
+fn down_ids(down: &DownRevision) -> Vec<&str> {
+    match down {
+        DownRevision::None => Vec::new(),
+        DownRevision::Single(s) => vec![s.as_str()],
+        DownRevision::Multiple(v) => v.iter().map(String::as_str).collect(),
+    }
+}
+
+/// REQ-ARN-04: the revision card of the migration defining `target`'s revision. `None` when the
+/// migration has no `revision`.
+fn revision_card(target: &Uri, state: &WorkspaceState) -> Option<String> {
+    let (id, message, parents, is_merge) = {
+        let mf = state.migration_files.get(target)?;
+        let id = mf.revision.clone()?;
+        let parents: Vec<String> = down_ids(&mf.down_revision)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let is_merge = parents.len() >= 2;
+        (id, mf.message.clone(), parents, is_merge)
+    };
+    let label = file_label(target);
+
+    let mut children: Vec<String> = Vec::new();
+    let mut dependents = 0usize;
+    for entry in state.migration_files.iter() {
+        let mf = entry.value();
+        if down_ids(&mf.down_revision).contains(&id.as_str()) {
+            children.push(
+                mf.revision
+                    .clone()
+                    .unwrap_or_else(|| file_label(entry.key())),
+            );
+        }
+        if mf.depends_on.contains(&id) {
+            dependents += 1;
+        }
+    }
+    children.sort();
+
+    let mut roles = Vec::new();
+    if children.is_empty() {
+        roles.push("head");
+    }
+    if parents.is_empty() {
+        roles.push("base");
+    }
+    if is_merge {
+        roles.push("merge");
+    }
+    if children.len() >= 2 {
+        roles.push("branch point");
+    }
+    let role = if roles.is_empty() {
+        "—".to_string()
+    } else {
+        roles.join(" · ")
+    };
+
+    let message = message
+        .or_else(|| filename_slug(&label))
+        .map(|m| format!(" — {m}"))
+        .unwrap_or_default();
+    let mut md = format!("**{id}**{message}\n\n---\n| | |\n|---|---|\n");
+    md.push_str(&format!("| file | `{label}` |\n"));
+    md.push_str(&format!("| role | {role} |\n"));
+    if !parents.is_empty() {
+        let ps: Vec<String> = parents.iter().map(|p| format!("`{p}`")).collect();
+        md.push_str(&format!("| parents | {} |\n", ps.join(", ")));
+    }
+    let mut kids = if children.len() == 1 {
+        "1 child".to_string()
+    } else {
+        format!("{} children", children.len())
+    };
+    if !children.is_empty() {
+        let shown: Vec<String> = children.iter().take(5).map(|c| format!("`{c}`")).collect();
+        kids.push_str(&format!(" — {}", shown.join(", ")));
+        if children.len() > 5 {
+            kids.push_str(&format!(" +{} more", children.len() - 5));
+        }
+    }
+    md.push_str(&format!("| children | {kids} |\n"));
+    if dependents > 0 {
+        let noun = if dependents == 1 {
+            "dependent"
+        } else {
+            "dependents"
+        };
+        md.push_str(&format!("| dependents | {dependents} {noun} |\n"));
+    }
+    Some(md)
+}
+
+fn unmapped_table_text(table: &str, creates: bool) -> String {
+    if creates {
+        format!("Creates table `{table}`; no indexed model maps it yet.")
+    } else {
+        format!("No indexed model maps table `{table}`.")
+    }
+}
+
+/// What the caret is on inside a migration, as owned data.
+enum MigrationSite {
+    Revision {
+        id: String,
+        own: bool,
+    },
+    Table {
+        name: String,
+        creates: bool,
+    },
+    Column {
+        table: Option<String>,
+        name: String,
+        creates: bool,
+    },
+}
+
+/// REQ-HOV-11 / REQ-HOV-12: revision card, or `op.*` table / column card.
+fn migration_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<Hover> {
+    let (site, range) = {
+        let mf = state.migration_files.get(uri)?;
+        if let Some(s) = revision_site(state, uri, &mf, pos, pos_in) {
+            (
+                MigrationSite::Revision {
+                    id: s.id,
+                    own: s.own,
+                },
+                s.range,
+            )
+        } else {
+            mf.op_calls.iter().find_map(|op| {
+                let creates = op.operation == "create_table";
+                if let Some(t) = &op.table_name {
+                    let range = content_of(state, uri, t.range);
+                    if pos_in(pos, range) {
+                        return Some((
+                            MigrationSite::Table {
+                                name: t.name.clone(),
+                                creates,
+                            },
+                            range,
+                        ));
+                    }
+                }
+                op_column_mentions(op)
+                    .map(|(name, r)| (name, content_of(state, uri, r)))
+                    .find(|(_, r)| pos_in(pos, *r))
+                    .map(|(name, r)| {
+                        (
+                            MigrationSite::Column {
+                                table: op.table_name.as_ref().map(|t| t.name.clone()),
+                                name: name.to_string(),
+                                creates,
+                            },
+                            r,
+                        )
+                    })
+            })?
+        }
+    };
+
+    let md = match site {
+        MigrationSite::Revision { id, own } => {
+            // A dangling pointer renders no card (P4); the own literal is its own definition.
+            let target = if own {
+                uri.clone()
+            } else {
+                state.revision_index.get(&id).map(|u| u.clone())?
+            };
+            revision_card(&target, state)?
+        }
+        MigrationSite::Table { name, creates } => with_table_model(state, &name, |_, m| {
+            format!(
+                "Table `{name}` → model `{}`\n\n{}",
+                m.name,
+                model_card(m, state)
+            )
+        })
+        .unwrap_or_else(|| unmapped_table_text(&name, creates)),
+        MigrationSite::Column {
+            table,
+            name,
+            creates,
+        } => {
+            let table = table?;
+            with_table_model(state, &table, |_, m| {
+                match m.column(&name).or_else(|| m.column_by_db_name(&name)) {
+                    Some(col) => column_card(m, &col.name, state),
+                    None => format!(
+                        "No column `{name}` on model `{}` (it may be new, dropped, or renamed).",
+                        m.name
+                    ),
+                }
+            })
+            .unwrap_or_else(|| unmapped_table_text(&table, creates))
+        }
+    };
+    Some(hover_response(md, range))
+}
+
+// ── String-kwarg mentions (F21) ───────────────────────────────────────────────
+
+/// REQ-SEK-05: `secondary="t"` renders the owning model's card, else a Core-table card.
+fn secondary_card(table: &str, state: &WorkspaceState) -> Option<String> {
+    if let Some(md) = with_table_model(state, table, |_, m| model_card(m, state)) {
+        return Some(md);
+    }
+    state.file_facts.iter().find_map(|e| {
+        let t = e.value().core_tables.iter().find(|t| t.name == table)?;
+        let cols: Vec<&str> = t.columns.iter().map(|c| c.name.as_str()).collect();
+        Some(format!(
+            "Core table {} — columns: {} ({})",
+            t.name,
+            cols.join(", "),
+            file_label(e.key())
+        ))
+    })
+}
+
+/// REQ-SEK-05: card for the `Model` / `Model.attr` mention under the caret in `rel`'s string
+/// kwargs. A head that is not a model at request time renders nothing.
+fn string_kwarg_hover(rel: &Relationship, pos: Position, state: &WorkspaceState) -> Option<Hover> {
+    for sk in &rel.string_kwargs {
+        if sk.kwarg == "secondary" {
+            if pos_in(pos, sk.content_range) {
+                if let Some(md) = secondary_card(&sk.text, state) {
+                    return Some(hover_response(md, sk.content_range));
+                }
+            }
+            continue;
+        }
+        for m in &sk.mentions {
+            if pos_in(pos, m.model_range) {
+                if let Some(md) = with_model(state, &m.model, |_, model| model_card(model, state)) {
+                    return Some(hover_response(md, m.model_range));
+                }
+            }
+            if let (Some(attr), Some(attr_range)) = (&m.attr, m.attr_range) {
+                if pos_in(pos, attr_range) {
+                    let md = with_model(state, &m.model, |_, model| {
+                        if model.column(attr).is_some() {
+                            column_card(model, attr, state)
+                        } else if model.relationship(attr).is_some() {
+                            relationship_card(model, attr, state)
+                        } else {
+                            format!("No column `{attr}` on model `{}`.", model.name)
+                        }
+                    });
+                    if let Some(md) = md {
+                        return Some(hover_response(md, attr_range));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Return a hover card for the construct at `pos`, or `None` (REQ-HOV-09).
+///
+/// Cards are built while a `file_models` read guard is held; the builders only take further read
+/// locks (shared, never blocked by a waiting writer in dashmap), and nothing here writes.
 pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<Hover> {
+    // ── Alembic dispatch: revision ids and `op.*` strings (REQ-HOV-11/12) ───
+    if let Some(hover) = migration_hover(uri, pos, state) {
+        return Some(hover);
+    }
+
     // ── Model-file dispatch: sub-ranges take precedence over model name ─────
-    if let Some(models) = state.file_models.get(uri).map(|fm| fm.clone()) {
-        for model in &models {
+    if let Some(models) = state.file_models.get(uri) {
+        for model in models.iter() {
             // ── REQ-HOV-01 specificity: test innermost ranges first ───────────────
 
             // 1. Test relationship sub-ranges (back_populates, cascade) — most specific
@@ -688,6 +988,10 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
                         return Some(hover_response(cascade_card(cas), *cas_range));
                     }
                 }
+                // REQ-HOV-13: `Model.col` mentions and `secondary` in string kwargs.
+                if let Some(hover) = string_kwarg_hover(rel, pos, state) {
+                    return Some(hover);
+                }
             }
 
             // 2. Test FK-string ranges inside columns (more specific than column name).
@@ -697,7 +1001,7 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
                 if let Some(ref fk) = col.foreign_key {
                     if pos_in(pos, fk.range) {
                         if !state.table_index.contains_key(&fk.table)
-                            && state.find_model(&fk.table).is_some()
+                            && state.model_index.contains_key(&fk.table)
                         {
                             continue;
                         }
@@ -760,12 +1064,14 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
             .unwrap_or(0);
         let owner = &owner_prefix[owner_start..];
         if !owner.is_empty() {
-            if let Some((_, owner_model)) = state.find_model(owner) {
-                let md = if owner_model.column(&ident).is_some() {
-                    column_card(&owner_model, &ident, state)
+            let card = with_model(state, owner, |_, owner_model| {
+                if owner_model.column(&ident).is_some() {
+                    column_card(owner_model, &ident, state)
                 } else {
-                    relationship_card(&owner_model, &ident, state)
-                };
+                    relationship_card(owner_model, &ident, state)
+                }
+            });
+            if let Some(md) = card {
                 if md.is_empty() {
                     return None;
                 }
@@ -774,8 +1080,8 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
         }
     }
 
-    let (_, model) = state.find_model(&ident)?;
-    Some(hover_response(model_card(&model, state), ident_range))
+    let md = with_model(state, &ident, |_, model| model_card(model, state))?;
+    Some(hover_response(md, ident_range))
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────────────
@@ -1685,5 +1991,313 @@ mod tests {
         let md = back_populates_card("Tag", "posts", &state);
         assert!(md.contains("m2m via `post_tags`"), "{md}");
         assert!(md.contains("| secondary | `post_tags` |"), "{md}");
+    }
+
+    // ── Real-extractor fixtures (F17 / F21) ──────────────────────────────────
+
+    fn parse_py(src: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        parser.parse(src, None).unwrap()
+    }
+
+    fn index_py(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let (models, mixins) =
+            crate::parsing::extractor::extract_classes(src, &tree, &dashmap::DashMap::new());
+        let u = uri(path);
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_file(&u, models);
+        state.update_mixins(&u, mixins);
+        state.update_facts(&u, crate::parsing::facts::extract_file_facts(src, &tree));
+        u
+    }
+
+    fn index_mig(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let u = uri(path);
+        let mf = crate::alembic::extractor::extract_migration(src, &tree, None).unwrap();
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_migration(&u, mf);
+        u
+    }
+
+    /// Byte position of the first occurrence of `needle`, shifted by `off` columns.
+    fn at(src: &str, needle: &str, off: u32) -> Position {
+        let idx = src.find(needle).expect("needle in source");
+        let line = src[..idx].matches('\n').count() as u32;
+        let col = idx - src[..idx].rfind('\n').map_or(0, |n| n + 1);
+        pos(line, col as u32 + off)
+    }
+
+    fn md_of(h: &Hover) -> &str {
+        match &h.contents {
+            HoverContents::Markup(m) => &m.value,
+            _ => panic!("markup expected"),
+        }
+    }
+
+    /// Source text under the hover's range.
+    fn hovered<'a>(src: &'a str, h: &Hover) -> &'a str {
+        let r = h.range.expect("range");
+        let line = src.lines().nth(r.start.line as usize).unwrap();
+        &line[r.start.character as usize..r.end.character as usize]
+    }
+
+    fn mig(rev: &str, down: &str, extra: &str) -> String {
+        format!("\"\"\"msg {rev}\"\"\"\nrevision = \"{rev}\"\ndown_revision = {down}\n{extra}")
+    }
+
+    #[test]
+    fn req_arn_04_revision_card_roles_parents_children_dependents() {
+        let state = WorkspaceState::new();
+        let a_src = mig("0001", "None", "");
+        let a = index_mig(&state, "file:///v/0001_init.py", &a_src);
+        index_mig(&state, "file:///v/0002_b.py", &mig("0002", "\"0001\"", ""));
+        index_mig(&state, "file:///v/0003_c.py", &mig("0003", "\"0001\"", ""));
+        let m_src = mig("0004", "(\"0002\", \"0003\")", "depends_on = \"0001\"\n");
+        let m = index_mig(&state, "file:///v/0004_merge.py", &m_src);
+
+        // Own literal of a base that forks and has a dependent.
+        let h = provide_hover(&a, at(&a_src, "\"0001\"", 1), &state).unwrap();
+        assert_eq!(hovered(&a_src, &h), "0001");
+        let md = md_of(&h);
+        assert!(md.starts_with("**0001** — msg 0001\n"), "{md}");
+        assert!(md.contains("| file | `v/0001_init.py` |"), "{md}");
+        assert!(md.contains("| role | base · branch point |"), "{md}");
+        assert!(!md.contains("| parents |"), "{md}");
+        assert!(
+            md.contains("| children | 2 children — `0002`, `0003` |"),
+            "{md}"
+        );
+        assert!(md.contains("| dependents | 1 dependent |"), "{md}");
+
+        // The merge head, from its own literal.
+        let h = provide_hover(&m, at(&m_src, "\"0004\"", 1), &state).unwrap();
+        let md = md_of(&h);
+        assert!(md.contains("| role | head · merge |"), "{md}");
+        assert!(md.contains("| parents | `0002`, `0003` |"), "{md}");
+        assert!(md.contains("| children | 0 children |"), "{md}");
+        assert!(!md.contains("dependents"), "{md}");
+    }
+
+    #[test]
+    fn req_arn_04_pointer_member_shows_target_card_and_plain_link_role() {
+        let state = WorkspaceState::new();
+        index_mig(&state, "file:///v/0001_init.py", &mig("0001", "None", ""));
+        index_mig(
+            &state,
+            "file:///v/0002_add_posts.py",
+            &mig("0002", "\"0001\"", ""),
+        );
+        let m_src = mig("0004", "(\"0002\", \"zzzz\")", "");
+        let m = index_mig(&state, "file:///v/0004_merge.py", &m_src);
+        let h = provide_hover(&m, at(&m_src, "\"0002\"", 2), &state).unwrap();
+        assert_eq!(hovered(&m_src, &h), "0002");
+        let md = md_of(&h);
+        // Message prefers the docstring; 0002 has a parent and a child: no role.
+        assert!(md.starts_with("**0002** — msg 0002\n"), "{md}");
+        assert!(md.contains("| role | — |"), "{md}");
+        assert!(md.contains("| children | 1 child — `0004` |"), "{md}");
+        // A dangling member renders nothing.
+        assert!(provide_hover(&m, at(&m_src, "zzzz", 1), &state).is_none());
+    }
+
+    #[test]
+    fn req_arn_04_message_falls_back_to_filename_slug_and_children_truncate() {
+        let state = WorkspaceState::new();
+        let root_src = "revision = \"0001\"\ndown_revision = None\n";
+        let root = index_mig(&state, "file:///v/0001_add_users.py", root_src);
+        for i in 1..=7 {
+            let s = format!("revision = \"c{i}\"\ndown_revision = \"0001\"\n");
+            index_mig(&state, &format!("file:///v/c{i}.py"), &s);
+        }
+        let h = provide_hover(&root, at(root_src, "\"0001\"", 1), &state).unwrap();
+        let md = md_of(&h);
+        assert!(md.starts_with("**0001** — add users\n"), "{md}");
+        assert!(
+            md.contains("| children | 7 children — `c1`, `c2`, `c3`, `c4`, `c5` +2 more |"),
+            "{md}"
+        );
+        assert!(md.contains("| role | base · branch point |"), "{md}");
+    }
+
+    #[test]
+    fn req_arn_04_non_migration_file_has_no_revision_card() {
+        let state = WorkspaceState::new();
+        index_mig(&state, "file:///v/0001_init.py", &mig("0001", "None", ""));
+        let src = "x = \"0001\"\n";
+        let u = index_py(&state, "file:///plain.py", src);
+        assert!(provide_hover(&u, at(src, "0001", 1), &state).is_none());
+    }
+
+    const POST_SRC: &str = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    full_name_attr: Mapped[str] = mapped_column("full_name")
+"#;
+
+    const OPS: &str = r#"from alembic import op
+import sqlalchemy as sa
+revision = "m1"
+down_revision = None
+
+
+def upgrade():
+    op.add_column("posts", sa.Column("full_name", sa.String()))
+    op.drop_column("posts", "gone")
+    op.drop_column("postz", "x")
+    op.create_table("new_table", sa.Column("c", sa.Integer()))
+
+
+def downgrade():
+    op.drop_column("posts", "full_name")
+"#;
+
+    fn ops_state() -> (WorkspaceState, Uri) {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///post.py", POST_SRC);
+        let ops = index_mig(&state, "file:///v/m1.py", OPS);
+        (state, ops)
+    }
+
+    #[test]
+    fn req_arn_05_op_table_string_renders_model_card_or_unmapped_text() {
+        let (state, ops) = ops_state();
+        let h = provide_hover(&ops, at(OPS, "add_column(\"posts\"", 14), &state).unwrap();
+        assert_eq!(hovered(OPS, &h), "posts");
+        let md = md_of(&h);
+        assert!(
+            md.starts_with("Table `posts` → model `Post`\n\n**class Post(Base)** *(model)*"),
+            "{md}"
+        );
+        let h = provide_hover(&ops, at(OPS, "\"postz\"", 2), &state).unwrap();
+        assert_eq!(hovered(OPS, &h), "postz");
+        assert_eq!(md_of(&h), "No indexed model maps table `postz`.");
+        let h = provide_hover(&ops, at(OPS, "\"new_table\"", 2), &state).unwrap();
+        assert_eq!(
+            md_of(&h),
+            "Creates table `new_table`; no indexed model maps it yet."
+        );
+    }
+
+    #[test]
+    fn req_arn_06_op_column_string_renders_column_card_or_explains() {
+        let (state, ops) = ops_state();
+        // Nested `Column("full_name")` matches by DB name → the attribute's card.
+        let h = provide_hover(&ops, at(OPS, "sa.Column(\"full_name\"", 13), &state).unwrap();
+        assert_eq!(hovered(OPS, &h), "full_name");
+        assert!(
+            md_of(&h).starts_with("**Post.full_name_attr**"),
+            "{}",
+            md_of(&h)
+        );
+        // Plain column argument, DB-name match.
+        let h = provide_hover(
+            &ops,
+            at(OPS, "drop_column(\"posts\", \"full_name\"", 24),
+            &state,
+        )
+        .unwrap();
+        assert!(
+            md_of(&h).starts_with("**Post.full_name_attr**"),
+            "{}",
+            md_of(&h)
+        );
+        // Table resolves, column does not.
+        let h = provide_hover(&ops, at(OPS, "\"gone\"", 2), &state).unwrap();
+        assert_eq!(hovered(OPS, &h), "gone");
+        assert_eq!(
+            md_of(&h),
+            "No column `gone` on model `Post` (it may be new, dropped, or renamed)."
+        );
+        // Table does not resolve: the table text, plain and create_table variants.
+        let h = provide_hover(&ops, at(OPS, "\"x\"", 1), &state).unwrap();
+        assert_eq!(md_of(&h), "No indexed model maps table `postz`.");
+        let h = provide_hover(&ops, at(OPS, "sa.Column(\"c\"", 11), &state).unwrap();
+        assert_eq!(
+            md_of(&h),
+            "Creates table `new_table`; no indexed model maps it yet."
+        );
+    }
+
+    const SEK_SRC: &str = r#"from sqlalchemy import Column, ForeignKey, Table
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+post_tags = Table("post_tags", Base.metadata, Column("post_id", ForeignKey("posts.id")))
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    posts: Mapped[list["Post"]] = relationship("Post", primaryjoin="User.id == Post.author_id", order_by="Post.nope", foreign_keys="[Nope.x]")
+    tags = relationship("Post", secondary="post_tags")
+    other = relationship("Post", secondary="nothing_here")
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+"#;
+
+    #[test]
+    fn req_sek_05_mention_halves_render_model_and_column_cards() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SEK_SRC);
+        let h = provide_hover(&u, at(SEK_SRC, "Post.author_id", 1), &state).unwrap();
+        assert_eq!(hovered(SEK_SRC, &h), "Post");
+        assert!(
+            md_of(&h).starts_with("**class Post(Base)** *(model)*"),
+            "{}",
+            md_of(&h)
+        );
+        let h = provide_hover(&u, at(SEK_SRC, "Post.author_id", 7), &state).unwrap();
+        assert_eq!(hovered(SEK_SRC, &h), "author_id");
+        assert!(md_of(&h).starts_with("**Post.author_id**"), "{}", md_of(&h));
+    }
+
+    #[test]
+    fn req_sek_05_unresolved_attr_says_so_and_unknown_head_is_null() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SEK_SRC);
+        let h = provide_hover(&u, at(SEK_SRC, "Post.nope", 6), &state).unwrap();
+        assert_eq!(hovered(SEK_SRC, &h), "nope");
+        assert_eq!(md_of(&h), "No column `nope` on model `Post`.");
+        assert!(provide_hover(&u, at(SEK_SRC, "Nope.x", 1), &state).is_none());
+        assert!(provide_hover(&u, at(SEK_SRC, "Nope.x", 6), &state).is_none());
+    }
+
+    #[test]
+    fn req_sek_05_secondary_renders_core_table_or_owning_model() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SEK_SRC);
+        let h = provide_hover(&u, at(SEK_SRC, "secondary=\"post_tags", 14), &state).unwrap();
+        assert_eq!(hovered(SEK_SRC, &h), "post_tags");
+        assert_eq!(md_of(&h), "Core table post_tags — columns: post_id (m.py)");
+        assert!(provide_hover(&u, at(SEK_SRC, "nothing_here", 2), &state).is_none());
+
+        let src = SEK_SRC.replace("secondary=\"post_tags\"", "secondary=\"posts\"");
+        let u2 = index_py(&state, "file:///m2.py", &src);
+        let h = provide_hover(&u2, at(&src, "secondary=\"posts", 14), &state).unwrap();
+        assert!(
+            md_of(&h).starts_with("**class Post(Base)** *(model)*"),
+            "{}",
+            md_of(&h)
+        );
     }
 }

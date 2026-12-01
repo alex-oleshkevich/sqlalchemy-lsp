@@ -59,20 +59,10 @@ fn quoted(source: &str, line: u32, col: u32, name: &str) -> String {
 
 // ── Source scanning helpers ───────────────────────────────────────────────────
 
-/// Snapshot of every indexed file: (uri, models, source).
-fn all_files(state: &WorkspaceState) -> Vec<(Uri, Vec<Model>, String)> {
-    state
-        .file_models
-        .iter()
-        .map(|e| {
-            let source = state
-                .file_sources
-                .get(e.key())
-                .map(|s| s.clone())
-                .unwrap_or_default();
-            (e.key().clone(), e.value().clone(), source)
-        })
-        .collect()
+/// URIs of every indexed model file. Callers fetch each file's models and source as borrowed
+/// guards, one file at a time, so no model is cloned and no guard outlives its file.
+fn file_uris(state: &WorkspaceState) -> Vec<Uri> {
+    state.file_models.iter().map(|e| e.key().clone()).collect()
 }
 
 /// Source text of a single-line range, or None when multi-line / out of bounds.
@@ -296,13 +286,34 @@ pub fn prepare_rename(
 
 // ── compute_rename ────────────────────────────────────────────────────────────
 
+/// What the caret selected, as owned data: the cross-file scans run after the `file_models`
+/// guard of the cursor's file is released.
+enum Plan {
+    Model {
+        old_name: String,
+    },
+    Column {
+        old_col_name: String,
+        old_table: Option<String>,
+        model_name: String,
+        implicit_db: bool,
+    },
+    Relationship {
+        old_rel_name: String,
+        owning_model: String,
+    },
+}
+
+/// Builds the rename edit set from model-file constructs only. Migration facts
+/// (`migration_files`: `op.*` strings, revision ids) are never consulted, so references to a
+/// model or column from migrations are not rewritten (REQ-RN-10 / REQ-ARN-10), also not in a
+/// file that is both a model module and a migration.
 pub fn compute_rename(
     uri: &Uri,
     pos: Position,
     new_name: &str,
     state: &WorkspaceState,
 ) -> Option<WorkspaceEdit> {
-    let file_models = state.file_models.get(uri)?.clone();
     let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
 
     let edit = |changes: &mut HashMap<Uri, Vec<TextEdit>>,
@@ -315,28 +326,91 @@ pub fn compute_rename(
         });
     };
 
-    match dispatch(&file_models, pos)? {
+    // Declaration edits and the owned facts the scans need, under the cursor file's guard.
+    let plan = {
+        let file_models = state.file_models.get(uri)?;
+        match dispatch(&file_models, pos)? {
+            Cursor::Model(model) => {
+                edit(
+                    &mut changes,
+                    uri.clone(),
+                    model.name_range,
+                    new_name.to_string(),
+                );
+                Plan::Model {
+                    old_name: model.name.clone(),
+                }
+            }
+            Cursor::Column { model, col_name } => {
+                let col = model.columns.get(col_name)?;
+                // `__table_args__` and FK strings name the DATABASE column; they only follow
+                // the attribute when no explicit DB name was given.
+                let implicit_db = col.db_name() == col.name;
+
+                edit(
+                    &mut changes,
+                    uri.clone(),
+                    col.name_range,
+                    new_name.to_string(),
+                );
+
+                if implicit_db {
+                    let own_source = state.file_sources.get(uri);
+                    let own_source: &str = own_source.as_ref().map_or("", |s| s.as_str());
+                    for arg in &model.table_args {
+                        if arg.kind == "CheckConstraint" {
+                            continue;
+                        }
+                        for (c, r) in arg.columns.iter().zip(&arg.column_ranges) {
+                            if *c == col.name {
+                                let new_text =
+                                    quoted(own_source, r.start_line, r.start_col, new_name);
+                                edit(&mut changes, uri.clone(), *r, new_text);
+                            }
+                        }
+                    }
+                }
+                Plan::Column {
+                    old_col_name: col.name.clone(),
+                    old_table: model.table_name.clone(),
+                    model_name: model.name.clone(),
+                    implicit_db,
+                }
+            }
+            Cursor::Relationship { model, rel_name } => {
+                let rel = model.relationships.get(rel_name)?;
+                edit(
+                    &mut changes,
+                    uri.clone(),
+                    rel.name_range,
+                    new_name.to_string(),
+                );
+                Plan::Relationship {
+                    old_rel_name: rel.name.clone(),
+                    owning_model: model.name.clone(),
+                }
+            }
+        }
+    };
+
+    match plan {
         // ── Model rename ──────────────────────────────────────────────────────
         // Rewrites class-name references only: the declaration, attribute FKs
         // (`ForeignKey(User.id)`), explicit relationship targets, forward-ref
         // annotation strings and `Model.col` mentions in relationship strings.
         // Table-name FK strings and `__tablename__` are never touched.
-        Cursor::Model(model) => {
-            let old_name = model.name.clone();
-
-            edit(
-                &mut changes,
-                uri.clone(),
-                model.name_range,
-                new_name.to_string(),
-            );
-
-            for (ref_uri, ref_models, source) in all_files(state) {
-                for m in &ref_models {
+        Plan::Model { old_name } => {
+            for ref_uri in file_uris(state) {
+                let Some(ref_models) = state.file_models.get(&ref_uri) else {
+                    continue;
+                };
+                let source = state.file_sources.get(&ref_uri);
+                let source: &str = source.as_ref().map_or("", |s| s.as_str());
+                for m in ref_models.iter() {
                     for col in m.columns.values() {
                         if let Some(ref fk) = col.foreign_key {
                             if fk.table == old_name
-                                && text_at(&source, fk.range)
+                                && text_at(source, fk.range)
                                     .is_some_and(|t| t == format!("{old_name}.{}", fk.column))
                             {
                                 let r = MRange {
@@ -352,7 +426,7 @@ pub fn compute_rename(
                         let Some(target_range) = rel.target_range else {
                             continue;
                         };
-                        let Some(text) = text_at(&source, target_range) else {
+                        let Some(text) = text_at(source, target_range) else {
                             continue;
                         };
                         let new_text = match text.chars().next() {
@@ -373,21 +447,21 @@ pub fn compute_rename(
                     }
                 }
 
-                let Some(tree) = parse_python(&source) else {
+                let Some(tree) = parse_python(source) else {
                     continue;
                 };
-                scan_annotation_strings(&source, &tree, &mut |content, start| {
+                scan_annotation_strings(source, &tree, &mut |content, start| {
                     for (a, b) in ident_spans(content) {
                         if content[a..b] == *old_name && !content[..a].ends_with('.') {
-                            let r = byte_range(&source, start + a, start + b);
+                            let r = byte_range(source, start + a, start + b);
                             edit(&mut changes, ref_uri.clone(), r, new_name.to_string());
                         }
                     }
                 });
-                scan_relationship_strings(&source, &tree, &mut |content, start| {
+                scan_relationship_strings(source, &tree, &mut |content, start| {
                     for (a, b, _, _) in model_col_mentions(content) {
                         if content[a..b] == *old_name {
-                            let r = byte_range(&source, start + a, start + b);
+                            let r = byte_range(source, start + a, start + b);
                             edit(&mut changes, ref_uri.clone(), r, new_name.to_string());
                         }
                     }
@@ -396,43 +470,19 @@ pub fn compute_rename(
         }
 
         // ── Column rename ─────────────────────────────────────────────────────
-        Cursor::Column { model, col_name } => {
-            let col = model.columns.get(col_name)?;
-            let old_col_name = col.name.clone();
-            let old_table = model.table_name.clone();
-            let model_name = model.name.clone();
-            // `__table_args__` and FK strings name the DATABASE column; they only follow
-            // the attribute when no explicit DB name was given.
-            let implicit_db = col.db_name() == col.name;
-
-            edit(
-                &mut changes,
-                uri.clone(),
-                col.name_range,
-                new_name.to_string(),
-            );
-
-            if implicit_db {
-                let own_source = state
-                    .file_sources
-                    .get(uri)
-                    .map(|s| s.clone())
-                    .unwrap_or_default();
-                for arg in &model.table_args {
-                    if arg.kind == "CheckConstraint" {
-                        continue;
-                    }
-                    for (c, r) in arg.columns.iter().zip(&arg.column_ranges) {
-                        if *c == old_col_name {
-                            let new_text = quoted(&own_source, r.start_line, r.start_col, new_name);
-                            edit(&mut changes, uri.clone(), *r, new_text);
-                        }
-                    }
-                }
-            }
-
-            for (ref_uri, ref_models, source) in all_files(state) {
-                for m in &ref_models {
+        Plan::Column {
+            old_col_name,
+            old_table,
+            model_name,
+            implicit_db,
+        } => {
+            for ref_uri in file_uris(state) {
+                let Some(ref_models) = state.file_models.get(&ref_uri) else {
+                    continue;
+                };
+                let source = state.file_sources.get(&ref_uri);
+                let source: &str = source.as_ref().map_or("", |s| s.as_str());
+                for m in ref_models.iter() {
                     for c in m.columns.values() {
                         let Some(ref fk) = c.foreign_key else {
                             continue;
@@ -440,7 +490,7 @@ pub fn compute_rename(
                         if fk.column != old_col_name {
                             continue;
                         }
-                        let Some(text) = text_at(&source, fk.range) else {
+                        let Some(text) = text_at(source, fk.range) else {
                             continue;
                         };
                         let is_string = text.starts_with(['"', '\'']);
@@ -473,13 +523,13 @@ pub fn compute_rename(
                     }
                 }
 
-                let Some(tree) = parse_python(&source) else {
+                let Some(tree) = parse_python(source) else {
                     continue;
                 };
-                scan_relationship_strings(&source, &tree, &mut |content, start| {
+                scan_relationship_strings(source, &tree, &mut |content, start| {
                     for (a, b, c, d) in model_col_mentions(content) {
                         if content[a..b] == *model_name && content[c..d] == *old_col_name {
-                            let r = byte_range(&source, start + c, start + d);
+                            let r = byte_range(source, start + c, start + d);
                             edit(&mut changes, ref_uri.clone(), r, new_name.to_string());
                         }
                     }
@@ -488,37 +538,26 @@ pub fn compute_rename(
         }
 
         // ── Relationship rename ───────────────────────────────────────────────
-        Cursor::Relationship { model, rel_name } => {
-            let rel = model.relationships.get(rel_name)?;
-            let old_rel_name = rel.name.clone();
-            let owning_model = model.name.clone();
+        // back_populates counterparts
+        Plan::Relationship {
+            old_rel_name,
+            owning_model,
+        } => {
+            for ref_uri in file_uris(state) {
+                let Some(ref_models) = state.file_models.get(&ref_uri) else {
+                    continue;
+                };
+                let source = state.file_sources.get(&ref_uri);
+                let source: &str = source.as_ref().map_or("", |s| s.as_str());
 
-            // Declaration
-            edit(
-                &mut changes,
-                uri.clone(),
-                rel.name_range,
-                new_name.to_string(),
-            );
-
-            // back_populates counterparts
-            for entry in state.file_models.iter() {
-                let ref_uri = entry.key().clone();
-                let ref_models = entry.value().clone();
-                let source = state
-                    .file_sources
-                    .get(&ref_uri)
-                    .map(|s| s.clone())
-                    .unwrap_or_default();
-
-                for m in &ref_models {
+                for m in ref_models.iter() {
                     for r in m.relationships.values() {
                         if r.target_model == owning_model
                             && r.back_populates.as_deref() == Some(&old_rel_name)
                         {
                             if let Some(bp_range) = r.back_populates_range {
                                 let new_text = quoted(
-                                    &source,
+                                    source,
                                     bp_range.start_line,
                                     bp_range.start_col,
                                     new_name,
@@ -1014,5 +1053,126 @@ class Order(Base):
         let edit = compute_rename(&u, pos(0, 7), "Account", &state).unwrap();
         // One WorkspaceEdit returned (not multiple separate calls)
         assert!(edit.changes.is_some());
+    }
+
+    // ── REQ-RN-10 / REQ-ARN-10: migrations are never rewritten ───────────────
+
+    fn parse_py(src: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        parser.parse(src, None).unwrap()
+    }
+
+    fn index_py(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let (models, mixins) =
+            crate::parsing::extractor::extract_classes(src, &tree, &dashmap::DashMap::new());
+        let u = uri(path);
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_file(&u, models);
+        state.update_mixins(&u, mixins);
+        u
+    }
+
+    fn index_mig(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let u = uri(path);
+        let mf = crate::alembic::extractor::extract_migration(src, &tree, None).unwrap();
+        state.update_migration(&u, mf);
+        u
+    }
+
+    /// Byte position of the first occurrence of `needle`, shifted by `off` columns.
+    fn at(src: &str, needle: &str, off: u32) -> Position {
+        let idx = src.find(needle).expect("needle in source");
+        let line = src[..idx].matches('\n').count() as u32;
+        let col = idx - src[..idx].rfind('\n').map_or(0, |n| n + 1);
+        pos(line, col as u32 + off)
+    }
+
+    const POST_SRC: &str = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column()
+"#;
+
+    const OPS: &str = r#"from alembic import op
+import sqlalchemy as sa
+revision = "m1"
+down_revision = "m0"
+
+
+def upgrade():
+    op.add_column("posts", sa.Column("title", sa.String()))
+    op.drop_column("posts", "title")
+"#;
+
+    #[test]
+    fn req_rn_10_model_and_column_rename_touch_only_model_files() {
+        let state = WorkspaceState::new();
+        let post = index_py(&state, "file:///post.py", POST_SRC);
+        let ops = index_mig(&state, "file:///v/m1.py", OPS);
+
+        let col = compute_rename(&post, at(POST_SRC, "title", 1), "headline", &state).unwrap();
+        let col_changes = col.changes.unwrap();
+        assert_eq!(col_changes.keys().collect::<Vec<_>>(), vec![&post]);
+        assert!(!col_changes.contains_key(&ops));
+
+        let model =
+            compute_rename(&post, at(POST_SRC, "Post(Base)", 1), "Article", &state).unwrap();
+        let model_changes = model.changes.unwrap();
+        assert_eq!(model_changes.keys().collect::<Vec<_>>(), vec![&post]);
+        assert!(!model_changes.contains_key(&ops));
+    }
+
+    #[test]
+    fn req_rn_10_file_that_is_model_and_migration_keeps_op_strings() {
+        let state = WorkspaceState::new();
+        let src = format!(
+            "{POST_SRC}\nrevision = \"b1\"\ndown_revision = \"b0\"\n\n\ndef upgrade():\n    op.add_column(\"posts\", sa.Column(\"title\", sa.String()))\n"
+        );
+        let both = index_py(&state, "file:///both.py", &src);
+        index_mig(&state, "file:///both.py", &src);
+
+        let col = compute_rename(&both, at(&src, "title: Mapped", 1), "headline", &state)
+            .unwrap()
+            .changes
+            .unwrap();
+        let edits = &col[&both];
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0].range.start, at(&src, "title: Mapped", 0));
+        assert_eq!(edits[0].new_text, "headline");
+
+        let model = compute_rename(&both, at(&src, "Post(Base)", 1), "Article", &state)
+            .unwrap()
+            .changes
+            .unwrap();
+        let edits = &model[&both];
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert_eq!(edits[0].range.start, at(&src, "Post(Base)", 0));
+    }
+
+    #[test]
+    fn req_rn_10_revision_strings_are_not_renameable() {
+        let state = WorkspaceState::new();
+        let ops = index_mig(&state, "file:///v/m1.py", OPS);
+        for needle in ["\"m1\"", "\"m0\""] {
+            let p = at(OPS, needle, 2);
+            assert!(prepare_rename(&ops, p, &state).is_none());
+            assert!(compute_rename(&ops, p, "x", &state).is_none());
+        }
+        // Nor the table / column strings of an op.
+        let p = at(OPS, "add_column(\"posts\"", 14);
+        assert!(prepare_rename(&ops, p, &state).is_none());
+        assert!(compute_rename(&ops, p, "x", &state).is_none());
     }
 }

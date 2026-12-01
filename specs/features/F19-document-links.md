@@ -164,3 +164,4 @@ Shared only (linked above).
 ## 16. Changelog
 
 - **2026-12-01** — Initial draft (REQ-LNK-01..04). Moves "Document Links" out of the roadmap's parked list. Bead `njq.8`.
+- **2026-12-01** — Implementation status: `features/document_link.rs`. Link ranges are normalised from the extractor's string range to the literal's content range (quotes stripped; attribute, f-string and multi-line sites are skipped); links also cover mixin-declared FK/relationship strings; requires the file's source in `file_sources`.

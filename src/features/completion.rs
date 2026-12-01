@@ -24,7 +24,7 @@ const REL_KWARGS: &[(&str, &str, &str)] = &[
     ),
     ("lazy", "lazy=\"$1\"", "Loading strategy"),
     ("uselist", "uselist=$1", "Whether to return a list"),
-    ("secondary", "secondary=$1", "Association table"),
+    ("secondary", "secondary=\"$1\"", "Association table"),
     ("cascade", "cascade=\"$1\"", "Cascade rules"),
     ("order_by", "order_by=$1", "Default sort"),
     (
@@ -706,6 +706,24 @@ fn model_relationships(model: &Model) -> Vec<(&String, &Relationship)> {
         .collect()
 }
 
+/// Run `f` on the model named `name` without cloning it out of the index.
+fn with_model<R>(state: &WorkspaceState, name: &str, f: impl FnOnce(&Model) -> R) -> Option<R> {
+    let uri = state.model_index.get(name)?.uri.clone();
+    let models = state.file_models.get(&uri)?;
+    let model = models.iter().find(|m| m.name == name)?;
+    Some(f(model))
+}
+
+/// Run `f` on the ORM model owning table `table` without cloning it.
+fn with_table_model<R>(
+    state: &WorkspaceState,
+    table: &str,
+    f: impl FnOnce(&Model) -> R,
+) -> Option<R> {
+    let name = state.table_index.get(table)?.clone();
+    with_model(state, &name, f)
+}
+
 /// Rewrite each item's insert text as the quoted string of its label.
 fn quote_items(items: Vec<CompletionItem>) -> Vec<CompletionItem> {
     items
@@ -783,12 +801,13 @@ fn complete_back_populates(
     prefix: &str,
     state: &WorkspaceState,
 ) -> Option<Vec<CompletionItem>> {
-    let (_, model) = state.find_model(target_model)?;
-    let items: Vec<CompletionItem> = model_relationships(&model)
-        .into_iter()
-        .filter(|(k, _)| k.starts_with(prefix))
-        .map(|(k, _)| field_item(k, &format!("{target_model}.{k}")))
-        .collect();
+    let items = with_model(state, target_model, |model| {
+        model_relationships(model)
+            .into_iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, _)| field_item(k, &format!("{target_model}.{k}")))
+            .collect::<Vec<_>>()
+    })?;
     finalize(items)
 }
 
@@ -835,7 +854,15 @@ fn complete_relationship_site(site: &Site, state: &WorkspaceState) -> Option<Vec
                 let target = back_populates_target(site)?;
                 complete_back_populates(&target, site.str_pfx, state)
             }
-            None => complete_rel_target_models(site.str_pfx, state),
+            Some("secondary") if plain_string_at(site) => {
+                complete_secondary_tables(site.str_pfx, state)
+            }
+            Some("foreign_keys" | "order_by" | "remote_side" | "primaryjoin" | "secondaryjoin")
+                if plain_string_at(site) =>
+            {
+                complete_string_expression(site, state)
+            }
+            None if plain_string_at(site) => complete_rel_target_models(site.str_pfx, state),
             _ => None,
         };
     }
@@ -846,6 +873,11 @@ fn complete_relationship_site(site: &Site, state: &WorkspaceState) -> Option<Vec
             "back_populates" => {
                 let target = back_populates_target(site)?;
                 complete_back_populates(&target, site.word_pfx, state).map(quote_items)
+            }
+            // A bare `secondary=` takes a string; a typed identifier is a Core table variable
+            // that the Python LSP completes (REQ-SEK-02).
+            "secondary" if site.word_pfx.is_empty() => {
+                complete_secondary_tables("", state).map(quote_items)
             }
             _ => None,
         };
@@ -865,6 +897,182 @@ fn complete_rel_target_models(prefix: &str, state: &WorkspaceState) -> Option<Ve
         })
         .collect();
     finalize(items)
+}
+
+/// True when the string under the cursor is a plain literal: not an f-string or other prefixed
+/// string (REQ-CMP-17).
+fn plain_string_at(site: &Site) -> bool {
+    if let Some(open) = open_quote_pos(site.prefix) {
+        if site.prefix[..open]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphabetic())
+        {
+            return false;
+        }
+    }
+    let Some(mut node) = site.leaf else {
+        return true;
+    };
+    loop {
+        if node.kind() == "string" {
+            let text = node_text(node, site.source.as_bytes());
+            let prefix_letters: String = text.chars().take_while(|c| c.is_alphabetic()).collect();
+            return !prefix_letters.chars().any(|c| matches!(c, 'f' | 'F'));
+        }
+        match node.parent() {
+            Some(p) => node = p,
+            None => return true,
+        }
+    }
+}
+
+/// REQ-SEK-02: every table name — ORM tables and Core `Table(...)` declarations — matching `prefix`.
+fn complete_secondary_tables(prefix: &str, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
+    let mut tables: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for e in state.table_index.iter() {
+        if e.key().starts_with(prefix) {
+            tables.insert(e.key().clone(), format!("Model {}", e.value()));
+        }
+    }
+    for facts in state.file_facts.iter() {
+        let path = facts.key().path().as_str();
+        let mut segs = path.rsplit('/');
+        let file = match (segs.next(), segs.next()) {
+            (Some(f), Some(d)) if !d.is_empty() => format!("{d}/{f}"),
+            (Some(f), _) => f.to_string(),
+            _ => String::new(),
+        };
+        for t in &facts.value().core_tables {
+            if t.name.starts_with(prefix) {
+                tables
+                    .entry(t.name.clone())
+                    .or_insert_with(|| format!("Core table {} ({file})", t.name));
+            }
+        }
+    }
+    let items: Vec<CompletionItem> = tables
+        .into_iter()
+        .map(|(name, detail)| CompletionItem {
+            label: name,
+            kind: Some(CompletionItemKind::STRUCT),
+            detail: Some(detail),
+            ..Default::default()
+        })
+        .collect();
+    finalize(items)
+}
+
+/// The class enclosing the cursor: from the tree, else by scanning up for a less-indented `class`.
+fn enclosing_class_name(site: &Site) -> Option<String> {
+    let mut node = site.leaf;
+    while let Some(n) = node {
+        if n.kind() == "class_definition" {
+            let name = n.child_by_field_name("name")?;
+            return Some(node_text(name, site.source.as_bytes()).to_string());
+        }
+        node = n.parent();
+    }
+    let lines: Vec<&str> = site.source.lines().collect();
+    let cur = *lines.get(site.pos.line as usize)?;
+    let indent = cur.len() - cur.trim_start().len();
+    for line in lines[..=site.pos.line as usize].iter().rev() {
+        let t = line.trim_start();
+        if line.len() - t.len() < indent || indent == 0 {
+            if let Some(rest) = t.strip_prefix("class ") {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                return if name.is_empty() { None } else { Some(name) };
+            }
+        }
+    }
+    None
+}
+
+/// Target model of the relationship attribute being written at the cursor (best effort).
+fn relationship_target_at(site: &Site, own: &str, state: &WorkspaceState) -> Option<String> {
+    let lines: Vec<&str> = site.source.lines().collect();
+    let end = (site.pos.line as usize).min(lines.len().checked_sub(1)?);
+    let first = end.saturating_sub(20);
+    for line in lines[first..=end].iter().rev() {
+        let t = line.trim_start();
+        if t.contains("relationship(") {
+            let attr: String = t
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            return with_model(state, own, |m| {
+                m.relationships.get(&attr).map(|r| r.target_model.clone())
+            })
+            .flatten();
+        }
+    }
+    None
+}
+
+/// REQ-SEK-03: model names at a head position, a model's columns after `Model.`, nothing after a
+/// second dot or after a non-model head.
+fn complete_string_expression(site: &Site, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
+    let text = site.str_pfx;
+    let chain_start = text
+        .rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .map_or(0, |i| {
+            i + text[i..].chars().next().map_or(1, char::len_utf8)
+        });
+    let chain = &text[chain_start..];
+    match chain.split_once('.') {
+        None => {
+            if chain.starts_with(|c: char| c.is_ascii_digit()) {
+                return None;
+            }
+            let own = enclosing_class_name(site);
+            let target = own
+                .as_deref()
+                .and_then(|o| relationship_target_at(site, o, state));
+            let items: Vec<CompletionItem> = state
+                .model_index
+                .iter()
+                .filter(|e| e.key().starts_with(chain))
+                .map(|e| {
+                    let name = e.key();
+                    let rank = if own.as_deref() == Some(name.as_str()) {
+                        '0'
+                    } else if target.as_deref() == Some(name.as_str()) {
+                        '1'
+                    } else {
+                        '2'
+                    };
+                    CompletionItem {
+                        label: name.clone(),
+                        kind: Some(CompletionItemKind::CLASS),
+                        sort_text: Some(format!("{rank}{name}")),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            finalize(items)
+        }
+        Some((head, frag)) => {
+            if frag.contains('.') {
+                return None;
+            }
+            let items = with_model(state, head, |model| {
+                model_columns(model)
+                    .into_iter()
+                    .filter(|c| c.name.starts_with(frag))
+                    .map(|c| {
+                        field_item(
+                            &c.name,
+                            &format!("{} · {}.{}", c.mapped_type, model.name, c.name),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })?;
+            finalize(items)
+        }
+    }
 }
 
 fn complete_mapped_column_kwargs(prefix: &str) -> Option<Vec<CompletionItem>> {
@@ -924,12 +1132,13 @@ fn complete_table_arg_columns(
             _ => node = node.parent()?,
         }
     };
-    let (_, model) = state.find_model(&class_name)?;
-    let items: Vec<CompletionItem> = model_columns(&model)
-        .into_iter()
-        .filter(|c| c.db_name().starts_with(prefix))
-        .map(|c| field_item(c.db_name(), &c.mapped_type.to_string()))
-        .collect();
+    let items = with_model(state, &class_name, |model| {
+        model_columns(model)
+            .into_iter()
+            .filter(|c| c.db_name().starts_with(prefix))
+            .map(|c| field_item(c.db_name(), &c.mapped_type.to_string()))
+            .collect::<Vec<_>>()
+    })?;
     finalize(items)
 }
 
@@ -938,33 +1147,35 @@ fn complete_model_constructor(
     prefix: &str,
     state: &WorkspaceState,
 ) -> Option<Vec<CompletionItem>> {
-    let (_, model) = state.find_model(model_name)?;
-    let mut items: Vec<CompletionItem> = model_columns(&model)
-        .into_iter()
-        .filter(|c| c.name.starts_with(prefix))
-        .map(|c| {
-            let k = &c.name;
-            let mut item = kwarg_item(k, &format!("{k}=$1"), &c.mapped_type.to_string());
-            // sort_text: "0" prefix so columns appear before relationships
-            item.sort_text = Some(format!("0{k}"));
-            item
-        })
-        .collect();
-    items.extend(
-        model_relationships(&model)
+    let items = with_model(state, model_name, |model| {
+        let mut items: Vec<CompletionItem> = model_columns(model)
             .into_iter()
-            .filter(|(k, _)| k.starts_with(prefix))
-            .map(|(k, rel)| {
-                let detail = if rel.is_list {
-                    format!("list[{}]", rel.target_model)
-                } else {
-                    rel.target_model.clone()
-                };
-                let mut item = kwarg_item(k, &format!("{k}=$1"), &detail);
-                item.sort_text = Some(format!("1{k}"));
+            .filter(|c| c.name.starts_with(prefix))
+            .map(|c| {
+                let k = &c.name;
+                let mut item = kwarg_item(k, &format!("{k}=$1"), &c.mapped_type.to_string());
+                // sort_text: "0" prefix so columns appear before relationships
+                item.sort_text = Some(format!("0{k}"));
                 item
-            }),
-    );
+            })
+            .collect();
+        items.extend(
+            model_relationships(model)
+                .into_iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, rel)| {
+                    let detail = if rel.is_list {
+                        format!("list[{}]", rel.target_model)
+                    } else {
+                        rel.target_model.clone()
+                    };
+                    let mut item = kwarg_item(k, &format!("{k}=$1"), &detail);
+                    item.sort_text = Some(format!("1{k}"));
+                    item
+                }),
+        );
+        items
+    })?;
     finalize(items)
 }
 
@@ -1121,12 +1332,13 @@ fn complete_op_table_or_column(
         }
         OpSlot::Column => {
             let table = op_table_name(op, source)?;
-            let (_, model) = state.model_for_table(&table)?;
-            let items: Vec<CompletionItem> = model_columns(&model)
-                .into_iter()
-                .filter(|c| c.db_name().starts_with(partial))
-                .map(|c| field_item(c.db_name(), &c.mapped_type.to_string()))
-                .collect();
+            let items = with_table_model(state, &table, |model| {
+                model_columns(model)
+                    .into_iter()
+                    .filter(|c| c.db_name().starts_with(partial))
+                    .map(|c| field_item(c.db_name(), &c.mapped_type.to_string()))
+                    .collect::<Vec<_>>()
+            })?;
             finalize(items)
         }
     }
@@ -1271,6 +1483,27 @@ fn innermost_call_name(prefix: &str) -> Option<String> {
         i += 1;
     }
     call_stack.last().filter(|s| !s.is_empty()).cloned()
+}
+
+/// Byte offset of the last unclosed opening quote in `prefix`.
+fn open_quote_pos(prefix: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut open = None;
+    for (i, ch) in prefix.char_indices() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                open = None;
+            }
+            Some(_) => {}
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                open = Some(i);
+            }
+            None => {}
+        }
+    }
+    open
 }
 
 /// If the cursor is inside a string that is the value of `key="…`, return the key name.
@@ -2115,5 +2348,146 @@ mod tests {
         assert_eq!(line_prefix(src, 0, 3), "x ");
         // Also safe when col is past the line entirely.
         assert_eq!(line_prefix(src, 0, 1000), src);
+    }
+
+    // ── REQ-CMP-17 / REQ-SEK-02,03: string-evaluated relationship kwargs ─────────
+
+    /// `Post` (rel `author` → `User`), `User` (email + inherited id), `Tag`, and a Core table
+    /// `post_tags` declared in `models/tables.py`.
+    fn string_kwarg_state() -> WorkspaceState {
+        use crate::model::types::{CoreTable, FileFacts};
+        let state = WorkspaceState::new();
+        let mut post = new_model("Post", "posts", vec![col("title", None)]);
+        post.relationships
+            .insert("author".to_string(), rel("author", "User", false));
+        state.update_file(&uri("file:///models/post.py"), vec![post]);
+        make_user_with_inherited(&state, &uri("file:///models/user.py"));
+        make_model_with_cols(
+            &state,
+            &uri("file:///models/tag.py"),
+            "Tag",
+            "tags",
+            &["label"],
+        );
+        state.file_facts.insert(
+            uri("file:///models/tables.py"),
+            FileFacts {
+                core_tables: vec![CoreTable {
+                    name: "post_tags".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        state
+    }
+
+    const REL_HEAD: &str = "class Post(Base):\n    author = relationship(\"User\", ";
+
+    #[test]
+    fn req_cmp_17_secondary_completes_orm_and_core_tables() {
+        let state = string_kwarg_state();
+        let u = uri("file:///models/post.py");
+        let items = complete_at(&format!("{REL_HEAD}secondary=\"po¦"), &u, &state).unwrap();
+        let got: Vec<(&str, Option<&str>)> = items
+            .iter()
+            .map(|i| (i.label.as_str(), i.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("post_tags", Some("Core table post_tags (models/tables.py)")),
+                ("posts", Some("Model Post")),
+            ]
+        );
+        assert!(
+            items
+                .iter()
+                .all(|i| i.kind == Some(CompletionItemKind::STRUCT))
+        );
+        let all = complete_at(&format!("{REL_HEAD}secondary=\"¦"), &u, &state);
+        assert_eq!(labels(&all), vec!["post_tags", "posts", "tags", "users"]);
+    }
+
+    #[test]
+    fn req_cmp_17_bare_secondary_value_offers_quoted_tables_only_when_empty() {
+        let state = string_kwarg_state();
+        let u = uri("file:///models/post.py");
+        let items = complete_at(&format!("{REL_HEAD}secondary=¦"), &u, &state).unwrap();
+        let tags = items.iter().find(|i| i.label == "tags").unwrap();
+        assert_eq!(tags.insert_text.as_deref(), Some("\"tags\""));
+        // A typed identifier is a Core table variable: the Python LSP's.
+        assert!(complete_at(&format!("{REL_HEAD}secondary=po¦"), &u, &state).is_none());
+    }
+
+    #[test]
+    fn req_cmp_17_head_position_offers_models_own_and_target_first() {
+        let state = string_kwarg_state();
+        let u = uri("file:///models/post.py");
+        let items = complete_at(&format!("{REL_HEAD}foreign_keys=\"[¦"), &u, &state);
+        // Own model (Post), then the relationship target (User), then the rest.
+        assert_eq!(labels(&items), vec!["Post", "User", "Tag"]);
+        assert!(
+            items
+                .unwrap()
+                .iter()
+                .all(|i| i.kind == Some(CompletionItemKind::CLASS))
+        );
+        let after_op = complete_at(
+            &format!("{REL_HEAD}primaryjoin=\"Post.id == U¦"),
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&after_op), vec!["User"]);
+    }
+
+    #[test]
+    fn req_cmp_17_after_model_dot_offers_columns_including_inherited() {
+        let state = string_kwarg_state();
+        let u = uri("file:///models/post.py");
+        let items = complete_at(&format!("{REL_HEAD}foreign_keys=\"[User.¦"), &u, &state).unwrap();
+        let got: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        // Declared `email` and inherited `id`; relationships (`posts`, `audit`) are not offered.
+        assert_eq!(got, vec!["email", "id"]);
+        assert!(
+            items
+                .iter()
+                .all(|i| i.kind == Some(CompletionItemKind::FIELD))
+        );
+        assert!(items[1].detail.as_deref().unwrap().ends_with(" · User.id"));
+        let filtered = complete_at(&format!("{REL_HEAD}order_by=\"User.e¦"), &u, &state);
+        assert_eq!(labels(&filtered), vec!["email"]);
+    }
+
+    #[test]
+    fn req_cmp_17_silent_for_second_dot_unknown_head_and_other_calls() {
+        let state = string_kwarg_state();
+        let u = uri("file:///models/post.py");
+        // Second dot: ColumnElement members belong to the Python LSP.
+        assert!(complete_at(&format!("{REL_HEAD}order_by=\"User.id.¦"), &u, &state).is_none());
+        // Not an indexed model.
+        assert!(complete_at(&format!("{REL_HEAD}primaryjoin=\"Nope.¦"), &u, &state).is_none());
+        // f-string values are skipped.
+        assert!(complete_at(&format!("{REL_HEAD}secondary=f\"¦"), &u, &state).is_none());
+        assert!(complete_at(&format!("{REL_HEAD}foreign_keys=f\"[User.¦"), &u, &state).is_none());
+        // A lookalike call is not a relationship.
+        let lookalike = complete_at(
+            "class Post(Base):\n    x = other(secondary=\"po¦",
+            &u,
+            &state,
+        );
+        assert!(lookalike.is_none());
+        // `lazy` keeps its own completions (no model names leak in).
+        let lazy = complete_at(&format!("{REL_HEAD}lazy=\"sel¦"), &u, &state);
+        assert_eq!(labels(&lazy), vec!["select", "selectin"]);
+    }
+
+    #[test]
+    fn req_cmp_17_terminated_multiline_call() {
+        let state = string_kwarg_state();
+        let u = uri("file:///models/post.py");
+        let src = "class Post(Base):\n    author = relationship(\n        \"User\",\n        foreign_keys=\"[User.¦]\",\n    )\n";
+        let items = complete_at(src, &u, &state);
+        assert_eq!(labels(&items), vec!["email", "id"]);
     }
 }

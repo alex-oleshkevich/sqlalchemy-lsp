@@ -1,12 +1,15 @@
 pub mod alembic_diag;
 pub mod code_action;
+pub mod code_lens;
 pub mod completion;
 pub mod definition;
+pub mod document_link;
 pub mod f01;
 pub mod f02;
 pub mod f02_modern;
 pub mod hover;
 pub mod inlay_hints;
+pub mod model_migration;
 pub mod references;
 pub mod rename;
 pub mod schema;

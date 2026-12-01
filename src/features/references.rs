@@ -1,7 +1,10 @@
 use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
 
+use super::definition::{
+    content_of, op_column_mentions, revision_literal, revision_site, with_model, with_table_model,
+};
 use crate::{
-    model::types::{Column, Model},
+    model::types::{ForeignKeyRef, Model},
     state::WorkspaceState,
 };
 
@@ -29,15 +32,9 @@ fn pos_in(pos: Position, r: crate::model::types::Range) -> bool {
 }
 
 // ── Reference collectors ──────────────────────────────────────────────────────
-
-/// Snapshot of every file's models, so no map guard is held while resolving through `state`.
-fn snapshot_models(state: &WorkspaceState) -> Vec<(Uri, Vec<Model>)> {
-    state
-        .file_models
-        .iter()
-        .map(|e| (e.key().clone(), e.value().clone()))
-        .collect()
-}
+//
+// Collectors never keep a `file_models` guard while they resolve through `state`: sites are
+// gathered as owned data first, then resolved.
 
 fn push_unique(out: &mut Vec<Location>, loc: Location) {
     if !out.contains(&loc) {
@@ -50,31 +47,86 @@ fn declared_in(origin: &Option<Uri>, file_uri: &Uri) -> Uri {
     origin.clone().unwrap_or_else(|| file_uri.clone())
 }
 
+/// A foreign key of some model column (declared or inherited) and the file it is written in.
+struct FkSite {
+    uri: Uri,
+    fk: ForeignKeyRef,
+}
+
+fn fk_sites(state: &WorkspaceState) -> Vec<FkSite> {
+    let mut out = Vec::new();
+    for entry in state.file_models.iter() {
+        for m in entry.value() {
+            for col in m.all_columns() {
+                if let Some(fk) = &col.foreign_key {
+                    out.push(FkSite {
+                        uri: declared_in(&col.origin, entry.key()),
+                        fk: fk.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Target of a foreign key: the model's name and the attribute name of the referenced column.
+/// Same resolution as `WorkspaceState::resolve_fk_target` (a schema prefix is stripped; the
+/// table is matched first, then a class name), without cloning the model.
+fn fk_target(fk: &ForeignKeyRef, state: &WorkspaceState) -> Option<(String, Option<String>)> {
+    let table = fk.table.rsplit('.').next().unwrap_or(&fk.table);
+    with_table_model(state, table, |_, m| {
+        (
+            m.name.clone(),
+            m.column_by_db_name(&fk.column).map(|c| c.name.clone()),
+        )
+    })
+    .or_else(|| {
+        with_model(state, table, |_, m| {
+            let col = m
+                .column_by_db_name(&fk.column)
+                .or_else(|| m.column(&fk.column));
+            (m.name.clone(), col.map(|c| c.name.clone()))
+        })
+    })
+}
+
 /// Foreign keys (declared or inherited) that resolve to `target_model`, optionally to the
 /// column with attribute name `col_name`.
 fn collect_fk_refs(
     target_model: &str,
     col_name: Option<&str>,
-    snapshot: &[(Uri, Vec<Model>)],
     state: &WorkspaceState,
     out: &mut Vec<Location>,
 ) {
-    for (uri, models) in snapshot {
-        for m in models {
-            for col in m.all_columns() {
-                let Some(fk) = &col.foreign_key else {
-                    continue;
-                };
-                let Some((_, tm, tc)) = state.resolve_fk_target(fk) else {
-                    continue;
-                };
-                let col_ok = col_name.is_none_or(|n| tc.as_ref().is_some_and(|c| c.name == n));
-                if tm.name == target_model && col_ok {
+    for site in fk_sites(state) {
+        let Some((model, col)) = fk_target(&site.fk, state) else {
+            continue;
+        };
+        let col_ok = col_name.is_none_or(|n| col.as_deref() == Some(n));
+        if model == target_model && col_ok {
+            push_unique(
+                out,
+                Location {
+                    uri: site.uri,
+                    range: lsp_range(site.fk.range),
+                },
+            );
+        }
+    }
+}
+
+/// Read-only `op.*` mentions of `table` in migrations (REQ-ARN-07): the table strings.
+fn collect_op_table_refs(table: &str, state: &WorkspaceState, out: &mut Vec<Location>) {
+    for entry in state.migration_files.iter() {
+        for op in &entry.value().op_calls {
+            if let Some(t) = &op.table_name {
+                if t.name == table {
                     push_unique(
                         out,
                         Location {
-                            uri: declared_in(&col.origin, uri),
-                            range: lsp_range(fk.range),
+                            uri: entry.key().clone(),
+                            range: lsp_range(content_of(state, entry.key(), t.range)),
                         },
                     );
                 }
@@ -83,12 +135,45 @@ fn collect_fk_refs(
     }
 }
 
-fn collect_model_refs(model_name: &str, state: &WorkspaceState) -> Vec<Location> {
+/// Read-only `op.*` column mentions (REQ-ARN-08): column strings of ops on `table` that equal
+/// the column's attribute name or database name.
+fn collect_op_column_refs(
+    table: &str,
+    attr_name: &str,
+    db_name: &str,
+    state: &WorkspaceState,
+    out: &mut Vec<Location>,
+) {
+    for entry in state.migration_files.iter() {
+        for op in &entry.value().op_calls {
+            if op.table_name.as_ref().is_none_or(|t| t.name != table) {
+                continue;
+            }
+            for (name, range) in op_column_mentions(op) {
+                if name == attr_name || name == db_name {
+                    push_unique(
+                        out,
+                        Location {
+                            uri: entry.key().clone(),
+                            range: lsp_range(content_of(state, entry.key(), range)),
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn collect_model_refs(
+    model_name: &str,
+    table_name: Option<&str>,
+    state: &WorkspaceState,
+) -> Vec<Location> {
     let mut out = Vec::new();
-    let snapshot = snapshot_models(state);
-    collect_fk_refs(model_name, None, &snapshot, state, &mut out);
-    for (uri, models) in &snapshot {
-        for m in models {
+    collect_fk_refs(model_name, None, state, &mut out);
+    for entry in state.file_models.iter() {
+        let uri = entry.key();
+        for m in entry.value() {
             for rel in m
                 .relationships
                 .values()
@@ -116,13 +201,25 @@ fn collect_model_refs(model_name: &str, state: &WorkspaceState) -> Vec<Location>
             }
         }
     }
+    // A model without a resolved table gets no `op.*` mentions (no over-matching).
+    if let Some(table) = table_name {
+        collect_op_table_refs(table, state, &mut out);
+    }
     out
 }
 
-fn collect_column_refs(model_name: &str, col_name: &str, state: &WorkspaceState) -> Vec<Location> {
+fn collect_column_refs(
+    model_name: &str,
+    table_name: Option<&str>,
+    attr_name: &str,
+    db_name: &str,
+    state: &WorkspaceState,
+) -> Vec<Location> {
     let mut out = Vec::new();
-    let snapshot = snapshot_models(state);
-    collect_fk_refs(model_name, Some(col_name), &snapshot, state, &mut out);
+    collect_fk_refs(model_name, Some(attr_name), state, &mut out);
+    if let Some(table) = table_name {
+        collect_op_column_refs(table, attr_name, db_name, state, &mut out);
+    }
     out
 }
 
@@ -132,8 +229,8 @@ fn collect_relationship_refs(
     state: &WorkspaceState,
 ) -> Vec<Location> {
     let mut out = Vec::new();
-    for (uri, models) in snapshot_models(state) {
-        for m in &models {
+    for entry in state.file_models.iter() {
+        for m in entry.value() {
             for rel in m
                 .relationships
                 .values()
@@ -146,7 +243,7 @@ fn collect_relationship_refs(
                         push_unique(
                             &mut out,
                             Location {
-                                uri: declared_in(&rel.origin, &uri),
+                                uri: declared_in(&rel.origin, entry.key()),
                                 range: lsp_range(bp_range),
                             },
                         );
@@ -159,25 +256,156 @@ fn collect_relationship_refs(
 }
 
 /// References to a column declared on a mixin/base: FKs to that column on every model inheriting it.
-fn collect_mixin_column_refs(uri: &Uri, col: &Column, state: &WorkspaceState) -> Vec<Location> {
-    let mut out = Vec::new();
-    for (_, models) in snapshot_models(state) {
-        for m in &models {
-            let inherits_it =
-                m.inherited.columns.get(&col.name).is_some_and(|c| {
-                    c.origin.as_ref() == Some(uri) && c.name_range == col.name_range
-                });
+fn collect_mixin_column_refs(
+    uri: &Uri,
+    name: &str,
+    db_name: &str,
+    name_range: crate::model::types::Range,
+    state: &WorkspaceState,
+) -> Vec<Location> {
+    let mut inheriting: Vec<(String, Option<String>)> = Vec::new();
+    for entry in state.file_models.iter() {
+        for m in entry.value() {
+            let inherits_it = m
+                .inherited
+                .columns
+                .get(name)
+                .is_some_and(|c| c.origin.as_ref() == Some(uri) && c.name_range == name_range);
             if inherits_it {
-                for loc in collect_column_refs(&m.name, &col.name, state) {
-                    push_unique(&mut out, loc);
-                }
+                inheriting.push((m.name.clone(), m.table_name.clone()));
             }
+        }
+    }
+    let mut out = Vec::new();
+    for (model, table) in &inheriting {
+        for loc in collect_column_refs(model, table.as_deref(), name, db_name, state) {
+            push_unique(&mut out, loc);
         }
     }
     out
 }
 
+/// F17 REQ-ARN-03: references on a revision id are the `down_revision` / `depends_on` strings
+/// across all migrations that name it. `None` when the caret is not on a revision string of this
+/// migration; `Some(empty)` for a dangling id or a head.
+fn revision_references(
+    uri: &Uri,
+    pos: Position,
+    include_declaration: bool,
+    state: &WorkspaceState,
+) -> Option<Vec<Location>> {
+    let site = {
+        let mf = state.migration_files.get(uri)?;
+        revision_site(state, uri, &mf, pos, pos_in)?
+    };
+    let declaration = if site.own {
+        Some(Location {
+            uri: uri.clone(),
+            range: lsp_range(site.range),
+        })
+    } else {
+        let target = state.revision_index.get(&site.id).map(|u| u.clone());
+        target.and_then(|t| {
+            let range = revision_literal(state, &t)?;
+            Some(Location {
+                uri: t,
+                range: lsp_range(range),
+            })
+        })
+    };
+    let Some(declaration) = declaration else {
+        return Some(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    for entry in state.migration_files.iter() {
+        let mf = entry.value();
+        for r in mf.down_revision_refs.iter().chain(&mf.depends_on_refs) {
+            if r.id == site.id {
+                out.push(Location {
+                    uri: entry.key().clone(),
+                    range: lsp_range(content_of(state, entry.key(), r.range)),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.uri
+            .as_str()
+            .cmp(b.uri.as_str())
+            .then(a.range.start.line.cmp(&b.range.start.line))
+            .then(a.range.start.character.cmp(&b.range.start.character))
+    });
+    out.dedup();
+    if include_declaration {
+        out.insert(0, declaration);
+    }
+    Some(out)
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
+
+/// What the caret is on in a model file, as owned data.
+enum Target {
+    Model {
+        name: String,
+        table: Option<String>,
+    },
+    Column {
+        model: String,
+        table: Option<String>,
+        name: String,
+        db_name: String,
+    },
+    Relationship {
+        model: String,
+        name: String,
+    },
+}
+
+fn target_at(models: &[Model], pos: Position) -> Option<(Target, crate::model::types::Range)> {
+    for model in models {
+        // REQ-REF-01: model name range
+        if pos_in(pos, model.name_range) {
+            return Some((
+                Target::Model {
+                    name: model.name.clone(),
+                    table: model.table_name.clone(),
+                },
+                model.name_range,
+            ));
+        }
+
+        // REQ-REF-01: column name range
+        for col in model.columns.values() {
+            if pos_in(pos, col.name_range) {
+                return Some((
+                    Target::Column {
+                        model: model.name.clone(),
+                        table: model.table_name.clone(),
+                        name: col.name.clone(),
+                        db_name: col.db_name().to_string(),
+                    },
+                    col.name_range,
+                ));
+            }
+        }
+
+        // REQ-REF-01: relationship name range
+        for rel in model.relationships.values() {
+            if pos_in(pos, rel.name_range) {
+                return Some((
+                    Target::Relationship {
+                        model: model.name.clone(),
+                        name: rel.name.clone(),
+                    },
+                    rel.name_range,
+                ));
+            }
+        }
+    }
+    None
+}
 
 pub fn provide_references(
     uri: &Uri,
@@ -198,53 +426,54 @@ pub fn provide_references(
         refs
     };
 
-    // Columns declared on a mixin/base class live outside `file_models`.
-    if let Some(mixins) = state.file_mixins.get(uri).map(|m| m.clone()) {
-        for mixin in &mixins {
-            for col in mixin.attributes.columns.values() {
-                if pos_in(pos, col.name_range) {
-                    return with_declaration(
-                        collect_mixin_column_refs(uri, col, state),
-                        col.name_range,
-                    );
-                }
-            }
-        }
+    // REQ-REF-09: a revision string of a migration.
+    if let Some(refs) = revision_references(uri, pos, include_declaration, state) {
+        return refs;
     }
 
-    let file_models = match state.file_models.get(uri) {
-        Some(m) => m.clone(),
-        None => return vec![],
+    // Columns declared on a mixin/base class live outside `file_models`.
+    let mixin_col = state.file_mixins.get(uri).and_then(|mixins| {
+        mixins
+            .iter()
+            .flat_map(|m| m.attributes.columns.values())
+            .find(|c| pos_in(pos, c.name_range))
+            .map(|c| (c.name.clone(), c.db_name().to_string(), c.name_range))
+    });
+    if let Some((name, db_name, range)) = mixin_col {
+        return with_declaration(
+            collect_mixin_column_refs(uri, &name, &db_name, range, state),
+            range,
+        );
+    }
+
+    let hit = {
+        let Some(file_models) = state.file_models.get(uri) else {
+            return vec![];
+        };
+        target_at(&file_models, pos)
     };
 
-    for model in &file_models {
-        // REQ-REF-01: model name range
-        if pos_in(pos, model.name_range) {
-            return with_declaration(collect_model_refs(&model.name, state), model.name_range);
+    match hit {
+        Some((Target::Model { name, table }, range)) => {
+            with_declaration(collect_model_refs(&name, table.as_deref(), state), range)
         }
-
-        // REQ-REF-01: column name range
-        for col in model.columns.values() {
-            if pos_in(pos, col.name_range) {
-                return with_declaration(
-                    collect_column_refs(&model.name, &col.name, state),
-                    col.name_range,
-                );
-            }
+        Some((
+            Target::Column {
+                model,
+                table,
+                name,
+                db_name,
+            },
+            range,
+        )) => with_declaration(
+            collect_column_refs(&model, table.as_deref(), &name, &db_name, state),
+            range,
+        ),
+        Some((Target::Relationship { model, name }, range)) => {
+            with_declaration(collect_relationship_refs(&model, &name, state), range)
         }
-
-        // REQ-REF-01: relationship name range
-        for rel in model.relationships.values() {
-            if pos_in(pos, rel.name_range) {
-                return with_declaration(
-                    collect_relationship_refs(&model.name, &rel.name, state),
-                    rel.name_range,
-                );
-            }
-        }
+        None => vec![],
     }
-
-    vec![]
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────────────
@@ -743,6 +972,221 @@ mod tests {
             refs.iter().any(|l| l.uri == post_u
                 && l.range.start.line == 6
                 && l.range.start.character == 4)
+        );
+    }
+
+    // ── Real-extractor fixtures (F17) ────────────────────────────────────────
+
+    fn parse_py(src: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        parser.parse(src, None).unwrap()
+    }
+
+    fn index_py(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let (models, mixins) =
+            crate::parsing::extractor::extract_classes(src, &tree, &dashmap::DashMap::new());
+        let u = uri(path);
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_file(&u, models);
+        state.update_mixins(&u, mixins);
+        u
+    }
+
+    fn index_mig(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let u = uri(path);
+        let mf = crate::alembic::extractor::extract_migration(src, &tree, None).unwrap();
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_migration(&u, mf);
+        u
+    }
+
+    /// Byte position of the first occurrence of `needle`, shifted by `off` columns.
+    fn at(src: &str, needle: &str, off: u32) -> Position {
+        let idx = src.find(needle).expect("needle in source");
+        let line = src[..idx].matches('\n').count() as u32;
+        let col = idx - src[..idx].rfind('\n').map_or(0, |n| n + 1);
+        pos(line, col as u32 + off)
+    }
+
+    /// Location of `len` bytes starting `off` columns after the first `needle` in `src`.
+    fn loc_at(u: &Uri, src: &str, needle: &str, off: u32, len: u32) -> Location {
+        let start = at(src, needle, off);
+        Location {
+            uri: u.clone(),
+            range: tower_lsp_server::ls_types::Range {
+                start,
+                end: Position {
+                    line: start.line,
+                    character: start.character + len,
+                },
+            },
+        }
+    }
+
+    const MIG_A: &str = "from alembic import op\nrevision = \"0001\"\ndown_revision = None\n";
+    const MIG_B: &str = "from alembic import op\nrevision = \"0002\"\ndown_revision = \"0001\"\n";
+    const MIG_M: &str = "from alembic import op\nrevision = \"0003\"\ndown_revision = (\"0001\", \"0002\")\ndepends_on = \"0002\"\n";
+    const MIG_D: &str = "from alembic import op\nrevision = \"0009\"\ndown_revision = \"nope\"\n";
+
+    #[test]
+    fn req_arn_03_references_on_revision_list_child_strings_sorted() {
+        let state = WorkspaceState::new();
+        let a = index_mig(&state, "file:///v/0001.py", MIG_A);
+        let b = index_mig(&state, "file:///v/0002.py", MIG_B);
+        let m = index_mig(&state, "file:///v/0003.py", MIG_M);
+        let expected = vec![
+            loc_at(&b, MIG_B, "\"0001\"", 1, 4),
+            loc_at(&m, MIG_M, "\"0001\"", 1, 4),
+        ];
+        // From the defining literal, without and with the declaration.
+        let own = at(MIG_A, "\"0001\"", 2);
+        assert_eq!(provide_references(&a, own, false, &state), expected);
+        let mut with_decl = vec![loc_at(&a, MIG_A, "\"0001\"", 1, 4)];
+        with_decl.extend(expected.clone());
+        assert_eq!(provide_references(&a, own, true, &state), with_decl);
+        // From a child's pointer: same set, declaration is the parent's literal.
+        let ptr = at(MIG_B, "\"0001\"", 2);
+        assert_eq!(provide_references(&b, ptr, false, &state), expected);
+        assert_eq!(provide_references(&b, ptr, true, &state), with_decl);
+    }
+
+    #[test]
+    fn req_arn_03_depends_on_strings_are_included_in_document_order() {
+        let state = WorkspaceState::new();
+        index_mig(&state, "file:///v/0001.py", MIG_A);
+        let b = index_mig(&state, "file:///v/0002.py", MIG_B);
+        let m = index_mig(&state, "file:///v/0003.py", MIG_M);
+        let refs = provide_references(&b, at(MIG_B, "\"0002\"", 2), false, &state);
+        assert_eq!(
+            refs,
+            vec![
+                loc_at(&m, MIG_M, "\"0002\"", 1, 4),
+                loc_at(&m, MIG_M, "depends_on = \"0002\"", 14, 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn req_arn_03_head_and_dangling_return_empty() {
+        let state = WorkspaceState::new();
+        index_mig(&state, "file:///v/0001.py", MIG_A);
+        index_mig(&state, "file:///v/0002.py", MIG_B);
+        let m = index_mig(&state, "file:///v/0003.py", MIG_M);
+        let d = index_mig(&state, "file:///v/0009.py", MIG_D);
+        // 0003 is a head: nothing names it; with the declaration it is the literal alone.
+        assert!(provide_references(&m, at(MIG_M, "\"0003\"", 2), false, &state).is_empty());
+        assert_eq!(
+            provide_references(&m, at(MIG_M, "\"0003\"", 2), true, &state),
+            vec![loc_at(&m, MIG_M, "\"0003\"", 1, 4)]
+        );
+        // A pointer to a revision no file defines resolves to nothing at all.
+        assert!(provide_references(&d, at(MIG_D, "nope", 1), true, &state).is_empty());
+    }
+
+    const POST_SRC: &str = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    full_name_attr: Mapped[str] = mapped_column("full_name")
+"#;
+
+    const OPS: &str = r#"from alembic import op
+import sqlalchemy as sa
+revision = "m1"
+down_revision = None
+
+
+def upgrade():
+    op.add_column("posts", sa.Column("full_name", sa.String()))
+    op.drop_column("users", "id")
+    op.create_table("posts2", sa.Column("full_name", sa.String()))
+
+
+def downgrade():
+    op.drop_column("posts", "full_name")
+    op.alter_column("posts", "old", new_column_name="full_name")
+    op.alter_column("posts", "id", nullable=False)
+    op.drop_table("Post")
+"#;
+
+    #[test]
+    fn req_arn_07_model_references_include_op_table_strings_by_table_name_only() {
+        let state = WorkspaceState::new();
+        let post = index_py(&state, "file:///post.py", POST_SRC);
+        let ops = index_mig(&state, "file:///v/m1.py", OPS);
+        let name_pos = at(POST_SRC, "Post(Base)", 1);
+        let refs = provide_references(&post, name_pos, false, &state);
+        let expected = vec![
+            loc_at(&ops, OPS, "add_column(\"posts\"", 12, 5),
+            loc_at(&ops, OPS, "drop_column(\"posts\"", 13, 5),
+            loc_at(&ops, OPS, "alter_column(\"posts\", \"old\"", 14, 5),
+            loc_at(&ops, OPS, "alter_column(\"posts\", \"id\"", 14, 5),
+        ];
+        // `users`, `posts2` and the class name `"Post"` are not mentions; every other op on
+        // `posts` is. (Locations are plain, edit-free values: REQ-ARN-09.)
+        let mut got = refs.clone();
+        got.sort_by_key(|l| (l.range.start.line, l.range.start.character));
+        assert_eq!(got, expected);
+        // `includeDeclaration` only adds the class name.
+        let with_decl = provide_references(&post, name_pos, true, &state);
+        assert_eq!(with_decl.len(), expected.len() + 1);
+        assert_eq!(with_decl[0].uri, post);
+    }
+
+    #[test]
+    fn req_arn_07_model_without_table_name_gets_no_op_mentions() {
+        let state = WorkspaceState::new();
+        let u = uri("file:///post.py");
+        let mut post = simple_model("Post", "posts", rng(0, 6, 0, 10));
+        post.table_name = None;
+        state.update_file(&u, vec![post]);
+        index_mig(&state, "file:///v/m1.py", OPS);
+        assert!(provide_references(&u, pos(0, 7), false, &state).is_empty());
+    }
+
+    #[test]
+    fn req_arn_08_column_references_match_attr_or_db_name_on_the_right_table() {
+        let state = WorkspaceState::new();
+        let post = index_py(&state, "file:///post.py", POST_SRC);
+        let ops = index_mig(&state, "file:///v/m1.py", OPS);
+        // `full_name_attr = mapped_column("full_name")`: DB name `full_name`.
+        let attr = at(POST_SRC, "full_name_attr", 2);
+        let mut got = provide_references(&post, attr, false, &state);
+        got.sort_by_key(|l| (l.range.start.line, l.range.start.character));
+        assert_eq!(
+            got,
+            vec![
+                // add_column's nested `Column("full_name")`
+                loc_at(&ops, OPS, "sa.Column(\"full_name\"", 11, 9),
+                // drop_column("posts", "full_name")
+                loc_at(&ops, OPS, "drop_column(\"posts\", \"full_name\"", 22, 9),
+                // alter_column(..., new_column_name="full_name")
+                loc_at(&ops, OPS, "new_column_name=\"full_name\"", 17, 9),
+            ]
+        );
+    }
+
+    #[test]
+    fn req_arn_08_other_tables_ops_are_not_mentions() {
+        let state = WorkspaceState::new();
+        let post = index_py(&state, "file:///post.py", POST_SRC);
+        let ops = index_mig(&state, "file:///v/m1.py", OPS);
+        // `Post.id` is mentioned by `alter_column("posts", "id")` but not by the `users` drop.
+        let got = provide_references(&post, at(POST_SRC, "id: Mapped", 0), false, &state);
+        assert_eq!(
+            got,
+            vec![loc_at(&ops, OPS, "alter_column(\"posts\", \"id\"", 23, 2)]
         );
     }
 }

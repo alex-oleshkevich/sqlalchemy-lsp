@@ -1,6 +1,7 @@
 use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
 
 use crate::{
+    alembic::{MigrationFile, OpCall},
     model::types::{Column, ForeignKeyRef, Model},
     state::WorkspaceState,
 };
@@ -28,6 +29,114 @@ fn pos_in(pos: Position, r: crate::model::types::Range) -> bool {
     after && before
 }
 
+// ── Borrowing lookups (shared with hover / references) ────────────────────────
+
+/// Run `f` on the model named `name` without cloning it. The `model_index` guard is released
+/// before `file_models` is locked; `f` may read other maps (read locks are shared) but must not
+/// write to `file_models`.
+pub(crate) fn with_model<R>(
+    state: &WorkspaceState,
+    name: &str,
+    f: impl FnOnce(&Uri, &Model) -> R,
+) -> Option<R> {
+    let uri = state.model_index.get(name)?.uri.clone();
+    let models = state.file_models.get(&uri)?;
+    let model = models.iter().find(|m| m.name == name)?;
+    Some(f(&uri, model))
+}
+
+/// [`with_model`] for the model owning ORM table `table`.
+pub(crate) fn with_table_model<R>(
+    state: &WorkspaceState,
+    table: &str,
+    f: impl FnOnce(&Uri, &Model) -> R,
+) -> Option<R> {
+    let name = state.table_index.get(table)?.clone();
+    with_model(state, &name, f)
+}
+
+// ── Migration sites (F17) ─────────────────────────────────────────────────────
+
+/// A revision id string under the caret in a migration.
+pub(crate) struct RevisionSite {
+    pub id: String,
+    pub range: crate::model::types::Range,
+    /// The migration's own `revision` literal (the definition) rather than a pointer to one.
+    pub own: bool,
+}
+
+/// `r` narrowed to the string content (no quotes) using `uri`'s source. Extractors differ on
+/// whether a literal's range includes its quotes; a range that is not a plain string literal, or
+/// whose source is not indexed, is returned unchanged.
+pub(crate) fn content_of(
+    state: &WorkspaceState,
+    uri: &Uri,
+    r: crate::model::types::Range,
+) -> crate::model::types::Range {
+    state
+        .file_sources
+        .get(uri)
+        .and_then(|s| crate::parsing::python::content_range(&s, r))
+        .unwrap_or(r)
+}
+
+/// The revision string at `pos`: the migration's own `revision`, a `down_revision` member or a
+/// `depends_on` member. `contains` decides containment (callers differ on the end boundary).
+/// Ranges cover the string content.
+pub(crate) fn revision_site(
+    state: &WorkspaceState,
+    uri: &Uri,
+    mf: &MigrationFile,
+    pos: Position,
+    contains: fn(Position, crate::model::types::Range) -> bool,
+) -> Option<RevisionSite> {
+    if let (Some(id), Some(range)) = (&mf.revision, mf.revision_range) {
+        let range = content_of(state, uri, range);
+        if contains(pos, range) {
+            return Some(RevisionSite {
+                id: id.clone(),
+                range,
+                own: true,
+            });
+        }
+    }
+    mf.down_revision_refs
+        .iter()
+        .chain(&mf.depends_on_refs)
+        .map(|r| (r, content_of(state, uri, r.range)))
+        .find(|(_, range)| contains(pos, *range))
+        .map(|(r, range)| RevisionSite {
+            id: r.id.clone(),
+            range,
+            own: false,
+        })
+}
+
+/// Range of the `revision = "…"` literal's content in migration `uri`.
+pub(crate) fn revision_literal(
+    state: &WorkspaceState,
+    uri: &Uri,
+) -> Option<crate::model::types::Range> {
+    let range = state.migration_files.get(uri)?.revision_range?;
+    Some(content_of(state, uri, range))
+}
+
+/// Every column-name string of an op call: the `Column("x")`/column argument, the
+/// `create_table` / batch `add_column` columns, and `alter_column`'s `new_column_name`.
+pub(crate) fn op_column_mentions(
+    op: &OpCall,
+) -> impl Iterator<Item = (&str, crate::model::types::Range)> + '_ {
+    op.column_name
+        .iter()
+        .map(|c| (c.name.as_str(), c.range))
+        .chain(op.columns.iter().map(|c| (c.name.as_str(), c.range)))
+        .chain(
+            op.new_column_name
+                .iter()
+                .map(|c| (c.name.as_str(), c.range)),
+        )
+}
+
 // ── SA model resolution helpers ───────────────────────────────────────────────
 
 fn model_location(model_name: &str, state: &WorkspaceState) -> Option<Location> {
@@ -47,11 +156,25 @@ fn column_loc(model_uri: &Uri, col: &Column) -> Location {
 }
 
 fn column_location(model_name: &str, col_name: &str, state: &WorkspaceState) -> Option<Location> {
-    let (uri, model) = state.find_model(model_name)?;
-    let col = model
-        .column(col_name)
-        .or_else(|| model.column_by_db_name(col_name))?;
-    Some(column_loc(&uri, col))
+    with_model(state, model_name, |uri, model| {
+        model
+            .column(col_name)
+            .or_else(|| model.column_by_db_name(col_name))
+            .map(|col| column_loc(uri, col))
+    })?
+}
+
+/// A column or relationship attribute of a model, for `Model.attr` mentions.
+fn member_location(model_name: &str, attr: &str, state: &WorkspaceState) -> Option<Location> {
+    with_model(state, model_name, |uri, model| {
+        if let Some(col) = model.column(attr).or_else(|| model.column_by_db_name(attr)) {
+            return Some(column_loc(uri, col));
+        }
+        model.relationship(attr).map(|rel| Location {
+            uri: rel.origin.clone().unwrap_or_else(|| uri.clone()),
+            range: lsp_range(rel.name_range),
+        })
+    })?
 }
 
 /// Resolve a foreign key to its target column, falling back to the target model's class.
@@ -68,37 +191,85 @@ fn resolve_back_populates(
     bp_name: &str,
     state: &WorkspaceState,
 ) -> Option<Location> {
-    let (uri, model) = state.find_model(target_model)?;
-    let rel = model.relationship(bp_name)?;
-    Some(Location {
-        uri: rel.origin.clone().unwrap_or(uri),
-        range: lsp_range(rel.name_range),
-    })
+    with_model(state, target_model, |uri, model| {
+        model.relationship(bp_name).map(|rel| Location {
+            uri: rel.origin.clone().unwrap_or_else(|| uri.clone()),
+            range: lsp_range(rel.name_range),
+        })
+    })?
 }
 
-fn check_model(
-    uri: &Uri,
-    model: &Model,
-    pos: Position,
-    state: &WorkspaceState,
-) -> Option<Location> {
+/// What the caret is on inside a model file, resolved to owned data under the `file_models`
+/// guard so the target lookups run after it is released.
+enum Hit {
+    Done(Location),
+    BackPopulates {
+        target_model: String,
+        name: String,
+    },
+    Model(String),
+    Column {
+        model: String,
+        col: String,
+    },
+    Fk(ForeignKeyRef),
+    /// `Model[.attr]` inside a string-evaluated relationship kwarg (F21).
+    Mention {
+        model: String,
+        attr: Option<String>,
+    },
+    /// `secondary="table"` (F21).
+    Secondary(String),
+}
+
+fn check_model(uri: &Uri, model: &Model, pos: Position) -> Option<Hit> {
     for rel in model.relationships.values() {
         if let (Some(bp), Some(bp_range)) = (&rel.back_populates, rel.back_populates_range) {
             if pos_in(pos, bp_range) {
-                return resolve_back_populates(&rel.target_model, bp, state);
+                return Some(Hit::BackPopulates {
+                    target_model: rel.target_model.clone(),
+                    name: bp.clone(),
+                });
             }
         }
         if let Some(target_range) = rel.target_range {
             if pos_in(pos, target_range) {
-                return model_location(&rel.target_model, state);
+                return Some(Hit::Model(rel.target_model.clone()));
             }
         }
         for fk_ref in &rel.string_fk_refs {
             if pos_in(pos, fk_ref.model_range) {
-                return model_location(&fk_ref.model, state);
+                return Some(Hit::Model(fk_ref.model.clone()));
             }
             if pos_in(pos, fk_ref.column_range) {
-                return column_location(&fk_ref.model, &fk_ref.column, state);
+                return Some(Hit::Column {
+                    model: fk_ref.model.clone(),
+                    col: fk_ref.column.clone(),
+                });
+            }
+        }
+        for sk in &rel.string_kwargs {
+            if sk.kwarg == "secondary" {
+                if pos_in(pos, sk.content_range) {
+                    return Some(Hit::Secondary(sk.text.clone()));
+                }
+                continue;
+            }
+            for m in &sk.mentions {
+                if pos_in(pos, m.model_range) {
+                    return Some(Hit::Mention {
+                        model: m.model.clone(),
+                        attr: None,
+                    });
+                }
+                if let (Some(attr), Some(attr_range)) = (&m.attr, m.attr_range) {
+                    if pos_in(pos, attr_range) {
+                        return Some(Hit::Mention {
+                            model: m.model.clone(),
+                            attr: Some(attr.clone()),
+                        });
+                    }
+                }
             }
         }
     }
@@ -106,7 +277,7 @@ fn check_model(
     for col in model.columns.values() {
         if let Some(ref fk) = col.foreign_key {
             if pos_in(pos, fk.range) {
-                return resolve_fk(fk, state);
+                return Some(Hit::Fk(fk.clone()));
             }
         }
     }
@@ -119,7 +290,7 @@ fn check_model(
                     .column(col_name)
                     .or_else(|| model.column_by_db_name(col_name))
                 {
-                    return Some(column_loc(uri, col));
+                    return Some(Hit::Done(column_loc(uri, col)));
                 }
             }
         }
@@ -128,7 +299,92 @@ fn check_model(
     None
 }
 
+/// Core `Table("name", ...)` declaration of `table`, anywhere in the workspace.
+fn core_table_location(table: &str, state: &WorkspaceState) -> Option<Location> {
+    state.file_facts.iter().find_map(|e| {
+        e.value()
+            .core_tables
+            .iter()
+            .find(|t| t.name == table)
+            .map(|t| Location {
+                uri: e.key().clone(),
+                range: lsp_range(content_of(state, e.key(), t.name_range)),
+            })
+    })
+}
+
+fn resolve_hit(hit: Hit, state: &WorkspaceState) -> Option<Location> {
+    match hit {
+        Hit::Done(loc) => Some(loc),
+        Hit::BackPopulates { target_model, name } => {
+            resolve_back_populates(&target_model, &name, state)
+        }
+        Hit::Model(name) => model_location(&name, state),
+        Hit::Column { model, col } => column_location(&model, &col, state),
+        Hit::Fk(fk) => resolve_fk(&fk, state),
+        // Heads that are not models at request time resolve to nothing (REQ-DEF-09).
+        Hit::Mention { model, attr } => match attr {
+            None => model_location(&model, state),
+            Some(attr) => {
+                member_location(&model, &attr, state).or_else(|| model_location(&model, state))
+            }
+        },
+        Hit::Secondary(table) => {
+            resolve_table(&table, state).or_else(|| core_table_location(&table, state))
+        }
+    }
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
+
+/// Alembic sites resolved from owned data (REQ-DEF-06/07/11).
+enum MigrationHit {
+    Revision(String),
+    Table(String),
+    Column { table: String, column: String },
+}
+
+fn migration_definition(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<Location> {
+    let hit = {
+        let mf = state.migration_files.get(uri)?;
+        if let Some(site) = revision_site(state, uri, &mf, pos, pos_in) {
+            // The migration's own `revision` is the definition itself (REQ-ARN-02).
+            if site.own {
+                return None;
+            }
+            Some(MigrationHit::Revision(site.id))
+        } else {
+            mf.op_calls.iter().find_map(|op| {
+                if let Some(ref tref) = op.table_name {
+                    if pos_in(pos, tref.range) {
+                        return Some(MigrationHit::Table(tref.name.clone()));
+                    }
+                }
+                let cref = op.column_name.as_ref()?;
+                if pos_in(pos, cref.range) {
+                    let table = op.table_name.as_ref()?;
+                    return Some(MigrationHit::Column {
+                        table: table.name.clone(),
+                        column: cref.name.clone(),
+                    });
+                }
+                None
+            })
+        }
+    }?;
+    match hit {
+        MigrationHit::Revision(id) => {
+            let target = state.revision_index.get(&id)?.clone();
+            let range = revision_literal(state, &target)?;
+            Some(Location {
+                uri: target,
+                range: lsp_range(range),
+            })
+        }
+        MigrationHit::Table(table) => resolve_table(&table, state),
+        MigrationHit::Column { table, column } => resolve_column(&table, &column, state),
+    }
+}
 
 pub fn resolve_definition(
     uri: &Uri,
@@ -136,31 +392,19 @@ pub fn resolve_definition(
     pos: Position,
     state: &WorkspaceState,
 ) -> Option<Location> {
-    // ── Alembic path (REQ-DEF-06/07) ─────────────────────────────────────────
+    // ── Alembic path (REQ-DEF-06/07/11) ──────────────────────────────────────
     if state.migration_files.contains_key(uri) {
-        let mf = state.migration_files.get(uri)?;
-        for op in &mf.op_calls {
-            if let Some(ref tref) = op.table_name {
-                if pos_in(pos, tref.range) {
-                    return resolve_table(tref.name.as_str(), state);
-                }
-            }
-            if let Some(ref cref) = op.column_name {
-                if pos_in(pos, cref.range) {
-                    let table_name = op.table_name.as_ref().map(|t| t.name.as_str())?;
-                    return resolve_column(table_name, cref.name.as_str(), state);
-                }
-            }
+        if let Some(loc) = migration_definition(uri, pos, state) {
+            return Some(loc);
         }
-        return None;
     }
 
-    let file_models = state.file_models.get(uri)?;
-    let models = file_models.clone();
-    drop(file_models);
-
-    for model in &models {
-        if let Some(loc) = check_model(uri, model, pos, state) {
+    let hit = {
+        let file_models = state.file_models.get(uri)?;
+        file_models.iter().find_map(|m| check_model(uri, m, pos))
+    };
+    if let Some(hit) = hit {
+        if let Some(loc) = resolve_hit(hit, state) {
             return Some(loc);
         }
     }
@@ -224,15 +468,16 @@ fn leaf_definition(
 }
 
 fn resolve_table(table: &str, state: &WorkspaceState) -> Option<Location> {
-    let (_, model) = state.model_for_table(table)?;
-    model_location(&model.name, state)
+    with_table_model(state, table, |_, model| model_location(&model.name, state))?
 }
 
 /// Alembic column refs carry DB names, so match by DB name (inherited columns included).
 fn resolve_column(table: &str, column: &str, state: &WorkspaceState) -> Option<Location> {
-    let (uri, model) = state.model_for_table(table)?;
-    let col = model.column_by_db_name(column)?;
-    Some(column_loc(&uri, col))
+    with_table_model(state, table, |uri, model| {
+        model
+            .column_by_db_name(column)
+            .map(|col| column_loc(uri, col))
+    })?
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────────────
@@ -796,5 +1041,185 @@ mod tests {
         let loc = resolve_definition(&post_u, "", pos(3, 35), &state).unwrap();
         assert_eq!(loc.uri, base_u);
         assert_eq!(loc.range.start.line, 2);
+    }
+
+    // ── Real-extractor fixtures (F17 / F21) ──────────────────────────────────
+
+    fn parse_py(src: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        parser.parse(src, None).unwrap()
+    }
+
+    fn index_py(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let (models, mixins) =
+            crate::parsing::extractor::extract_classes(src, &tree, &dashmap::DashMap::new());
+        let u = uri(path);
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_file(&u, models);
+        state.update_mixins(&u, mixins);
+        state.update_facts(&u, crate::parsing::facts::extract_file_facts(src, &tree));
+        u
+    }
+
+    fn index_mig(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let u = uri(path);
+        let mf = crate::alembic::extractor::extract_migration(src, &tree, None).unwrap();
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_migration(&u, mf);
+        u
+    }
+
+    /// Byte position of the first occurrence of `needle`, shifted by `off` columns.
+    fn at(src: &str, needle: &str, off: u32) -> Position {
+        let idx = src.find(needle).expect("needle in source");
+        let line = src[..idx].matches('\n').count() as u32;
+        let col = idx - src[..idx].rfind('\n').map_or(0, |n| n + 1);
+        pos(line, col as u32 + off)
+    }
+
+    fn text_of(src: &str, r: tower_lsp_server::ls_types::Range) -> &str {
+        let line = src.lines().nth(r.start.line as usize).unwrap();
+        &line[r.start.character as usize..r.end.character as usize]
+    }
+
+    const MIG_A: &str = "from alembic import op\nrevision = \"0001\"\ndown_revision = None\n";
+    const MIG_B: &str = "from alembic import op\nrevision = \"0002\"\ndown_revision = \"0001\"\n";
+    const MIG_M: &str = "from alembic import op\nrevision = \"0003\"\ndown_revision = (\"0001\", \"0002\", \"zzzz\")\ndepends_on = \"0002\"\n";
+
+    #[test]
+    fn req_arn_02_definition_on_down_revision_jumps_to_parent_revision_literal() {
+        let state = WorkspaceState::new();
+        let a = index_mig(&state, "file:///v/0001.py", MIG_A);
+        let b = index_mig(&state, "file:///v/0002.py", MIG_B);
+        let loc = resolve_definition(&b, MIG_B, at(MIG_B, "0001", 1), &state).unwrap();
+        assert_eq!(loc.uri, a);
+        assert_eq!(text_of(MIG_A, loc.range), "0001");
+        assert_eq!(loc.range.start, pos(1, 12));
+        // Right of the literal is not on it.
+        assert!(resolve_definition(&b, MIG_B, pos(2, 30), &state).is_none());
+    }
+
+    #[test]
+    fn req_arn_02_tuple_members_and_depends_on_resolve_independently() {
+        let state = WorkspaceState::new();
+        let a = index_mig(&state, "file:///v/0001.py", MIG_A);
+        let b = index_mig(&state, "file:///v/0002.py", MIG_B);
+        let m = index_mig(&state, "file:///v/0003.py", MIG_M);
+        let first = resolve_definition(&m, MIG_M, at(MIG_M, "\"0001\"", 2), &state).unwrap();
+        assert_eq!(first.uri, a);
+        let second = resolve_definition(&m, MIG_M, at(MIG_M, "\"0002\"", 2), &state).unwrap();
+        assert_eq!(second.uri, b);
+        let dep =
+            resolve_definition(&m, MIG_M, at(MIG_M, "depends_on = \"0002\"", 15), &state).unwrap();
+        assert_eq!(dep.uri, b);
+        assert_eq!(text_of(MIG_B, dep.range), "0002");
+    }
+
+    #[test]
+    fn req_arn_02_dangling_and_own_revision_return_none() {
+        let state = WorkspaceState::new();
+        index_mig(&state, "file:///v/0001.py", MIG_A);
+        index_mig(&state, "file:///v/0002.py", MIG_B);
+        let m = index_mig(&state, "file:///v/0003.py", MIG_M);
+        assert!(resolve_definition(&m, MIG_M, at(MIG_M, "zzzz", 1), &state).is_none());
+        assert!(resolve_definition(&m, MIG_M, at(MIG_M, "0003", 1), &state).is_none());
+    }
+
+    #[test]
+    fn req_arn_02_revision_like_string_in_non_migration_is_ignored() {
+        let state = WorkspaceState::new();
+        index_mig(&state, "file:///v/0001.py", MIG_A);
+        let src = "x = \"0001\"\n";
+        let u = index_py(&state, "file:///plain.py", src);
+        assert!(resolve_definition(&u, src, at(src, "0001", 1), &state).is_none());
+    }
+
+    const SEK_SRC: &str = r#"from sqlalchemy import Column, ForeignKey, Table
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+post_tags = Table("post_tags", Base.metadata, Column("post_id", ForeignKey("posts.id")))
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    posts: Mapped[list["Post"]] = relationship("Post", primaryjoin="User.id == Post.author_id", order_by="Post.nope", foreign_keys="[Nope.x]")
+    tags = relationship("Post", secondary="post_tags")
+    other = relationship("Post", secondary="nothing_here")
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+"#;
+
+    #[test]
+    fn req_sek_04_model_and_column_halves_resolve() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SEK_SRC);
+        let model =
+            resolve_definition(&u, SEK_SRC, at(SEK_SRC, "Post.author_id", 1), &state).unwrap();
+        assert_eq!(model.uri, u);
+        assert_eq!(text_of(SEK_SRC, model.range), "Post");
+        assert_eq!(model.range.start.line, 19);
+        let col =
+            resolve_definition(&u, SEK_SRC, at(SEK_SRC, "Post.author_id", 7), &state).unwrap();
+        assert_eq!(text_of(SEK_SRC, col.range), "author_id");
+        assert_eq!(col.range.start.line, 22);
+        let user_id =
+            resolve_definition(&u, SEK_SRC, at(SEK_SRC, "User.id ==", 6), &state).unwrap();
+        assert_eq!(text_of(SEK_SRC, user_id.range), "id");
+        assert_eq!(user_id.range.start.line, 13);
+    }
+
+    #[test]
+    fn req_sek_04_missing_attr_falls_back_to_class_and_unknown_head_is_null() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SEK_SRC);
+        let fallback =
+            resolve_definition(&u, SEK_SRC, at(SEK_SRC, "Post.nope", 6), &state).unwrap();
+        assert_eq!(text_of(SEK_SRC, fallback.range), "Post");
+        assert_eq!(fallback.range.start.line, 19);
+        assert!(resolve_definition(&u, SEK_SRC, at(SEK_SRC, "Nope.x", 1), &state).is_none());
+        assert!(resolve_definition(&u, SEK_SRC, at(SEK_SRC, "Nope.x", 6), &state).is_none());
+    }
+
+    #[test]
+    fn req_sek_04_secondary_resolves_to_model_else_core_table() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SEK_SRC);
+        // `post_tags` is no model's table: the Core `Table("post_tags", ...)` name.
+        let core = resolve_definition(
+            &u,
+            SEK_SRC,
+            at(SEK_SRC, "secondary=\"post_tags", 14),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(text_of(SEK_SRC, core.range), "post_tags");
+        assert_eq!(core.range.start.line, 8);
+        // Neither a model table nor a Core table.
+        assert!(resolve_definition(&u, SEK_SRC, at(SEK_SRC, "nothing_here", 2), &state).is_none());
+    }
+
+    #[test]
+    fn req_sek_04_secondary_naming_a_model_table_resolves_to_the_model() {
+        let state = WorkspaceState::new();
+        let src = SEK_SRC.replace("secondary=\"post_tags\"", "secondary=\"posts\"");
+        let u = index_py(&state, "file:///m.py", &src);
+        let loc = resolve_definition(&u, &src, at(&src, "secondary=\"posts", 14), &state).unwrap();
+        assert_eq!(text_of(&src, loc.range), "Post");
+        assert_eq!(loc.range.start.line, 19);
     }
 }

@@ -1,14 +1,4 @@
-mod alembic;
-mod cli;
-mod codes;
-mod config;
-mod features;
-mod model;
-mod parsing;
-mod pipeline;
-mod server;
-mod state;
-mod util;
+use sqlalchemy_lsp::{cli, config, server};
 
 use clap::{Parser, Subcommand};
 use server::Backend;

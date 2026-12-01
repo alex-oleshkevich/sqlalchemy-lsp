@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 pub mod extractor;
 
 use crate::model::types::Range;
@@ -13,13 +11,16 @@ pub struct MigrationFile {
     pub revision_range: Option<Range>,
     pub down_revision_range: Option<Range>,
     /// `branch_labels = "x"` / `("x", "y")` / `["x"]`; empty when `None` or absent.
+    #[allow(dead_code)] // read by spec-reserved consumers (F13/F20) not landed yet
     pub branch_labels: Vec<String>,
     /// `depends_on = "x"` / `("x", "y")` / `["x"]`; empty when `None` or absent.
     pub depends_on: Vec<String>,
     pub op_calls: Vec<OpCall>,
     /// One per string member of `down_revision`, with the string's content range.
+    #[allow(dead_code)] // read by spec-reserved consumers (F13/F20) not landed yet
     pub down_revision_refs: Vec<RevisionRef>,
     /// One per string member of `depends_on`, with the string's content range.
+    #[allow(dead_code)] // read by spec-reserved consumers (F13/F20) not landed yet
     pub depends_on_refs: Vec<RevisionRef>,
 }
 
@@ -53,8 +54,10 @@ pub struct OpCall {
     pub columns: Vec<OpColumn>,
     /// `create_table` has an argument the extractor could not read (`*cols`, a variable, a
     /// helper call, a non-literal `Column` name): consumers must stay silent for the table.
+    #[allow(dead_code)] // read by spec-reserved consumers (F13/F20) not landed yet
     pub opaque_columns: bool,
     /// Literal `new_column_name=` of `alter_column`.
+    #[allow(dead_code)] // read by spec-reserved consumers (F13/F20) not landed yet
     pub new_column_name: Option<ColumnRef>,
 }
 

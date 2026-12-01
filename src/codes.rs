@@ -4,7 +4,6 @@
 //! name, default severity, and whether it is on by default. Class-token and
 //! preset expansion, `--select`/`--ignore` validation, and the default-off set
 //! (REQ-CFG-07) are all derived from [`REGISTRY`].
-#![allow(dead_code)]
 
 use tower_lsp_server::ls_types::DiagnosticSeverity;
 
@@ -12,10 +11,18 @@ use tower_lsp_server::ls_types::DiagnosticSeverity;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodeInfo {
     pub code: &'static str,
+    #[allow(
+        dead_code,
+        reason = "rule slug kept for the rule catalog; read only by tests"
+    )]
     pub name: &'static str,
     /// Default severity letter: `E`, `W`, `I`, or `H` (mnemonic, REQ-CFG-05).
+    #[allow(
+        dead_code,
+        reason = "read by `default_severity`, which the rule catalog will use"
+    )]
     pub severity: char,
-    /// `false` for the five off-by-default rules (REQ-CFG-07).
+    /// `false` for the seven off-by-default rules (REQ-CFG-07).
     pub default_on: bool,
 }
 
@@ -25,11 +32,16 @@ impl CodeInfo {
         self.code.chars().nth(6).unwrap_or('0')
     }
 
+    #[allow(
+        dead_code,
+        reason = "default-severity lookup reserved for the rule catalog"
+    )]
     pub fn default_severity(&self) -> DiagnosticSeverity {
         severity_from_letter(self.severity)
     }
 }
 
+#[allow(dead_code, reason = "used by `default_severity`")]
 pub fn severity_from_letter(letter: char) -> DiagnosticSeverity {
     match letter {
         'E' => DiagnosticSeverity::ERROR,
@@ -57,7 +69,7 @@ const fn off(code: &'static str, name: &'static str, severity: char) -> CodeInfo
     }
 }
 
-/// Every code the server can emit (F01, F02, F13, E15), including the F02
+/// Every code the server can emit (F01, F02, F13, F20, E15), including the F02
 /// codes whose detection is not implemented yet.
 pub const REGISTRY: &[CodeInfo] = &[
     // F01 — structure & constraints (1xx)
@@ -115,6 +127,9 @@ pub const REGISTRY: &[CodeInfo] = &[
     on("SQLA-W702", "multiple-heads", 'W'),
     on("SQLA-H703", "unknown-migration-table", 'H'),
     on("SQLA-W704", "null-constraint-name", 'W'),
+    // Model ↔ migration-history consistency (F20, ADR-011)
+    off("SQLA-I705", "model-table-never-migrated", 'I'),
+    off("SQLA-I706", "model-column-never-migrated", 'I'),
     // tooling (9xx)
     on("SQLA-W901", "unused-noqa", 'W'),
 ];
@@ -136,6 +151,7 @@ pub fn is_default_on(code: &str) -> bool {
 }
 
 /// The off-by-default set (REQ-CFG-07), derived from the registry.
+#[cfg(test)]
 pub fn default_off_codes() -> impl Iterator<Item = &'static str> {
     REGISTRY.iter().filter(|c| !c.default_on).map(|c| c.code)
 }
@@ -167,7 +183,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_off_is_exactly_the_five_rules() {
+    fn default_off_is_exactly_the_seven_rules() {
         let mut off: Vec<&str> = default_off_codes().collect();
         off.sort_unstable();
         assert_eq!(
@@ -177,6 +193,8 @@ mod tests {
                 "SQLA-H416",
                 "SQLA-H602",
                 "SQLA-I207",
+                "SQLA-I705",
+                "SQLA-I706",
                 "SQLA-W204"
             ]
         );

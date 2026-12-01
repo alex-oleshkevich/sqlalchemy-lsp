@@ -1,6 +1,6 @@
 # F20 — Model ↔ Migration-History Consistency
 
-> **Status:** Draft
+> **Status:** Implemented (`src/features/model_migration.rs`)
 >
 > **Version:** 0.1   ·   **Last updated:** 2026-12-01
 >
@@ -228,3 +228,4 @@ Target: **100%** — every `REQ-MMC-NN` and every §10 case ([E17](../foundation
 ## 16. Changelog
 
 - **2026-12-01** — Initial draft: `SQLA-I705`/`SQLA-I706` (off by default), migration schema ledger, silence conditions, ADR-004 rationale, `create_table` column extraction requirement. Bead `njq.11`.
+- **2026-12-01** — Implemented (`njq.11`). Refinements to the text above: the ledger is built once per pass 2 (`model_migration::Ledger::build`) and shared by every model file inside `pipeline::compute_raw_diagnostics`, which both the LSP and `check` call, so there is no separate `check` call site; the `SQLA-I705` range is the whole `__tablename__` string literal including its quotes; `op.bulk_insert` and a `create_table`/`add_column` whose table name is not a literal make the history opaque (`opaque_all`); `op.rename_table("old", "new")` counts `new` as created and carries over the columns known for `old`; a `.create_all(...)`/`.reflect(...)` call anywhere in a migration, or an `ERROR`/missing node inside `upgrade()`/`downgrade()` or whose text mentions `op.`, makes the history opaque; `column_property(...)` attributes and columns inherited from another file are not table columns and are never reported; `op.execute` with an implicitly concatenated string literal counts as a literal, an f-string with interpolation does not.

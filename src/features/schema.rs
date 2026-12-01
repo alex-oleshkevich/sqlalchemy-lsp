@@ -1,17 +1,245 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::{
+    alembic::DownRevision,
+    features::alembic_diag::compute_head_set,
     model::types::{Column, ForeignKeyRef, MappedType, Model, Relationship},
     state::WorkspaceState,
 };
 
 pub fn render_schema(state: &WorkspaceState, format: &str) -> String {
-    let models = collect_sorted_models(state);
+    render_models(&collect_sorted_models(state), state, format)
+}
+
+fn render_models(models: &[Model], state: &WorkspaceState, format: &str) -> String {
     match format {
-        "graphviz" => render_graphviz(&models, state),
-        "ascii" => render_ascii(&models, state),
-        _ => render_mermaid(&models),
+        "graphviz" => render_graphviz(models, state),
+        "ascii" => render_ascii(models, state),
+        _ => render_mermaid(models),
     }
+}
+
+/// Render the `hops`-neighborhood of `model` (REQ-SCHEMA-10). The graph is undirected; its
+/// edges are the resolved foreign keys and relationships (including `secondary`). `hops = 0`
+/// renders the focus model alone. `Err` carries the unknown-model message.
+pub fn render_schema_scoped(
+    state: &WorkspaceState,
+    format: &str,
+    model: &str,
+    hops: usize,
+) -> Result<String, String> {
+    let models = collect_sorted_models(state);
+    if !models.iter().any(|m| m.name == model) {
+        return Err(format!("unknown model `{model}`"));
+    }
+
+    let mut adjacency: HashMap<String, HashSet<String>> = HashMap::new();
+    for m in &models {
+        let mut link = |other: &str| {
+            if other != m.name && models.iter().any(|x| x.name == other) {
+                adjacency
+                    .entry(m.name.clone())
+                    .or_default()
+                    .insert(other.to_string());
+                adjacency
+                    .entry(other.to_string())
+                    .or_default()
+                    .insert(m.name.clone());
+            }
+        };
+        for col in m.all_columns() {
+            if let Some(fk) = &col.foreign_key {
+                if let Some(t) = resolve_fk(fk, state).model {
+                    link(&t);
+                }
+            }
+        }
+        for rel in m
+            .relationships
+            .values()
+            .chain(m.inherited.relationships.values())
+        {
+            link(&rel.target_model);
+        }
+    }
+
+    let mut seen: HashSet<String> = HashSet::from([model.to_string()]);
+    let mut frontier: Vec<String> = vec![model.to_string()];
+    for _ in 0..hops {
+        let mut next = Vec::new();
+        for name in &frontier {
+            for n in adjacency.get(name.as_str()).into_iter().flatten() {
+                if seen.insert(n.clone()) {
+                    next.push(n.clone());
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+
+    let scoped: Vec<Model> = models
+        .into_iter()
+        .filter(|m| seen.contains(&m.name))
+        .collect();
+    Ok(render_models(&scoped, state, format))
+}
+
+// ── Migration graph ───────────────────────────────────────────────────────────
+
+/// Mermaid label text: quotes become `#quot;`, newlines collapse to a space.
+fn mermaid_label(s: &str) -> String {
+    s.replace('"', "#quot;").replace(['\r', '\n'], " ")
+}
+
+/// Mermaid flowchart of the revision DAG (REQ-SCHEMA-09).
+pub fn render_migration_graph(state: &WorkspaceState) -> String {
+    // One entry per revision id; `depends_on` and `down_revision` as sorted, deduplicated ids.
+    struct Rev {
+        message: Option<String>,
+        parents: BTreeSet<String>,
+        deps: BTreeSet<String>,
+    }
+    let mut revs: BTreeMap<String, Rev> = BTreeMap::new();
+    for entry in state.migration_files.iter() {
+        let mf = entry.value();
+        let Some(id) = &mf.revision else { continue };
+        let parents: BTreeSet<String> = match &mf.down_revision {
+            DownRevision::None => BTreeSet::new(),
+            DownRevision::Single(p) => BTreeSet::from([p.clone()]),
+            DownRevision::Multiple(ps) => ps.iter().cloned().collect(),
+        };
+        revs.entry(id.clone()).or_insert(Rev {
+            message: mf.message.clone(),
+            parents,
+            deps: mf.depends_on.iter().cloned().collect(),
+        });
+    }
+
+    let mut out = String::from("flowchart RL\n");
+    out.push_str("    classDef base fill:#CCE5FF,stroke:#4A90D9,color:#004085\n");
+    out.push_str("    classDef rev fill:#D4EDDA,stroke:#28A745,color:#155724\n");
+    out.push_str("    classDef head fill:#FFF3CD,stroke:#FFC107,color:#333\n");
+    out.push_str("    classDef warn fill:#F8D7DA,stroke:#DC3545,color:#721C24\n");
+
+    if revs.is_empty() {
+        out.push_str("    empty[\"no migrations indexed\"]\n");
+        return out;
+    }
+
+    // Revisions named as a parent by any migration are not heads.
+    let mut children: HashMap<&str, usize> = HashMap::new();
+    for rev in revs.values() {
+        for p in &rev.parents {
+            *children.entry(p.as_str()).or_default() += 1;
+        }
+    }
+    let multi_head = compute_head_set(state);
+
+    // Stable node ids: sanitized revision, suffixed on collision.
+    let mut node_ids: HashMap<String, String> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut node_id = |prefix: &str, rev: &str| -> String {
+        let key = format!("{prefix}\u{0}{rev}");
+        if let Some(id) = node_ids.get(&key) {
+            return id.clone();
+        }
+        let base: String = format!(
+            "{prefix}{}",
+            rev.chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>()
+        );
+        let mut id = base.clone();
+        let mut n = 2;
+        while !used.insert(id.clone()) {
+            id = format!("{base}_{n}");
+            n += 1;
+        }
+        node_ids.insert(key, id.clone());
+        id
+    };
+
+    for (id, rev) in &revs {
+        let is_base = rev.parents.is_empty();
+        let is_head = !children.contains_key(id.as_str());
+        let warn_head = is_head && multi_head.get(id).is_some_and(|l| l.len() >= 2);
+        let mut roles: Vec<&str> = Vec::new();
+        if is_base {
+            roles.push("base");
+        }
+        if is_head {
+            roles.push(if warn_head { "head \u{26A0}" } else { "head" });
+        }
+        if children.get(id.as_str()).copied().unwrap_or(0) >= 2 {
+            roles.push("branch point");
+        }
+        if rev.parents.len() >= 2 {
+            roles.push("merge");
+        }
+        let class = if warn_head {
+            "warn"
+        } else if is_head {
+            "head"
+        } else if is_base {
+            "base"
+        } else {
+            "rev"
+        };
+        let mut label = mermaid_label(id);
+        if let Some(msg) = rev.message.as_deref().filter(|m| !m.is_empty()) {
+            label.push_str("\\n");
+            label.push_str(&mermaid_label(msg));
+        }
+        if !roles.is_empty() {
+            label.push_str(&format!("\\n({})", roles.join(" \u{B7} ")));
+        }
+        out.push_str(&format!(
+            "    {}[\"{label}\"]:::{class}\n",
+            node_id("r", id)
+        ));
+    }
+
+    // Edges: child --> parent, dotted for depends_on; sorted by child then parent.
+    let mut edges: Vec<(&str, &str, bool)> = Vec::new();
+    let mut missing: BTreeSet<&str> = BTreeSet::new();
+    for (id, rev) in &revs {
+        for p in &rev.parents {
+            edges.push((id.as_str(), p.as_str(), false));
+        }
+        for d in &rev.deps {
+            edges.push((id.as_str(), d.as_str(), true));
+        }
+    }
+    edges.sort();
+    for &(_, parent, _) in &edges {
+        if !revs.contains_key(parent) {
+            missing.insert(parent);
+        }
+    }
+    for id in &missing {
+        out.push_str(&format!(
+            "    {}[\"{}\\n(missing)\"]:::warn\n",
+            node_id("m", id),
+            mermaid_label(id)
+        ));
+    }
+    for &(child, parent, dotted) in &edges {
+        let from = node_id("r", child);
+        let to = if revs.contains_key(parent) {
+            node_id("r", parent)
+        } else {
+            node_id("m", parent)
+        };
+        if dotted {
+            out.push_str(&format!("    {from} -.->|depends_on| {to}\n"));
+        } else {
+            out.push_str(&format!("    {from} --> {to}\n"));
+        }
+    }
+    out
 }
 
 fn collect_sorted_models(state: &WorkspaceState) -> Vec<Model> {
@@ -426,6 +654,12 @@ fn render_ascii(models: &[Model], state: &WorkspaceState) -> String {
         for col in sorted_columns(model) {
             if let Some(fk) = &col.foreign_key {
                 let target = resolve_fk(fk, state);
+                // An edge leaving the rendered set (scoped schema) is dropped.
+                if let Some(t) = &target.model {
+                    if !models.iter().any(|m| m.name == *t) {
+                        continue;
+                    }
+                }
                 all_fk_lines.push(format!(
                     "  {}.{} \u{2192} {}.{}",
                     model.name, col.name, target.table, target.column
@@ -450,6 +684,7 @@ fn render_ascii(models: &[Model], state: &WorkspaceState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alembic::DownRevision;
     use crate::model::types::{
         Column, ColumnArgs, ForeignKeyRef, MappedType, Model, Range as MRange, Relationship,
     };
@@ -894,5 +1129,216 @@ mod tests {
         let gv = render_schema(&state, "graphviz");
         assert!(gv.contains("Post -> User [label=\"author_id"), "{gv}");
         assert!(gv.contains("users.id"), "{gv}");
+    }
+
+    // ── REQ-SCHEMA-10: scoped schema ─────────────────────────────────────────
+
+    /// A -fk-> B -fk-> C -rel-> D, plus an unrelated E.
+    fn chain_state() -> WorkspaceState {
+        let id = || mk_col("id", MappedType::Int, true, None, false, false, 1);
+        let a = mk_model(
+            "A",
+            "as_",
+            vec![mk_col(
+                "b_id",
+                MappedType::Int,
+                false,
+                Some(("bs", "id")),
+                false,
+                false,
+                2,
+            )],
+            vec![],
+        );
+        let b = mk_model(
+            "B",
+            "bs",
+            vec![
+                id(),
+                mk_col(
+                    "c_id",
+                    MappedType::Int,
+                    false,
+                    Some(("cs", "id")),
+                    false,
+                    false,
+                    2,
+                ),
+            ],
+            vec![],
+        );
+        let c = mk_model(
+            "C",
+            "cs",
+            vec![id()],
+            vec![mk_rel("d", "D", false, None, 3)],
+        );
+        let d = mk_model("D", "ds", vec![id()], vec![]);
+        let e = mk_model("E", "es", vec![id()], vec![]);
+        build_state(vec![
+            (a, "file:///a.py"),
+            (b, "file:///b.py"),
+            (c, "file:///c.py"),
+            (d, "file:///d.py"),
+            (e, "file:///e.py"),
+        ])
+    }
+
+    fn ascii_names(state: &WorkspaceState, model: &str, hops: usize) -> Vec<String> {
+        let out = render_schema_scoped(state, "ascii", model, hops).unwrap();
+        out.lines()
+            .filter_map(|l| {
+                let t = l.trim_matches(|c: char| c == '\u{2502}' || c == ' ');
+                t.strip_suffix(')')
+                    .and_then(|t| t.split_once(" ("))
+                    .map(|(n, _)| n.to_string())
+            })
+            .filter(|n| n.chars().all(|c| c.is_ascii_uppercase()))
+            .collect()
+    }
+
+    #[test]
+    fn scoped_hops_zero_is_focus_only() {
+        let state = chain_state();
+        assert_eq!(ascii_names(&state, "B", 0), vec!["B"]);
+        let out = render_schema_scoped(&state, "ascii", "B", 0).unwrap();
+        // The FK to C leaves the set and is dropped.
+        assert!(!out.contains("Foreign Keys:"), "{out}");
+    }
+
+    #[test]
+    fn scoped_hops_one_and_two_expand_undirected() {
+        let state = chain_state();
+        assert_eq!(ascii_names(&state, "B", 1), vec!["A", "B", "C"]);
+        assert_eq!(ascii_names(&state, "B", 2), vec!["A", "B", "C", "D"]);
+        // Relationship edges count too, in either direction.
+        assert_eq!(ascii_names(&state, "D", 1), vec!["C", "D"]);
+        // Large hops never reach the unrelated model.
+        assert_eq!(ascii_names(&state, "A", 99), vec!["A", "B", "C", "D"]);
+    }
+
+    #[test]
+    fn scoped_drops_edges_leaving_the_set() {
+        let state = chain_state();
+        let out = render_schema_scoped(&state, "ascii", "A", 1).unwrap();
+        assert!(out.contains("A.b_id"), "{out}");
+        assert!(!out.contains("B.c_id"), "{out}");
+        let gv = render_schema_scoped(&state, "graphviz", "B", 0).unwrap();
+        assert!(!gv.contains("->"), "{gv}");
+    }
+
+    #[test]
+    fn scoped_unknown_model_is_err() {
+        let state = chain_state();
+        assert_eq!(
+            render_schema_scoped(&state, "mermaid", "Nope", 1),
+            Err("unknown model `Nope`".to_string())
+        );
+    }
+
+    // ── REQ-SCHEMA-09: migration graph ───────────────────────────────────────
+
+    fn mig(
+        rev: &str,
+        down: &[&str],
+        msg: Option<&str>,
+        deps: &[&str],
+    ) -> crate::alembic::MigrationFile {
+        crate::alembic::MigrationFile {
+            revision: Some(rev.to_string()),
+            down_revision: match down {
+                [] => DownRevision::None,
+                [one] => DownRevision::Single((*one).to_string()),
+                many => DownRevision::Multiple(many.iter().map(|s| (*s).to_string()).collect()),
+            },
+            message: msg.map(str::to_string),
+            revision_range: None,
+            down_revision_range: None,
+            branch_labels: Vec::new(),
+            depends_on: deps.iter().map(|s| (*s).to_string()).collect(),
+            op_calls: vec![],
+            down_revision_refs: vec![],
+            depends_on_refs: vec![],
+        }
+    }
+
+    fn graph_for(migs: Vec<crate::alembic::MigrationFile>) -> String {
+        let state = WorkspaceState::new();
+        for m in migs {
+            let u = uri(&format!(
+                "file:///versions/{}.py",
+                m.revision.clone().unwrap_or_default()
+            ));
+            state.update_migration(&u, m);
+        }
+        render_migration_graph(&state)
+    }
+
+    #[test]
+    fn migration_graph_linear_chain() {
+        let out = graph_for(vec![
+            mig("0002", &["0001"], Some("add \"posts\""), &[]),
+            mig("0001", &[], Some("init"), &[]),
+        ]);
+        let expected = [
+            "flowchart RL",
+            "    classDef base fill:#CCE5FF,stroke:#4A90D9,color:#004085",
+            "    classDef rev fill:#D4EDDA,stroke:#28A745,color:#155724",
+            "    classDef head fill:#FFF3CD,stroke:#FFC107,color:#333",
+            "    classDef warn fill:#F8D7DA,stroke:#DC3545,color:#721C24",
+            "    r0001[\"0001\\ninit\\n(base)\"]:::base",
+            "    r0002[\"0002\\nadd #quot;posts#quot;\\n(head)\"]:::head",
+            "    r0002 --> r0001",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn migration_graph_branch_marks_two_heads_and_branch_point() {
+        let out = graph_for(vec![
+            mig("a", &[], None, &[]),
+            mig("b", &["a"], None, &[]),
+            mig("c", &["a"], None, &[]),
+        ]);
+        assert!(
+            out.contains("ra[\"a\\n(base · branch point)\"]:::base"),
+            "{out}"
+        );
+        assert!(out.contains("rb[\"b\\n(head ⚠)\"]:::warn"), "{out}");
+        assert!(out.contains("rc[\"c\\n(head ⚠)\"]:::warn"), "{out}");
+        assert!(out.contains("    rb --> ra\n    rc --> ra\n"), "{out}");
+    }
+
+    #[test]
+    fn migration_graph_merge_depends_on_and_missing_parent() {
+        let out = graph_for(vec![
+            mig("a", &[], None, &[]),
+            mig("b", &["a"], None, &[]),
+            mig("c", &["a"], None, &[]),
+            mig("m", &["b", "c"], Some("merge"), &["z-9"]),
+        ]);
+        assert!(
+            out.contains("rm[\"m\\nmerge\\n(head · merge)\"]:::head"),
+            "{out}"
+        );
+        assert!(out.contains("rb[\"b\"]:::rev"), "{out}");
+        assert!(out.contains("mz_9[\"z-9\\n(missing)\"]:::warn"), "{out}");
+        assert!(
+            out.contains("    rm --> rb\n    rm --> rc\n    rm -.->|depends_on| mz_9\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn migration_graph_empty_and_deterministic() {
+        let out = graph_for(vec![]);
+        assert!(
+            out.ends_with("    empty[\"no migrations indexed\"]\n"),
+            "{out}"
+        );
+        let migs = || vec![mig("b", &["a"], None, &[]), mig("a", &[], None, &[])];
+        assert_eq!(graph_for(migs()), graph_for(migs()));
     }
 }

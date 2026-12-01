@@ -207,7 +207,7 @@ const ROOT_MARKERS: &[&str] = &[
 /// The pipeline skips hidden directories below the root, so when the target
 /// sits under a hidden directory of that root the target's directory is used
 /// instead — an explicitly given path is never filtered out.
-pub(crate) fn determine_root(paths: &[PathBuf]) -> PathBuf {
+pub fn determine_root(paths: &[PathBuf]) -> PathBuf {
     let start = paths
         .first()
         .map(|p| absolutize(p))

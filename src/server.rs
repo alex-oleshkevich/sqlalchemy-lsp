@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -10,38 +11,45 @@ use std::{
 };
 
 use dashmap::{DashMap, mapref::entry::Entry};
+use serde::{Deserialize, Serialize};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tower_lsp_server::{
     Client, LanguageServer,
-    jsonrpc::Result,
+    jsonrpc::{Error as RpcError, Result},
     ls_types::{
         CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
-        CodeActionProviderCapability, CompletionOptions, CompletionParams, CompletionResponse,
-        Diagnostic, DiagnosticOptions, DiagnosticServerCapabilities, DidChangeTextDocumentParams,
-        DidChangeWatchedFilesParams, DidChangeWatchedFilesRegistrationOptions,
-        DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-        DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
-        DocumentDiagnosticReportResult, ExecuteCommandOptions, ExecuteCommandParams,
-        FileChangeType, FileEvent, FileSystemWatcher, FullDocumentDiagnosticReport, GlobPattern,
-        GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams, InitializeParams,
-        InitializeResult, InitializedParams, InlayHint, InlayHintParams, Location, MessageType,
-        NumberOrString, OneOf, Position, PositionEncodingKind, PrepareRenameResponse,
-        ProgressParams, ProgressParamsValue, Range, ReferenceParams, Registration,
-        RelatedFullDocumentDiagnosticReport, RenameOptions, RenameParams, SaveOptions,
+        CodeActionProviderCapability, CodeLens, CodeLensOptions, CodeLensParams, CompletionOptions,
+        CompletionParams, CompletionResponse, Diagnostic, DiagnosticOptions,
+        DiagnosticServerCapabilities, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
+        DidChangeWatchedFilesRegistrationOptions, DidChangeWorkspaceFoldersParams,
+        DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
+        DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
+        DocumentLink, DocumentLinkOptions, DocumentLinkParams, ExecuteCommandOptions,
+        ExecuteCommandParams, FileChangeType, FileEvent, FileSystemWatcher,
+        FullDocumentDiagnosticReport, GlobPattern, GotoDefinitionParams, GotoDefinitionResponse,
+        Hover, HoverParams, InitializeParams, InitializeResult, InitializedParams, InlayHint,
+        InlayHintParams, Location, MessageType, NumberOrString, OneOf, Position,
+        PositionEncodingKind, PrepareRenameResponse, ProgressParams, ProgressParamsValue, Range,
+        ReferenceParams, Registration, RelatedFullDocumentDiagnosticReport,
+        RelatedUnchangedDocumentDiagnosticReport, RenameOptions, RenameParams, SaveOptions,
         ServerCapabilities, ServerInfo, SignatureHelpOptions, SignatureHelpParams,
         TextDocumentContentChangeEvent, TextDocumentPositionParams, TextDocumentSyncCapability,
-        TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Uri,
-        WorkDoneProgress, WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
-        WorkDoneProgressReport, WorkspaceEdit, WorkspaceFoldersServerCapabilities,
-        WorkspaceServerCapabilities, WorkspaceSymbolOptions, WorkspaceSymbolParams,
-        WorkspaceSymbolResponse,
+        TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions,
+        UnchangedDocumentDiagnosticReport, Uri, WorkDoneProgress, WorkDoneProgressBegin,
+        WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport,
+        WorkspaceDiagnosticParams, WorkspaceDiagnosticReport,
+        WorkspaceDiagnosticReportPartialResult, WorkspaceDiagnosticReportResult,
+        WorkspaceDocumentDiagnosticReport, WorkspaceEdit, WorkspaceFoldersServerCapabilities,
+        WorkspaceFullDocumentDiagnosticReport, WorkspaceServerCapabilities, WorkspaceSymbolOptions,
+        WorkspaceSymbolParams, WorkspaceSymbolResponse, WorkspaceUnchangedDocumentDiagnosticReport,
+        notification::Notification,
     },
 };
 
 use crate::{
     features::{
-        code_action, completion, definition, hover, inlay_hints, references, rename, schema,
-        signature_help, symbols,
+        code_action, code_lens, completion, definition, document_link, hover, inlay_hints,
+        references, rename, schema, signature_help, symbols,
     },
     pipeline::{Pass2Ctx, is_skipped_dir, run_pass1, run_pass2},
     state::{ScopeFilter, WorkspaceState},
@@ -170,6 +178,227 @@ impl Conv<'_> {
     }
 }
 
+impl Conv<'_> {
+    /// Lens range plus the positions inside its command arguments.
+    fn out_lens(&self, uri: &Uri, lens: &mut CodeLens) {
+        lens.range = self.out_range(uri, lens.range);
+        if let Some(args) = lens.command.as_mut().and_then(|c| c.arguments.as_mut()) {
+            self.out_command_args(args);
+        }
+    }
+
+    /// Convert the byte-column `Position` / `Location`s a `showReferences`-style command
+    /// carries (`[uri, position, locations]`) into the client's encoding.
+    fn out_command_args(&self, args: &mut [serde_json::Value]) {
+        if self.identity() {
+            return;
+        }
+        let owner = args
+            .first()
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<Uri>().ok());
+        for arg in args.iter_mut() {
+            if let Ok(mut loc) = serde_json::from_value::<Location>(arg.clone()) {
+                self.out_location(&mut loc);
+                if let Ok(v) = serde_json::to_value(loc) {
+                    *arg = v;
+                }
+            } else if let Ok(mut locs) = serde_json::from_value::<Vec<Location>>(arg.clone()) {
+                for l in &mut locs {
+                    self.out_location(l);
+                }
+                if let Ok(v) = serde_json::to_value(locs) {
+                    *arg = v;
+                }
+            } else if let (Some(uri), Ok(pos)) = (
+                owner.as_ref(),
+                serde_json::from_value::<Position>(arg.clone()),
+            ) {
+                if let Ok(v) = serde_json::to_value(self.out_pos(uri, pos)) {
+                    *arg = v;
+                }
+            }
+        }
+    }
+}
+
+// ── Workspace pull diagnostics (REQ-ARCH-17) ──────────────────────────────────
+
+/// Reports per `$/progress` partial-result batch.
+const WORKSPACE_DIAGNOSTIC_BATCH: usize = 100;
+
+/// `$/progress` carrying a partial result (the typed `ProgressParams` only models
+/// work-done progress).
+enum PartialProgress {}
+
+#[derive(Serialize, Deserialize)]
+struct PartialProgressParams {
+    token: NumberOrString,
+    value: WorkspaceDiagnosticReportPartialResult,
+}
+
+impl Notification for PartialProgress {
+    type Params = PartialProgressParams;
+    const METHOD: &'static str = "$/progress";
+}
+
+/// Stable content hash of a resolved diagnostic list; shared by `textDocument/diagnostic` and
+/// `workspace/diagnostic` so ids are interchangeable. Independent of the pass-2 generation.
+fn diagnostics_result_id(diags: &[Diagnostic]) -> String {
+    let mut h = DefaultHasher::new();
+    // Serializing a `Diagnostic` cannot fail.
+    serde_json::to_string(diags)
+        .unwrap_or_default()
+        .hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+fn diagnostics_result_id_of(state: &WorkspaceState, uri: &Uri) -> String {
+    match state.diagnostics.get(uri) {
+        Some(d) => diagnostics_result_id(&d),
+        None => diagnostics_result_id(&[]),
+    }
+}
+
+/// Every indexed URI inside a workspace folder, plus every open buffer, in URI order.
+fn workspace_diagnostic_files(state: &WorkspaceState, roots: &[Uri]) -> Vec<Uri> {
+    let mut all = indexed_uris(state);
+    all.extend(state.file_facts.iter().map(|e| e.key().clone()));
+    let mut files: Vec<Uri> = all
+        .into_iter()
+        .filter(|u| state.open_uris.contains_key(u) || in_scan_scope(roots, u))
+        .collect();
+    files.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    files
+}
+
+/// One report per indexed file: `unchanged` when the client's `previous` id is current,
+/// otherwise full; then one empty full report for each previously known URI that is gone.
+fn workspace_diagnostic_reports(
+    state: &WorkspaceState,
+    roots: &[Uri],
+    enc: &PositionEncodingKind,
+    previous: &HashMap<Uri, String>,
+) -> Vec<WorkspaceDocumentDiagnosticReport> {
+    let conv = Conv { state, enc };
+    let files = workspace_diagnostic_files(state, roots);
+    let cleared_id = diagnostics_result_id(&[]);
+    let mut out = Vec::with_capacity(files.len());
+    for uri in &files {
+        let (result_id, mut items) = match state.diagnostics.get(uri) {
+            Some(d) => {
+                let id = diagnostics_result_id(&d);
+                if previous.get(uri) == Some(&id) {
+                    out.push(unchanged_report(uri, id));
+                    continue;
+                }
+                (id, d.clone())
+            }
+            None => {
+                if previous.get(uri) == Some(&cleared_id) {
+                    out.push(unchanged_report(uri, cleared_id.clone()));
+                    continue;
+                }
+                (cleared_id.clone(), Vec::new())
+            }
+        };
+        conv.out_diagnostics(uri, &mut items);
+        out.push(full_report(uri, result_id, items));
+    }
+    // Deleted files: clear once. A client already holding the empty id has nothing to clear.
+    let current: HashSet<&Uri> = files.iter().collect();
+    let mut gone: Vec<(&Uri, &String)> = previous
+        .iter()
+        .filter(|(u, v)| !current.contains(u) && **v != cleared_id)
+        .collect();
+    gone.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    for (uri, _) in gone {
+        out.push(full_report(uri, cleared_id.clone(), Vec::new()));
+    }
+    out
+}
+
+fn full_report(
+    uri: &Uri,
+    result_id: String,
+    items: Vec<Diagnostic>,
+) -> WorkspaceDocumentDiagnosticReport {
+    WorkspaceDocumentDiagnosticReport::Full(WorkspaceFullDocumentDiagnosticReport {
+        uri: uri.clone(),
+        version: None,
+        full_document_diagnostic_report: FullDocumentDiagnosticReport {
+            result_id: Some(result_id),
+            items,
+        },
+    })
+}
+
+fn unchanged_report(uri: &Uri, result_id: String) -> WorkspaceDocumentDiagnosticReport {
+    WorkspaceDocumentDiagnosticReport::Unchanged(WorkspaceUnchangedDocumentDiagnosticReport {
+        uri: uri.clone(),
+        version: None,
+        unchanged_document_diagnostic_report: UnchangedDocumentDiagnosticReport { result_id },
+    })
+}
+
+// ── Schema command arguments (REQ-SCHEMA-03/10) ──────────────────────────────
+
+#[derive(Debug, PartialEq, Eq)]
+enum SchemaRequest {
+    Full {
+        format: String,
+    },
+    Scoped {
+        model: String,
+        hops: usize,
+        format: String,
+    },
+}
+
+fn schema_format(v: &str) -> std::result::Result<String, String> {
+    match v {
+        "mermaid" | "graphviz" | "ascii" => Ok(v.to_string()),
+        other => Err(format!(
+            "unknown schema format `{other}` (expected mermaid, graphviz or ascii)"
+        )),
+    }
+}
+
+/// First `showSchema` argument: absent → full mermaid; a format string; or
+/// `{ model?, hops?, format? }` (no `model` → full schema in `format`).
+fn parse_schema_args(args: &[serde_json::Value]) -> std::result::Result<SchemaRequest, String> {
+    use serde_json::Value;
+    let full = |format: String| SchemaRequest::Full { format };
+    match args.first() {
+        None | Some(Value::Null) => Ok(full("mermaid".to_string())),
+        Some(Value::String(s)) => Ok(full(schema_format(s)?)),
+        Some(Value::Object(o)) => {
+            let format = match o.get("format") {
+                None | Some(Value::Null) => "mermaid".to_string(),
+                Some(Value::String(s)) => schema_format(s)?,
+                Some(_) => return Err("`format` must be a string".to_string()),
+            };
+            let hops = match o.get("hops") {
+                None | Some(Value::Null) => 1,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "`hops` must be a non-negative integer".to_string())?,
+            };
+            match o.get("model") {
+                None | Some(Value::Null) => Ok(full(format)),
+                Some(Value::String(m)) => Ok(SchemaRequest::Scoped {
+                    model: m.clone(),
+                    hops,
+                    format,
+                }),
+                Some(_) => Err("`model` must be a string".to_string()),
+            }
+        }
+        Some(_) => Err("argument must be a format string or an options object".to_string()),
+    }
+}
+
 /// True when `uri` is a `.py` file the startup scan would visit: inside one of `roots`
 /// and not below a hidden/cache directory.
 fn in_scan_scope(roots: &[Uri], uri: &Uri) -> bool {
@@ -234,6 +463,7 @@ struct Env {
     debounce_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     inlay_refresh: bool,
     diag_refresh: bool,
+    code_lens_refresh: bool,
     encoding: PositionEncodingKind,
     /// Workspace roots, for per-path config overrides in Pass 2.
     roots: Arc<Mutex<Vec<Uri>>>,
@@ -248,6 +478,13 @@ impl Env {
     async fn pass1(&self, uri: Uri, source: String) {
         run_pass1(uri.clone(), source, &self.state, &self.client).await;
         self.state.release_tree_if_closed(&uri);
+    }
+
+    /// `workspace/codeLens/refresh` after a relink, so lens counts re-resolve (REQ-ARCH-13).
+    async fn refresh_code_lenses(&self) {
+        if self.code_lens_refresh {
+            let _ = self.client.code_lens_refresh().await;
+        }
     }
 
     /// Bump the generation counter and schedule a debounced Pass 2 (~300 ms). Any
@@ -281,6 +518,7 @@ impl Env {
                 },
             )
             .await;
+            env.refresh_code_lenses().await;
         });
         let old = guard.replace(handle);
         drop(guard);
@@ -305,6 +543,8 @@ pub struct Backend {
     supports_inlay_hint_refresh: Arc<AtomicBool>,
     /// True when the client advertised `workspace.diagnostics.refreshSupport`.
     supports_diagnostic_refresh: Arc<AtomicBool>,
+    /// True when the client advertised `workspace.codeLens.refreshSupport`.
+    supports_code_lens_refresh: Arc<AtomicBool>,
     /// True when the client advertised `workspace.didChangeWatchedFiles.dynamicRegistration`.
     supports_dynamic_registration: Arc<AtomicBool>,
     /// True when the client advertised `window.workDoneProgress`.
@@ -327,6 +567,7 @@ impl Backend {
             debounce_handle: Arc::new(Mutex::new(None)),
             supports_inlay_hint_refresh: Arc::new(AtomicBool::new(false)),
             supports_diagnostic_refresh: Arc::new(AtomicBool::new(false)),
+            supports_code_lens_refresh: Arc::new(AtomicBool::new(false)),
             supports_dynamic_registration: Arc::new(AtomicBool::new(false)),
             supports_progress: Arc::new(AtomicBool::new(false)),
             native_watch: Arc::new(Mutex::new(None)),
@@ -351,6 +592,7 @@ impl Backend {
             debounce_handle: Arc::clone(&self.debounce_handle),
             inlay_refresh: self.supports_inlay_hint_refresh.load(Ordering::Relaxed),
             diag_refresh: self.supports_diagnostic_refresh.load(Ordering::Relaxed),
+            code_lens_refresh: self.supports_code_lens_refresh.load(Ordering::Relaxed),
             encoding: self.encoding(),
             roots: Arc::clone(&self.roots),
             uri_locks: Arc::clone(&self.uri_locks),
@@ -457,6 +699,17 @@ impl LanguageServer for Backend {
         self.supports_diagnostic_refresh
             .store(diag_refresh, Ordering::Relaxed);
 
+        self.supports_code_lens_refresh.store(
+            params
+                .capabilities
+                .workspace
+                .as_ref()
+                .and_then(|w| w.code_lens.as_ref())
+                .and_then(|c| c.refresh_support)
+                .unwrap_or(false),
+            Ordering::Relaxed,
+        );
+
         // Record whether the client supports dynamic file-watcher registration.
         let dyn_reg = params
             .capabilities
@@ -521,7 +774,7 @@ impl LanguageServer for Backend {
                     DiagnosticOptions {
                         identifier: Some("sqlalchemy-lsp".to_string()),
                         inter_file_dependencies: true,
-                        workspace_diagnostics: false,
+                        workspace_diagnostics: true,
                         work_done_progress_options: Default::default(),
                     },
                 )),
@@ -566,8 +819,18 @@ impl LanguageServer for Backend {
                 hover_provider: Some(tower_lsp_server::ls_types::HoverProviderCapability::Simple(
                     true,
                 )),
+                code_lens_provider: Some(CodeLensOptions {
+                    resolve_provider: Some(true),
+                }),
+                document_link_provider: Some(DocumentLinkOptions {
+                    resolve_provider: Some(false),
+                    work_done_progress_options: Default::default(),
+                }),
                 execute_command_provider: Some(ExecuteCommandOptions {
-                    commands: vec!["sqlalchemy.showSchema".to_string()],
+                    commands: vec![
+                        "sqlalchemy.showSchema".to_string(),
+                        "sqlalchemy.showMigrationGraph".to_string(),
+                    ],
                     work_done_progress_options: Default::default(),
                 }),
                 ..ServerCapabilities::default()
@@ -829,6 +1092,17 @@ impl LanguageServer for Backend {
         params: DocumentDiagnosticParams,
     ) -> Result<DocumentDiagnosticReportResult> {
         let uri = params.text_document.uri;
+        let result_id = diagnostics_result_id_of(&self.state, &uri);
+        if params.previous_result_id.as_deref() == Some(result_id.as_str()) {
+            return Ok(DocumentDiagnosticReportResult::Report(
+                DocumentDiagnosticReport::Unchanged(RelatedUnchangedDocumentDiagnosticReport {
+                    related_documents: None,
+                    unchanged_document_diagnostic_report: UnchangedDocumentDiagnosticReport {
+                        result_id,
+                    },
+                }),
+            ));
+        }
         let mut items = self
             .state
             .diagnostics
@@ -845,11 +1119,49 @@ impl LanguageServer for Backend {
             DocumentDiagnosticReport::Full(RelatedFullDocumentDiagnosticReport {
                 related_documents: None,
                 full_document_diagnostic_report: FullDocumentDiagnosticReport {
-                    result_id: None,
+                    result_id: Some(result_id),
                     items,
                 },
             }),
         ))
+    }
+
+    /// REQ-ARCH-17: one report per indexed file, `unchanged` for known `resultId`s.
+    async fn workspace_diagnostic(
+        &self,
+        params: WorkspaceDiagnosticParams,
+    ) -> Result<WorkspaceDiagnosticReportResult> {
+        let previous: HashMap<Uri, String> = params
+            .previous_result_ids
+            .into_iter()
+            .map(|p| (p.uri, p.value))
+            .collect();
+        let roots = self.roots();
+        let enc = self.encoding();
+        let reports = guarded("workspace_diagnostic", || {
+            workspace_diagnostic_reports(&self.state, &roots, &enc, &previous)
+        })
+        .unwrap_or_default();
+        match params.partial_result_params.partial_result_token {
+            Some(token) => {
+                for batch in reports.chunks(WORKSPACE_DIAGNOSTIC_BATCH) {
+                    self.client
+                        .send_notification::<PartialProgress>(PartialProgressParams {
+                            token: token.clone(),
+                            value: WorkspaceDiagnosticReportPartialResult {
+                                items: batch.to_vec(),
+                            },
+                        })
+                        .await;
+                }
+                Ok(WorkspaceDiagnosticReportResult::Report(
+                    WorkspaceDiagnosticReport { items: Vec::new() },
+                ))
+            }
+            None => Ok(WorkspaceDiagnosticReportResult::Report(
+                WorkspaceDiagnosticReport { items: reports },
+            )),
+        }
     }
 
     // ── Completions ───────────────────────────────────────────────────────────
@@ -1084,24 +1396,92 @@ impl LanguageServer for Backend {
         Ok(Some(hints))
     }
 
+    // ── Code lens ─────────────────────────────────────────────────────────────
+
+    async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
+        let uri = params.text_document.uri;
+        let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
+        let mut lenses =
+            guarded("code_lens", || code_lens::code_lenses(&uri, &self.state)).unwrap_or_default();
+        for l in &mut lenses {
+            conv.out_lens(&uri, l);
+        }
+        Ok(Some(lenses))
+    }
+
+    async fn code_lens_resolve(&self, lens: CodeLens) -> Result<CodeLens> {
+        // The incoming range is already in the client's encoding and is kept as is; only the
+        // command arguments the resolver fills in are byte-column positions.
+        let original = lens.clone();
+        let Some(mut resolved) = guarded("code_lens_resolve", || {
+            code_lens::resolve_code_lens(lens, &self.state)
+        }) else {
+            return Ok(original);
+        };
+        resolved.range = original.range;
+        let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
+        if let Some(args) = resolved.command.as_mut().and_then(|c| c.arguments.as_mut()) {
+            conv.out_command_args(args);
+        }
+        Ok(resolved)
+    }
+
+    // ── Document links ────────────────────────────────────────────────────────
+
+    async fn document_link(&self, params: DocumentLinkParams) -> Result<Option<Vec<DocumentLink>>> {
+        let uri = params.text_document.uri;
+        let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
+        let mut links = guarded("document_link", || {
+            document_link::document_links(&uri, &self.state)
+        })
+        .unwrap_or_default();
+        for l in &mut links {
+            l.range = conv.out_range(&uri, l.range);
+        }
+        Ok(Some(links))
+    }
+
     // ── Execute command ───────────────────────────────────────────────────────
 
     async fn execute_command(
         &self,
         params: ExecuteCommandParams,
     ) -> tower_lsp_server::jsonrpc::Result<Option<tower_lsp_server::ls_types::LSPAny>> {
-        if params.command != "sqlalchemy.showSchema" {
-            return Ok(None);
-        }
-        let format = params
-            .arguments
-            .first()
-            .and_then(|v| v.as_str())
-            .unwrap_or("mermaid");
-        Ok(guarded("execute_command", || {
-            schema::render_schema(&self.state, format)
-        })
-        .map(serde_json::Value::String))
+        let rendered = match params.command.as_str() {
+            "sqlalchemy.showSchema" => {
+                let request =
+                    parse_schema_args(&params.arguments).map_err(RpcError::invalid_params)?;
+                guarded("execute_command", || match request {
+                    SchemaRequest::Full { format } => {
+                        Ok(schema::render_schema(&self.state, &format))
+                    }
+                    SchemaRequest::Scoped {
+                        model,
+                        hops,
+                        format,
+                    } => schema::render_schema_scoped(&self.state, &format, &model, hops),
+                })
+                .transpose()
+                .map_err(RpcError::invalid_params)?
+            }
+            "sqlalchemy.showMigrationGraph" => guarded("execute_command", || {
+                schema::render_migration_graph(&self.state)
+            }),
+            _ => return Ok(None),
+        };
+        Ok(rendered.map(serde_json::Value::String))
     }
 
     // ── Workspace symbols ─────────────────────────────────────────────────────
@@ -1706,6 +2086,7 @@ async fn scan_workspace(env: Env, roots: Vec<Uri>, load_cfg: bool) {
         },
     )
     .await;
+    env.refresh_code_lenses().await;
     if let Some(p) = progress {
         p.end(format!("Indexed {indexed} files")).await;
     }
@@ -1765,6 +2146,149 @@ mod tests {
             *state.file_sources.get(&u).expect("stored"),
             format!("t{alphabet}")
         );
+    }
+
+    fn diag(msg: &str) -> Diagnostic {
+        Diagnostic {
+            message: msg.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn ws_state() -> (WorkspaceState, Vec<Uri>, Uri) {
+        let state = WorkspaceState::new();
+        let a = uri("file:///ws/a.py");
+        state.diagnostics.insert(a.clone(), vec![diag("one")]);
+        (state, vec![uri("file:///ws")], a)
+    }
+
+    fn id_of(r: &WorkspaceDocumentDiagnosticReport) -> String {
+        match r {
+            WorkspaceDocumentDiagnosticReport::Full(f) => f
+                .full_document_diagnostic_report
+                .result_id
+                .clone()
+                .expect("full reports carry an id"),
+            WorkspaceDocumentDiagnosticReport::Unchanged(u) => {
+                u.unchanged_document_diagnostic_report.result_id.clone()
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_pull_full_then_unchanged_then_full_after_change() {
+        let (state, roots, a) = ws_state();
+        let enc = PositionEncodingKind::UTF8;
+        let first = workspace_diagnostic_reports(&state, &roots, &enc, &HashMap::new());
+        assert_eq!(first.len(), 1);
+        let WorkspaceDocumentDiagnosticReport::Full(full) = &first[0] else {
+            panic!("first pull must be a full report");
+        };
+        assert_eq!(full.uri, a);
+        assert_eq!(full.version, None);
+        assert_eq!(full.full_document_diagnostic_report.items.len(), 1);
+
+        let prev: HashMap<Uri, String> = [(a.clone(), id_of(&first[0]))].into();
+        let second = workspace_diagnostic_reports(&state, &roots, &enc, &prev);
+        assert_eq!(second.len(), 1);
+        assert!(matches!(
+            &second[0],
+            WorkspaceDocumentDiagnosticReport::Unchanged(u) if u.uri == a
+        ));
+        assert_eq!(id_of(&second[0]), id_of(&first[0]));
+
+        state.diagnostics.insert(a.clone(), vec![diag("two")]);
+        let third = workspace_diagnostic_reports(&state, &roots, &enc, &prev);
+        let WorkspaceDocumentDiagnosticReport::Full(f) = &third[0] else {
+            panic!("changed findings must produce a full report");
+        };
+        assert_eq!(f.full_document_diagnostic_report.items[0].message, "two");
+        assert_ne!(id_of(&third[0]), id_of(&first[0]));
+    }
+
+    #[test]
+    fn workspace_pull_clears_deleted_files_once() {
+        let (state, roots, _) = ws_state();
+        let enc = PositionEncodingKind::UTF8;
+        let gone = uri("file:///ws/gone.py");
+        let prev: HashMap<Uri, String> =
+            [(gone.clone(), diagnostics_result_id(&[diag("stale")]))].into();
+        let reports = workspace_diagnostic_reports(&state, &roots, &enc, &prev);
+        assert_eq!(reports.len(), 2);
+        let WorkspaceDocumentDiagnosticReport::Full(f) = &reports[1] else {
+            panic!("deleted file gets a full report");
+        };
+        assert_eq!(f.uri, gone);
+        assert!(f.full_document_diagnostic_report.items.is_empty());
+
+        // Once the client holds the cleared id it is not told again.
+        let prev: HashMap<Uri, String> = [(gone, id_of(&reports[1]))].into();
+        let again = workspace_diagnostic_reports(&state, &roots, &enc, &prev);
+        assert_eq!(again.len(), 1);
+    }
+
+    #[test]
+    fn workspace_pull_skips_files_outside_roots_unless_open() {
+        let (state, roots, _) = ws_state();
+        let enc = PositionEncodingKind::UTF8;
+        let outside = uri("file:///elsewhere/b.py");
+        state.diagnostics.insert(outside.clone(), vec![diag("x")]);
+        let n = workspace_diagnostic_reports(&state, &roots, &enc, &HashMap::new()).len();
+        assert_eq!(n, 1);
+        state.open_uris.insert(outside, ());
+        let n = workspace_diagnostic_reports(&state, &roots, &enc, &HashMap::new()).len();
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn show_schema_args_string_and_object_forms() {
+        use serde_json::json;
+        let full = |f: &str| SchemaRequest::Full {
+            format: f.to_string(),
+        };
+        assert_eq!(parse_schema_args(&[]), Ok(full("mermaid")));
+        assert_eq!(parse_schema_args(&[json!("ascii")]), Ok(full("ascii")));
+        assert_eq!(
+            parse_schema_args(&[json!({"model": "User", "hops": 2, "format": "graphviz"})]),
+            Ok(SchemaRequest::Scoped {
+                model: "User".to_string(),
+                hops: 2,
+                format: "graphviz".to_string()
+            })
+        );
+        assert_eq!(
+            parse_schema_args(&[json!({"model": "User"})]),
+            Ok(SchemaRequest::Scoped {
+                model: "User".to_string(),
+                hops: 1,
+                format: "mermaid".to_string()
+            })
+        );
+        assert_eq!(
+            parse_schema_args(&[json!({"model": "User", "hops": 0})]),
+            Ok(SchemaRequest::Scoped {
+                model: "User".to_string(),
+                hops: 0,
+                format: "mermaid".to_string()
+            })
+        );
+        // No model → the full schema.
+        assert_eq!(
+            parse_schema_args(&[json!({"format": "ascii"})]),
+            Ok(full("ascii"))
+        );
+    }
+
+    #[test]
+    fn show_schema_args_reject_invalid_values() {
+        use serde_json::json;
+        assert!(parse_schema_args(&[json!("svg")]).is_err());
+        assert!(parse_schema_args(&[json!({"model": "U", "format": "svg"})]).is_err());
+        assert!(parse_schema_args(&[json!({"model": "U", "hops": -1})]).is_err());
+        assert!(parse_schema_args(&[json!({"model": "U", "hops": 1.5})]).is_err());
+        assert!(parse_schema_args(&[json!({"model": "U", "hops": "2"})]).is_err());
+        assert!(parse_schema_args(&[json!({"model": 7})]).is_err());
+        assert!(parse_schema_args(&[json!(3)]).is_err());
     }
 
     #[test]

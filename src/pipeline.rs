@@ -16,7 +16,7 @@ use tower_lsp_server::{
 use crate::{
     alembic::{MigrationFile, extractor::extract_migration},
     config::{Config, apply_noqa_with_config, filter_diagnostics},
-    features::{alembic_diag, f01, f02},
+    features::{alembic_diag, f01, f02, model_migration},
     model::types::{FileFacts, Mixin, Model},
     parsing::{
         extractor::{AliasDef, extract_annotated_aliases, extract_classes},
@@ -366,6 +366,9 @@ fn compute_raw_diagnostics(
 ) -> Option<HashMap<Uri, Vec<Diagnostic>>> {
     state.link_inheritance();
     let f01_index = f01::Pass2Index::build(state);
+    // F20: the migration ledger is built once from the settled index and shared by every model
+    // file; `check` and the LSP both get its (default-off) findings from here.
+    let migration_ledger = model_migration::Ledger::build(state);
     let mut all: HashMap<Uri, Vec<Diagnostic>> = HashMap::new();
     let model_uris: Vec<Uri> = state.file_models.iter().map(|e| e.key().clone()).collect();
     for uri in model_uris {
@@ -380,6 +383,11 @@ fn compute_raw_diagnostics(
             Some(models) => {
                 let mut d = f01::check_file(&models, &f01_index);
                 d.extend(f02::check_file(&uri, &models, state, target_dialect));
+                d.extend(model_migration::check_file_with(
+                    &uri,
+                    state,
+                    &migration_ledger,
+                ));
                 d
             }
             None => vec![],

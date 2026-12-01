@@ -1,17 +1,6 @@
-#![allow(dead_code)]
-
 use std::{collections::HashMap, fmt};
 
 use tower_lsp_server::ls_types::Uri;
-
-/// The severity of a diagnostic finding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Severity {
-    Error,
-    Warning,
-    Info,
-    Hint,
-}
 
 /// Whether an automatic fix exists and how trustworthy it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -20,20 +9,6 @@ pub enum FixKind {
     Unsafe,
     #[default]
     None,
-}
-
-/// Metadata flags a renderer or tooling reads alongside severity.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DiagnosticTags {
-    pub fixable: bool,
-    pub deprecated: bool,
-    pub unnecessary: bool,
-}
-
-impl DiagnosticTags {
-    pub fn is_empty(self) -> bool {
-        !self.fixable && !self.deprecated && !self.unnecessary
-    }
 }
 
 /// A half-open source span, zero-based, end columns exclusive.
@@ -225,6 +200,7 @@ impl Default for ColumnArgs {
 pub struct ForeignKeyRef {
     pub table: String,
     pub column: String,
+    #[allow(dead_code)] // extracted for hover/definition consumers; not read in non-test code yet
     pub raw_text: String,
     pub range: Range,
 }
@@ -283,11 +259,14 @@ pub struct Relationship {
 /// identifier chains its text mentions. Whether a chain's head is a model is decided at request time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StringKwarg {
+    #[allow(dead_code)] // reserved for F21 consumers (string kwarg rendering); not read yet
     pub kwarg: String,
     /// Decoded string content (no quotes).
     pub text: String,
     /// Range of the content, between the quotes.
+    #[allow(dead_code)] // reserved for F21 consumers (string kwarg rendering); not read yet
     pub content_range: Range,
+    #[allow(dead_code)] // reserved for F21 consumers (string kwarg rendering); not read yet
     pub mentions: Vec<Mention>,
 }
 
@@ -298,6 +277,7 @@ pub struct Mention {
     pub model: String,
     pub model_range: Range,
     pub attr: Option<String>,
+    #[allow(dead_code)] // reserved for F21 consumers (string kwarg rendering); not read yet
     pub attr_range: Option<Range>,
 }
 

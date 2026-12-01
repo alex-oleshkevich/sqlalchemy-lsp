@@ -15,24 +15,58 @@ fn in_range(range: &Range, line: u32) -> bool {
     line >= range.start.line && line <= range.end.line
 }
 
+fn hint(position: Position, label: String, tooltip: String) -> InlayHint {
+    InlayHint {
+        position,
+        label: InlayHintLabel::String(label),
+        kind: Some(InlayHintKind::TYPE),
+        tooltip: Some(InlayHintTooltip::String(tooltip)),
+        padding_left: Some(true),
+        padding_right: None,
+        text_edits: None,
+        data: None,
+    }
+}
+
 pub fn provide_inlay_hints(uri: &Uri, range: &Range, state: &WorkspaceState) -> Vec<InlayHint> {
     let mut hints = Vec::new();
 
+    migration_table_hints(uri, range, state, &mut hints);
+
     let file_models = match state.file_models.get(uri) {
         Some(m) => m.clone(),
-        None => return hints,
+        None => {
+            hints.sort_by_key(|h| (h.position.line, h.position.character));
+            return hints;
+        }
     };
 
     for model in file_models.iter() {
-        // FK column hints
         for col in model.columns.values() {
+            if !in_range(range, col.full_range.start_line) {
+                continue;
+            }
+            let end = lsp_pos(col.full_range.end_line, col.full_range.end_col);
+
+            // Database column name hint (REQ-HINT-06); pushed before the FK hint so it comes
+            // first at the shared position.
+            if col.db_name() != col.name {
+                hints.push(hint(
+                    end,
+                    format!("→ db: {}", col.db_name()),
+                    format!(
+                        "Database column `{}` (attribute `{}`)",
+                        col.db_name(),
+                        col.name
+                    ),
+                ));
+            }
+
+            // FK column hints
             let fk = match &col.foreign_key {
                 Some(fk) => fk.clone(),
                 None => continue,
             };
-            if !in_range(range, col.full_range.start_line) {
-                continue;
-            }
             // Resolve the FK target (table string or `Model.col` attribute form); a hint
             // is shown only when the target column exists.
             let (target_model, target_col) = match state.resolve_fk_target(&fk) {
@@ -41,16 +75,7 @@ pub fn provide_inlay_hints(uri: &Uri, range: &Range, state: &WorkspaceState) -> 
             };
             let label = format!("→ {}.{}", target_model, target_col);
             let tooltip = format!("Foreign key to {}.{}", target_model, target_col);
-            hints.push(InlayHint {
-                position: lsp_pos(col.full_range.end_line, col.full_range.end_col),
-                label: InlayHintLabel::String(label),
-                kind: Some(InlayHintKind::TYPE),
-                tooltip: Some(InlayHintTooltip::String(tooltip)),
-                padding_left: Some(true),
-                padding_right: None,
-                text_edits: None,
-                data: None,
-            });
+            hints.push(hint(end, label, tooltip));
         }
 
         // Relationship hints
@@ -88,6 +113,44 @@ pub fn provide_inlay_hints(uri: &Uri, range: &Range, state: &WorkspaceState) -> 
 
     hints.sort_by_key(|h| (h.position.line, h.position.character));
     hints
+}
+
+/// `→ Model` right after the table string of each `op.*` call that resolves to a model
+/// (REQ-HINT-07). Only migration files carry op calls, so other files yield nothing.
+fn migration_table_hints(
+    uri: &Uri,
+    range: &Range,
+    state: &WorkspaceState,
+    hints: &mut Vec<InlayHint>,
+) {
+    let Some(mf) = state.migration_files.get(uri) else {
+        return;
+    };
+    // `batch_op.*` calls repeat their `batch_alter_table` reference; hint each string once.
+    let mut seen: Vec<(u32, u32)> = Vec::new();
+    for op in &mf.op_calls {
+        let Some(tref) = &op.table_name else { continue };
+        let r = tref.range;
+        if !in_range(range, r.start_line) || seen.contains(&(r.end_line, r.end_col)) {
+            continue;
+        }
+        let Some((model_uri, model)) = state.model_for_table(&tref.name) else {
+            continue;
+        };
+        seen.push((r.end_line, r.end_col));
+        let file = model_uri
+            .path()
+            .as_str()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        hints.push(hint(
+            // `range` covers the string content; the closing quote is one byte further.
+            lsp_pos(r.end_line, r.end_col + 1),
+            format!("→ {}", model.name),
+            format!("Table `{}` → model `{}` ({file})", tref.name, model.name),
+        ));
+    }
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────────────
@@ -529,5 +592,204 @@ mod fk_target_tests {
             InlayHintLabel::String(s) => assert_eq!(s, "→ User.id"),
             _ => panic!("expected string label"),
         }
+    }
+}
+
+#[cfg(test)]
+mod db_and_migration_hint_tests {
+    use super::*;
+    use crate::alembic::{DownRevision, MigrationFile, OpCall, TableRef};
+    use crate::model::types::{Column, ColumnArgs, MappedType, Model, Range as MRange};
+    use std::collections::HashMap;
+
+    fn rng(sl: u32, sc: u32, el: u32, ec: u32) -> MRange {
+        MRange {
+            start_line: sl,
+            start_col: sc,
+            end_line: el,
+            end_col: ec,
+        }
+    }
+
+    fn label(h: &InlayHint) -> &str {
+        match &h.label {
+            InlayHintLabel::String(s) => s,
+            _ => panic!("expected string label"),
+        }
+    }
+
+    fn all_lines() -> Range {
+        Range {
+            start: lsp_pos(0, 0),
+            end: lsp_pos(100, 0),
+        }
+    }
+
+    fn model(name: &str, table: &str, cols: Vec<Column>) -> Model {
+        Model {
+            name: name.to_string(),
+            table_name: Some(table.to_string()),
+            bases: vec![],
+            inherited: Default::default(),
+            columns: cols.into_iter().map(|c| (c.name.clone(), c)).collect(),
+            relationships: HashMap::new(),
+            table_args: vec![],
+            duplicate_columns: vec![],
+            docstring: None,
+            name_range: rng(0, 6, 0, 10),
+            full_range: rng(0, 0, 10, 0),
+            schema: None,
+            declarative_root: None,
+            has_repr: false,
+            methods: Vec::new(),
+            association_proxies: Vec::new(),
+        }
+    }
+
+    fn col(name: &str, key: Option<&str>, line: u32) -> Column {
+        let r = rng(line, 4, line, 50);
+        Column {
+            name: name.to_string(),
+            key: key.map(str::to_string),
+            mapped_type: MappedType::Int,
+            args: ColumnArgs::default(),
+            foreign_key: None,
+            doc: None,
+            name_range: r,
+            full_range: r,
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn req_hint_06_db_name_hint() {
+        let state = WorkspaceState::new();
+        let u: Uri = "file:///user.py".parse().unwrap();
+        state.update_file(
+            &u,
+            vec![model(
+                "User",
+                "users",
+                vec![col("full_name_attr", Some("full_name"), 3)],
+            )],
+        );
+        let hints = provide_inlay_hints(&u, &all_lines(), &state);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(label(&hints[0]), "→ db: full_name");
+        assert_eq!(
+            (hints[0].position.line, hints[0].position.character),
+            (3, 50)
+        );
+        match &hints[0].tooltip {
+            Some(InlayHintTooltip::String(t)) => {
+                assert_eq!(
+                    t,
+                    "Database column `full_name` (attribute `full_name_attr`)"
+                )
+            }
+            other => panic!("unexpected tooltip {other:?}"),
+        }
+        // Outside the requested range: no hint.
+        let narrow = Range {
+            start: lsp_pos(0, 0),
+            end: lsp_pos(2, 0),
+        };
+        assert!(provide_inlay_hints(&u, &narrow, &state).is_empty());
+    }
+
+    #[test]
+    fn req_hint_06_no_hint_equal_or_dynamic() {
+        let state = WorkspaceState::new();
+        let u: Uri = "file:///user.py".parse().unwrap();
+        // No explicit name (key None) and an explicit name equal to the attribute.
+        state.update_file(
+            &u,
+            vec![model(
+                "User",
+                "users",
+                vec![col("a", None, 1), col("b", Some("b"), 2)],
+            )],
+        );
+        assert!(provide_inlay_hints(&u, &all_lines(), &state).is_empty());
+    }
+
+    fn migration(table_calls: &[(&str, MRange)]) -> MigrationFile {
+        MigrationFile {
+            revision: Some("0001".to_string()),
+            down_revision: DownRevision::None,
+            message: None,
+            revision_range: None,
+            down_revision_range: None,
+            branch_labels: Vec::new(),
+            depends_on: Vec::new(),
+            op_calls: table_calls
+                .iter()
+                .map(|(t, r)| OpCall {
+                    operation: "add_column".to_string(),
+                    full_range: *r,
+                    table_name: Some(TableRef {
+                        name: (*t).to_string(),
+                        range: *r,
+                    }),
+                    column_name: None,
+                    null_constraint_name_range: None,
+                    columns: vec![],
+                    opaque_columns: false,
+                    new_column_name: None,
+                })
+                .collect(),
+            down_revision_refs: vec![],
+            depends_on_refs: vec![],
+        }
+    }
+
+    #[test]
+    fn req_hint_07_op_table_model_hint() {
+        let state = WorkspaceState::new();
+        state.update_file(
+            &"file:///models/post.py".parse().unwrap(),
+            vec![model("Post", "posts", vec![])],
+        );
+        let mu: Uri = "file:///versions/0001.py".parse().unwrap();
+        // Content range of `"posts"` at columns 15..20; the closing quote is at col 20.
+        state.update_migration(&mu, migration(&[("posts", rng(5, 15, 5, 20))]));
+        let hints = provide_inlay_hints(&mu, &all_lines(), &state);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(label(&hints[0]), "→ Post");
+        assert_eq!(
+            (hints[0].position.line, hints[0].position.character),
+            (5, 21)
+        );
+        match &hints[0].tooltip {
+            Some(InlayHintTooltip::String(t)) => {
+                assert_eq!(t, "Table `posts` → model `Post` (post.py)")
+            }
+            other => panic!("unexpected tooltip {other:?}"),
+        }
+        // Range filtering.
+        let narrow = Range {
+            start: lsp_pos(0, 0),
+            end: lsp_pos(4, 0),
+        };
+        assert!(provide_inlay_hints(&mu, &narrow, &state).is_empty());
+    }
+
+    #[test]
+    fn req_hint_07_unresolved_and_non_migration() {
+        let state = WorkspaceState::new();
+        state.update_file(
+            &"file:///models/post.py".parse().unwrap(),
+            vec![model("Post", "posts", vec![])],
+        );
+        let mu: Uri = "file:///versions/0001.py".parse().unwrap();
+        state.update_migration(&mu, migration(&[("postz", rng(5, 15, 5, 20))]));
+        assert!(provide_inlay_hints(&mu, &all_lines(), &state).is_empty());
+
+        // A file that is not a migration never gets op hints.
+        let other: Uri = "file:///scripts/tool.py".parse().unwrap();
+        assert!(provide_inlay_hints(&other, &all_lines(), &state).is_empty());
     }
 }
