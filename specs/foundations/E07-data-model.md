@@ -64,6 +64,7 @@ pub struct Model {
     pub bases: Vec<String>,                    // superclass names, as written
     pub columns: HashMap<String, Column>,      // keyed by Python attribute
     pub relationships: HashMap<String, Relationship>,
+    pub inherited: Attributes,                  // from bases in other files, set in pass 2
     pub table_args: Vec<TableArg>,             // from __table_args__
     pub duplicate_columns: Vec<(String, Range)>,
     pub docstring: Option<String>,
@@ -73,6 +74,8 @@ pub struct Model {
 ```
 
 `table_name` is an `Option` because a model may inherit a base without declaring `__tablename__` — a fact a diagnostic reads to fire `SQLA-W101` (missing-tablename). `duplicate_columns` carries the earlier definition's name range so the duplicate-column diagnostic (`SQLA-E103`) can point at the collision; the live entry in `columns` is always the last one seen.
+
+`columns` and `relationships` hold what the class declares plus what it inherits from same-file bases. `inherited` holds the columns and relationships of bases in other files ([E30 §5.9](E30-extraction-and-indexing.md#59-resolving-user-defined-base-classes)); their ranges point into the base's file. Lookups that ask whether a model *has* an attribute use `Model::column`, `Model::relationship` and `Model::all_columns`, which read both.
 
 > **Note:** `bases` stores the names exactly as written in source (`"Base"`, `"DeclarativeBase"`, `"TimestampMixin"`). Resolving which of those is the project's real declarative base — and reading its `MetaData` — is [E30](E30-extraction-and-indexing.md)'s job, not a field on `Model`.
 
@@ -270,6 +273,7 @@ All of the facts above live in one shared struct — the **workspace index** —
 // src/state.rs
 pub struct WorkspaceState {
     pub file_models: DashMap<Uri, FileModels>,      // uri → that file's models
+    pub file_mixins: DashMap<Uri, Vec<Mixin>>,      // uri → its table-less inheritable classes
     pub model_index: DashMap<String, ModelLocation>, // model name → where it lives
     pub table_index: DashMap<String, String>,        // table name → model name
     pub file_sources: DashMap<Uri, String>,          // uri → current source text
@@ -380,6 +384,7 @@ When you hover `Post.author_id`, the hover feature reads the `Column`, sees the 
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.3: added `Model.inherited` (attributes of bases in other files, filled by the pass-2 link step) and `WorkspaceState.file_mixins` (per-file table-less classes those bases come from, kept by `update_mixins` and purged by `remove_file`).
 - **2026-06-18** — v0.2: added a `message` field to `MigrationFile` (REQ-DATA-08) — the revision's human label, taken from the filename slug and/or the module docstring's first line — so a migration can be found by message, feeding the narrowed [F08](../features/F08-symbols.md) Alembic-revision workspace symbols.
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft. Ported the SQLAlchemy facts (`Model`, `Column` + `ColumnArgs` + `ForeignKeyRef`, `Relationship`, `TableArg`, `MappedType`) and the Alembic facts (`MigrationFile`, `OpCall`, `TableRef`, `ColumnRef`, `DownRevision`) from the legacy types, added the `Column.key` alias field for [F04](../features/F04-hover.md), and specified the seven-map `WorkspaceState` index with its atomic-replacement and single-source-of-truth rules.

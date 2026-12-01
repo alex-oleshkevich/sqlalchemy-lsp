@@ -10,9 +10,9 @@ use crate::{
     alembic::{MigrationFile, extractor::extract_migration},
     config::{apply_noqa_to_diagnostics, filter_diagnostics},
     features::{alembic_diag, f01, f02},
-    model::types::{ColumnArgs, Model},
+    model::types::{ColumnArgs, Mixin, Model},
     parsing::{
-        extractor::{extract_annotated_aliases, extract_models},
+        extractor::{extract_annotated_aliases, extract_classes},
         python::{has_alembic_indicators, has_sqlalchemy_indicators},
     },
     state::WorkspaceState,
@@ -21,7 +21,7 @@ use crate::{
 type AliasMap = std::collections::HashMap<String, ColumnArgs>;
 type Pass1Result = Option<(
     tree_sitter::Tree,
-    Vec<Model>,
+    (Vec<Model>, Vec<Mixin>),
     Option<MigrationFile>,
     AliasMap,
 )>;
@@ -73,10 +73,10 @@ pub fn build_workspace_index(root: &Path) -> Arc<WorkspaceState> {
             continue;
         };
 
-        let models = if has_sqlalchemy_indicators(&source) {
-            extract_models(&source, &tree, &state.annotated_alias_index)
+        let (models, mixins) = if has_sqlalchemy_indicators(&source) {
+            extract_classes(&source, &tree, &state.annotated_alias_index)
         } else {
-            vec![]
+            (vec![], vec![])
         };
         let migration = if has_alembic_indicators(&source) {
             extract_migration(&source, &tree)
@@ -87,12 +87,14 @@ pub fn build_workspace_index(root: &Path) -> Arc<WorkspaceState> {
         state.file_sources.insert(uri.clone(), source);
         state.parse_trees.insert(uri.clone(), tree);
         state.update_file(&uri, models);
+        state.update_mixins(&uri, mixins);
         if let Some(mf) = migration {
             state.update_migration(&uri, mf);
         }
     }
 
-    // Cross-file diagnostics (no client.publish_diagnostics needed for CLI)
+    // Cross-file inheritance, then diagnostics (no client.publish_diagnostics needed for CLI)
+    state.link_inheritance();
     let model_uris: Vec<Uri> = state.file_models.iter().map(|e| e.key().clone()).collect();
     for uri in &model_uris {
         // Clone out before check_file re-locks file_models (same shard) — see run_pass2.
@@ -189,10 +191,10 @@ pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, cl
 
         let global_map: dashmap::DashMap<String, ColumnArgs> = merged.into_iter().collect();
 
-        let models = if has_sqlalchemy_indicators(&src) {
-            extract_models(&src, &tree, &global_map)
+        let classes = if has_sqlalchemy_indicators(&src) {
+            extract_classes(&src, &tree, &global_map)
         } else {
-            vec![]
+            (vec![], vec![])
         };
 
         let migration = if has_alembic_indicators(&src) {
@@ -201,12 +203,12 @@ pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, cl
             None
         };
 
-        Some((tree, models, migration, local_aliases))
+        Some((tree, classes, migration, local_aliases))
     })
     .await;
 
     match result {
-        Ok(Some((tree, models, migration, local_aliases))) => {
+        Ok(Some((tree, (models, mixins), migration, local_aliases))) => {
             tracing::debug!(
                 uri = uri.as_str(),
                 models = models.len(),
@@ -219,6 +221,7 @@ pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, cl
             }
             state.parse_trees.insert(uri.clone(), tree);
             state.update_file(&uri, models);
+            state.update_mixins(&uri, mixins);
             if let Some(mf) = migration {
                 state.update_migration(&uri, mf);
             }
@@ -255,8 +258,9 @@ pub async fn run_pass2(
         let guard = state.config.read().await;
         guard.diagnostics.clone()
     };
-
-    // Run F01/F02 diagnostics for every indexed SA model file, filter, store, then publish.
+    // Link cross-file inheritance, then run F01/F02 diagnostics for every indexed SA model
+    // file, filter, store, then publish.
+    state.link_inheritance();
     let model_uris: Vec<Uri> = state.file_models.iter().map(|e| e.key().clone()).collect();
     tracing::info!(
         sa_files = model_uris.len(),

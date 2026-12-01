@@ -197,7 +197,7 @@ fn e103_duplicate_column(model: &Model, out: &mut Vec<Diagnostic>) {
 fn e105_table_arg_column_not_found(model: &Model, out: &mut Vec<Diagnostic>) {
     for table_arg in &model.table_args {
         for (col_name, range) in table_arg.columns.iter().zip(table_arg.column_ranges.iter()) {
-            if !model.columns.contains_key(col_name) {
+            if model.column(col_name).is_none() {
                 out.push(d(
                     "SQLA-E105",
                     DiagnosticSeverity::ERROR,
@@ -283,7 +283,7 @@ fn e302_fk_column_not_found(model: &Model, state: &WorkspaceState, out: &mut Vec
         let Some(target_model) = file_models.iter().find(|m| m.name == target_name) else {
             continue;
         };
-        if !target_model.columns.contains_key(&fk.column) {
+        if target_model.column(&fk.column).is_none() {
             out.push(d(
                 "SQLA-E302",
                 DiagnosticSeverity::ERROR,
@@ -327,7 +327,7 @@ fn w303_fk_type_mismatch(model: &Model, state: &WorkspaceState, out: &mut Vec<Di
         let Some(target_model) = file_models.iter().find(|m| m.name == target_name) else {
             continue;
         };
-        let Some(target_col) = target_model.columns.get(&fk.column) else {
+        let Some(target_col) = target_model.column(&fk.column) else {
             continue;
         };
         if let Some(false) = types_match(&col.mapped_type, &target_col.mapped_type) {
@@ -386,7 +386,7 @@ fn w402_w403_back_populates(model: &Model, state: &WorkspaceState, out: &mut Vec
 
         let range = rel.back_populates_range.unwrap_or(rel.full_range);
 
-        match target_model.relationships.get(bp) {
+        match target_model.relationship(bp) {
             None => {
                 out.push(d(
                     "SQLA-W403",
@@ -494,7 +494,7 @@ fn h406_missing_fk_for_relationship(
             });
 
         // Check if any FK column links to the target model/table
-        let has_fk = model.columns.values().any(|col| {
+        let has_fk = model.all_columns().any(|col| {
             let Some(ref fk) = col.foreign_key else {
                 return false;
             };
@@ -505,10 +505,10 @@ fn h406_missing_fk_for_relationship(
         }
 
         // Naming-convention fallback: {rel_name}_id or {target_lower}_id
-        let naming_present = model.columns.contains_key(&format!("{}_id", rel.name))
+        let naming_present = model.column(&format!("{}_id", rel.name)).is_some()
             || model
-                .columns
-                .contains_key(&format!("{}_id", rel.target_model.to_lowercase()));
+                .column(&format!("{}_id", rel.target_model.to_lowercase()))
+                .is_some();
         if naming_present {
             continue;
         }
@@ -542,7 +542,7 @@ fn target_has_fk_to(state: &WorkspaceState, target_model_name: &str, current: &M
         return false;
     };
     let current_table = current.table_name.as_deref().unwrap_or(&current.name);
-    target.columns.values().any(|col| {
+    target.all_columns().any(|col| {
         col.foreign_key
             .as_ref()
             .is_some_and(|fk| fk.table == current.name || fk.table == current_table)
@@ -766,6 +766,7 @@ mod tests {
             name: name.to_string(),
             table_name: table.map(|s| s.to_string()),
             bases: vec!["Base".to_string()],
+            inherited: Default::default(),
             columns: HashMap::new(),
             relationships: HashMap::new(),
             table_args: vec![],
@@ -1201,7 +1202,7 @@ mod tests {
 
     #[test]
     fn req_diag_clean_blog_zero_findings() {
-        use crate::parsing::extractor::extract_models;
+        use crate::parsing::extractor::extract_classes;
         use std::fs;
 
         let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1226,7 +1227,7 @@ mod tests {
                 .set_language(&tree_sitter_python::LANGUAGE.into())
                 .unwrap();
             let tree = parser.parse(&src, None).unwrap();
-            let models = extract_models(&src, &tree, &dashmap::DashMap::new());
+            let (models, _) = extract_classes(&src, &tree, &dashmap::DashMap::new());
             let uri: Uri = format!("file://{}", path.display()).parse().unwrap();
             state.update_file(&uri, models);
             all_uris.push(uri);

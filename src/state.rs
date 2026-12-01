@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use dashmap::DashMap;
 use tokio::sync::RwLock;
 use tower_lsp_server::ls_types::{Diagnostic, Uri};
@@ -5,13 +7,15 @@ use tree_sitter::Tree;
 
 use crate::alembic::MigrationFile;
 use crate::config::Config;
-use crate::model::types::{ColumnArgs, Model, ModelLocation};
+use crate::model::types::{Attributes, ColumnArgs, Mixin, Model, ModelLocation};
 
 pub type FileModels = Vec<Model>;
 
 /// The workspace index: keyed for one-step lookup by every feature.
 pub struct WorkspaceState {
     pub file_models: DashMap<Uri, FileModels>,
+    /// Per-file table-less classes (mixins, abstract bases) that models elsewhere may inherit.
+    pub file_mixins: DashMap<Uri, Vec<Mixin>>,
     pub model_index: DashMap<String, ModelLocation>,
     pub table_index: DashMap<String, String>,
     pub file_sources: DashMap<Uri, String>,
@@ -35,6 +39,7 @@ impl WorkspaceState {
     pub fn new() -> Self {
         Self {
             file_models: DashMap::new(),
+            file_mixins: DashMap::new(),
             model_index: DashMap::new(),
             table_index: DashMap::new(),
             file_sources: DashMap::new(),
@@ -88,9 +93,59 @@ impl WorkspaceState {
         self.migration_files.insert(uri.clone(), mf);
     }
 
+    /// Replace a file's mixins (classes models in other files may inherit from).
+    pub fn update_mixins(&self, uri: &Uri, mixins: Vec<Mixin>) {
+        if mixins.is_empty() {
+            self.file_mixins.remove(uri);
+        } else {
+            self.file_mixins.insert(uri.clone(), mixins);
+        }
+    }
+
+    /// Fill every model's `inherited` attributes from base classes declared in other files.
+    ///
+    /// Runs in pass 2, once every file is indexed, because a base and its subclasses are
+    /// extracted in any order.
+    pub fn link_inheritance(&self) {
+        let mixins: Vec<(Uri, Mixin)> = self
+            .file_mixins
+            .iter()
+            .flat_map(|e| {
+                let uri = e.key().clone();
+                e.value()
+                    .iter()
+                    .map(|m| (uri.clone(), m.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut by_name: MixinsByName = HashMap::new();
+        for entry in &mixins {
+            by_name.entry(&entry.1.name).or_default().push(entry);
+        }
+        let uris: Vec<Uri> = self.file_models.iter().map(|e| e.key().clone()).collect();
+        for uri in uris {
+            let Some(mut models) = self.file_models.get_mut(&uri) else {
+                continue;
+            };
+            for model in models.iter_mut() {
+                let mut inherited = Attributes::default();
+                inherit(
+                    &by_name,
+                    &model.bases,
+                    &uri,
+                    model,
+                    &mut inherited,
+                    &mut Vec::new(),
+                );
+                model.inherited = inherited;
+            }
+        }
+    }
+
     /// Remove a file's facts from every map and clear its diagnostics entry.
     /// Caller is responsible for publishing an empty diagnostics list to the client.
     pub fn remove_file(&self, uri: &Uri) {
+        self.file_mixins.remove(uri);
         if let Some((_, old_models)) = self.file_models.remove(uri) {
             for model in &old_models {
                 self.model_index.remove(&model.name);
@@ -116,6 +171,54 @@ impl Default for WorkspaceState {
     }
 }
 
+type MixinsByName<'a> = HashMap<&'a str, Vec<&'a (Uri, Mixin)>>;
+
+/// Merge into `into` the attributes of each base named in file `from`, then of its ancestors. A
+/// base resolves to a mixin of that name in the same file, else to the only one in the workspace;
+/// an ambiguous name is not followed. The model's own (and same-file inherited) attributes win,
+/// then earlier bases, as in Python's MRO.
+fn inherit<'a>(
+    by_name: &MixinsByName<'a>,
+    bases: &[String],
+    from: &Uri,
+    model: &Model,
+    into: &mut Attributes,
+    seen: &mut Vec<&'a (Uri, Mixin)>,
+) {
+    for base in bases {
+        let Some(candidates) = by_name.get(base.rsplit('.').next().unwrap_or(base)) else {
+            continue;
+        };
+        let found = match candidates.iter().find(|(u, _)| u == from) {
+            Some(local) => *local,
+            None => match candidates.as_slice() {
+                [only] => *only,
+                _ => continue,
+            },
+        };
+        if seen.iter().any(|s| std::ptr::eq(*s, found)) {
+            continue;
+        }
+        seen.push(found);
+        let (uri, mixin) = found;
+        for (name, col) in &mixin.attributes.columns {
+            if !model.columns.contains_key(name) {
+                into.columns
+                    .entry(name.clone())
+                    .or_insert_with(|| col.clone());
+            }
+        }
+        for (name, rel) in &mixin.attributes.relationships {
+            if !model.relationships.contains_key(name) {
+                into.relationships
+                    .entry(name.clone())
+                    .or_insert_with(|| rel.clone());
+            }
+        }
+        inherit(by_name, &mixin.bases, uri, model, into, seen);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,6 +235,7 @@ mod tests {
             name: name.to_string(),
             table_name: Some(table.to_string()),
             bases: vec![],
+            inherited: Default::default(),
             columns: HashMap::new(),
             relationships: HashMap::new(),
             table_args: vec![],
@@ -154,6 +258,57 @@ mod tests {
             down_revision_range: None,
             op_calls: vec![],
         }
+    }
+
+    #[test]
+    fn link_inheritance_tracks_a_base_in_another_file_across_edits() {
+        let state = WorkspaceState::new();
+        let index = |path: &str, src: &str| {
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_python::LANGUAGE.into())
+                .expect("load python grammar");
+            let tree = parser.parse(src, None).expect("parse");
+            let (models, mixins) =
+                crate::parsing::extractor::extract_classes(src, &tree, &DashMap::new());
+            let uri = make_uri(path);
+            state.file_sources.insert(uri.clone(), src.to_string());
+            state.parse_trees.insert(uri.clone(), tree);
+            state.update_file(&uri, models);
+            state.update_mixins(&uri, mixins);
+        };
+        let base = |body: &str| {
+            format!(
+                "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\
+                 class Base(DeclarativeBase):\n    pass\n\
+                 class Model(Base):\n    __abstract__ = True\n{body}"
+            )
+        };
+        let id_is_pk = || {
+            let models = state
+                .file_models
+                .get(&make_uri("file:///p/models.py"))
+                .expect("indexed");
+            models[0].column("id").map(|c| c.args.primary_key)
+        };
+
+        // The subclass is indexed before its base, as an unordered workspace scan may do.
+        index(
+            "file:///p/models.py",
+            "from sqlalchemy.orm import Mapped, mapped_column\nfrom base import Model\n\
+             class User(Model):\n    __tablename__ = 'users'\n    name: Mapped[str] = mapped_column()\n",
+        );
+        index(
+            "file:///p/base.py",
+            &base("    id: Mapped[int] = mapped_column(primary_key=True)\n"),
+        );
+        state.link_inheritance();
+        assert_eq!(id_is_pk(), Some(true));
+
+        // Removing the column from the base drops it from the subclass on the next link.
+        index("file:///p/base.py", &base(""));
+        state.link_inheritance();
+        assert_eq!(id_is_pk(), None);
     }
 
     #[test]

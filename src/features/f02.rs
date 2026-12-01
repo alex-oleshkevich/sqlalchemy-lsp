@@ -121,8 +121,7 @@ fn w104_missing_primary_key(model: &Model, out: &mut Vec<Diagnostic>) {
     }
     // An imported alias we cannot read may itself be `mapped_column(primary_key=True)`.
     let has_pk_col = model
-        .columns
-        .values()
+        .all_columns()
         .any(|c| c.args.primary_key || c.args.unresolved_alias);
     let has_pk_constraint = model
         .table_args
@@ -277,8 +276,7 @@ fn w304_ambiguous_foreign_keys(model: &Model, state: &WorkspaceState, out: &mut 
             });
 
         let fk_count = model
-            .columns
-            .values()
+            .all_columns()
             .filter(|col| {
                 col.foreign_key.as_ref().is_some_and(|fk| {
                     fk.table == rel.target_model
@@ -355,7 +353,7 @@ fn w413_non_collection_mapped(
     let Some(target_model) = file_models.iter().find(|m| m.name == rel.target_model) else {
         return;
     };
-    let Some(target_rel) = target_model.relationships.get(bp) else {
+    let Some(target_rel) = target_model.relationship(bp) else {
         return;
     };
 
@@ -407,7 +405,7 @@ fn h414_lazy_select_scalar(
             drop(loc);
             if let Some(file_models) = state.file_models.get(&uri) {
                 if let Some(target) = file_models.iter().find(|m| m.name == rel.target_model) {
-                    if let Some(counterpart) = target.relationships.get(bp) {
+                    if let Some(counterpart) = target.relationship(bp) {
                         if !counterpart.is_list {
                             return; // one-to-one pair — skip
                         }
@@ -502,6 +500,7 @@ mod tests {
             name: name.to_string(),
             table_name: table.map(|s| s.to_string()),
             bases: vec!["Base".to_string()],
+            inherited: Default::default(),
             columns: HashMap::new(),
             relationships: HashMap::new(),
             table_args: vec![],
@@ -913,7 +912,7 @@ mod tests {
 
     #[test]
     fn lint_clean_blog_zero_f02_findings() {
-        use crate::parsing::extractor::extract_models;
+        use crate::parsing::extractor::extract_classes;
         use std::fs;
 
         let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -936,7 +935,7 @@ mod tests {
                 .set_language(&tree_sitter_python::LANGUAGE.into())
                 .unwrap();
             let tree = parser.parse(&src, None).unwrap();
-            let models = extract_models(&src, &tree, &dashmap::DashMap::new());
+            let (models, _) = extract_classes(&src, &tree, &dashmap::DashMap::new());
             let uri: tower_lsp_server::ls_types::Uri =
                 format!("file://{}", path.display()).parse().unwrap();
             state.update_file(&uri, models);

@@ -252,6 +252,7 @@ mod tests {
             name: name.to_string(),
             table_name: Some(table.to_string()),
             bases: vec![],
+            inherited: Default::default(),
             columns: HashMap::new(),
             relationships: HashMap::new(),
             table_args: vec![],
@@ -532,6 +533,7 @@ mod tests {
             name: "Abstract".to_string(),
             table_name: None, // no table
             bases: vec![],
+            inherited: Default::default(),
             columns: HashMap::new(),
             relationships: HashMap::new(),
             table_args: vec![],

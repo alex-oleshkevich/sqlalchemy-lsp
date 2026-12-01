@@ -261,6 +261,7 @@ mod tests {
             name: name.to_string(),
             table_name: Some(table.to_string()),
             bases: vec![],
+            inherited: Default::default(),
             columns,
             relationships: HashMap::new(),
             table_args: vec![],

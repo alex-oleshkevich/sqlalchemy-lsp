@@ -41,7 +41,13 @@ fn check(fixture: &str, extra: &[&str]) -> Vec<String> {
 fn copy_dir(from: &Path, to: &Path) {
     for entry in std::fs::read_dir(from).expect("read fixture dir") {
         let p = entry.expect("entry").path();
-        std::fs::copy(&p, to.join(p.file_name().expect("file name"))).expect("copy fixture");
+        let dest = to.join(p.file_name().expect("file name"));
+        if p.is_dir() {
+            std::fs::create_dir(&dest).expect("create fixture subdir");
+            copy_dir(&p, &dest);
+        } else {
+            std::fs::copy(&p, dest).expect("copy fixture");
+        }
     }
 }
 
@@ -128,4 +134,19 @@ fn stdlib_imported_types_do_not_hide_missing_pk() {
         found.iter().any(|f| f.starts_with("SQLA-W104")),
         "{found:?}"
     );
+}
+
+#[test]
+fn base_class_columns_from_another_module_are_inherited() {
+    assert_clean("crossfile_base");
+}
+
+#[test]
+fn relationship_annotation_forms_resolve_their_target() {
+    assert_clean("relationship_annotations");
+}
+
+#[test]
+fn separate_migration_histories_each_have_their_own_head() {
+    assert_clean("alembic_separate_envs");
 }

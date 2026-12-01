@@ -119,8 +119,8 @@ down_revision = "0001_init_uzers"   # ← SQLA-W701: no revision `0001_init_uzer
 
 A healthy history ends in exactly one head. This fires when two or more revisions are named by no `down_revision` — the history has forked and Alembic can't pick a version to upgrade to.
 
-- **Triggers when** more than one revision in `revision_index` is absent from the set of all `down_revision` parents, *and* this file's own `revision` is one of those heads.
-- **Message:** `` Multiple head revisions detected: {head_a}, {head_b} ``
+- **Triggers when** this file's `revision` is a head (named by no `down_revision`) and another head descends from a base revision in the same directory (following first parents). Separate histories — one Alembic environment per `version_locations` directory, each with its own base — keep one head each and stay silent, matching `alembic heads` run per environment.
+- **Message:** `` Multiple head revisions detected: {head_a}, {head_b} `` — the heads of this file's history, sorted.
 - **Range:** this file's `revision` literal (`revision_range`).
 - **Example:** the [multiple-heads](../foundations/E17-testing.md#multiple-heads) fixture — two migrations both naming `0002_add_posts` as their `down_revision`.
 
@@ -414,6 +414,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.3: `SQLA-W702` groups heads by the directory of the base revision they descend from, so separate Alembic environments with one head each no longer fire (REQ-ALM-04).
 - **2026-06-18** — Approved.
 - **2026-06-18** — v0.2: added `SQLA-W704` null-constraint-name (warning, on) — fires when an Alembic constraint op (`drop_constraint`, `create_foreign_key`, `create_unique_constraint`, `create_check_constraint`) passes `None` as the constraint name or omits it, the way autogenerate writes a constraint it couldn't name (REQ-ALM-11). Medium detectability — read off the `OpCall`, silent on non-literal names (P4); no quick-fix, since the name is the author's call. Framed as the migration-time counterpart of `SQLA-H106`/`SQLA-H107`. Added the `null-constraint-name` fixture link, the §11 plan/coverage rows, and the E2E scenario.
 - **2026-06-17** — Initial draft. Ported the three Alembic diagnostics (`SQLA-W701` broken-migration-chain, `SQLA-W702` multiple-heads, `SQLA-H703` unknown-migration-table) from the legacy `diagnose_migration`, with the constitution's `SQLA-` namespace and the F01 rule-description shape. Specified migration extraction consuming [E30](../foundations/E30-extraction-and-indexing.md)/[E07](../foundations/E07-data-model.md), the `op.*` completion and signature-help trigger sites ([F03](F03-completions.md)/[F09](F09-signature-help.md)), and migration→model go-to-definition ([F05](F05-go-to-definition.md)). Added the healthy/forked migration-chain DAG visualizations.

@@ -7,8 +7,8 @@ use tree_sitter::{Node, Tree};
 
 use super::python::{node_text, ts_range};
 use crate::model::types::{
-    Column, ColumnArgs, ForeignKeyRef, MappedType, Model, Range, Relationship, StringFkRef,
-    TableArg,
+    Attributes, Column, ColumnArgs, ForeignKeyRef, MappedType, Mixin, Model, Range, Relationship,
+    StringFkRef, TableArg,
 };
 
 // ── Symbol table ─────────────────────────────────────────────────────────────
@@ -390,11 +390,13 @@ pub fn extract_annotated_aliases(source: &str, tree: &Tree) -> HashMap<String, C
     sym.annotated_column_args
 }
 
-pub fn extract_models(
+/// Extract the file's mapped models and the table-less classes (mixins, abstract bases) whose
+/// attributes models in other files inherit.
+pub fn extract_classes(
     source: &str,
     tree: &Tree,
     global_aliases: &DashMap<String, ColumnArgs>,
-) -> Vec<Model> {
+) -> (Vec<Model>, Vec<Mixin>) {
     let bytes = source.as_bytes();
     let root = tree.root_node();
 
@@ -437,17 +439,20 @@ pub fn extract_models(
         }
     }
 
-    // Second pass: extract ORM models
+    // Second pass: extract ORM models and the table-less classes they may inherit from
     let mut models = Vec::new();
+    let mut mixins = Vec::new();
     let mut c = root.walk();
     for node in root.named_children(&mut c) {
         if node.kind() == "class_definition" {
             if let Some(model) = try_extract_model(&node, bytes, &sym, &bases, &local) {
                 models.push(model);
+            } else if let Some(mixin) = try_extract_mixin(&node, bytes, &sym, &local) {
+                mixins.push(mixin);
             }
         }
     }
-    models
+    (models, mixins)
 }
 
 // ── Class classification ──────────────────────────────────────────────────────
@@ -550,6 +555,7 @@ fn try_extract_model(
         name,
         table_name: members.table_name,
         bases: bases_list,
+        inherited: Default::default(),
         columns: members.columns,
         relationships: members.relationships,
         table_args: members.table_args,
@@ -557,6 +563,38 @@ fn try_extract_model(
         docstring: members.docstring,
         name_range: ts_range(name_node),
         full_range: ts_range(*class_node),
+    })
+}
+
+/// A top-level class that owns no table but declares columns or relationships (or is marked
+/// `__abstract__`), with its same-file ancestors' attributes merged in.
+fn try_extract_mixin(
+    class_node: &Node,
+    source: &[u8],
+    sym: &SymbolTable,
+    local: &LocalClasses,
+) -> Option<Mixin> {
+    let name = node_text(class_node.child_by_field_name("name")?, source).to_string();
+    let mut members = extract_members(&class_node.child_by_field_name("body")?, source, sym);
+    let bases = extract_base_names(class_node, source);
+    inherit_members(
+        &bases,
+        local,
+        source,
+        sym,
+        &mut members,
+        &mut vec![name.clone()],
+    );
+    if members.columns.is_empty() && members.relationships.is_empty() && !members.is_abstract {
+        return None;
+    }
+    Some(Mixin {
+        name,
+        bases,
+        attributes: Attributes {
+            columns: members.columns,
+            relationships: members.relationships,
+        },
     })
 }
 
@@ -708,8 +746,7 @@ fn mark_mapper_primary_keys(dict: &Node, source: &[u8], m: &mut Members) {
 /// Merges columns and relationships declared on same-file bases that do not own a table
 /// (mixins, `__abstract__` classes, a shared `Base`), walking up their ancestors. A base with its
 /// own `__tablename__` is joined-table inheritance: the child declares its own key.
-/// shortcut: bases imported from other files are not followed — resolve via the workspace index
-/// if mixins defined in other modules need to count.
+/// Bases imported from other files are linked in pass 2 (`WorkspaceState::link_inheritance`).
 fn inherit_members(
     base_names: &[String],
     local: &LocalClasses,
@@ -898,7 +935,12 @@ fn try_extract_relationship(
 
     let annotation = assign.child_by_field_name("type")?;
     let ann_text = node_text(annotation, source);
-    let mapped_type = parse_mapped_type(ann_text, sym);
+    let mapped_type = match parse_mapped_type(ann_text, sym) {
+        MappedType::Unknown(t) => keyed_collection_value(&t)
+            .map(|v| MappedType::List(v.to_string()))
+            .unwrap_or(MappedType::Unknown(t)),
+        other => other,
+    };
     let is_list = matches!(&mapped_type, MappedType::List(_));
 
     let args_node = rhs.child_by_field_name("arguments")?;
@@ -957,6 +999,14 @@ fn extract_model_from_mapped_type(mt: &MappedType) -> Option<String> {
         MappedType::Optional(inner) => extract_model_from_mapped_type(inner),
         _ => None,
     }
+}
+
+/// The model in a keyed collection annotation — `dict[str, "Item"]`, `typing.Mapping[...]` —
+/// used with `collection_class=attribute_keyed_dict(...)`.
+fn keyed_collection_value(annotation: &str) -> Option<&str> {
+    let inner = strip_generic_wrapper(annotation, &["dict", "Dict", "Mapping", "MutableMapping"])?;
+    let value = &inner[find_top_level_comma(inner)? + 1..];
+    Some(strip_quotes(value.trim()))
 }
 
 struct RelArgs {
@@ -1377,7 +1427,12 @@ pub fn parse_inner_type(type_str: &str, sym: &SymbolTable) -> MappedType {
         return parse_inner_type(inner, sym);
     }
     if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-        return MappedType::ForwardRef(strip_quotes(s).to_string());
+        let inner = strip_quotes(s);
+        // A whole quoted annotation: `Mapped["User | None"]`, `Mapped["list[User]"]`.
+        if inner.contains(['[', '|']) {
+            return parse_inner_type(inner, sym);
+        }
+        return MappedType::ForwardRef(inner.to_string());
     }
     match s {
         "int" => MappedType::Int,
@@ -1439,14 +1494,12 @@ const SA_TYPE_NAMES: &[&str] = &[
     "Interval",
 ];
 
+/// `Name[inner]` → `inner` when `Name` (or a qualified `typing.Name`) is one of `names`.
 fn strip_generic_wrapper<'a>(s: &'a str, names: &[&str]) -> Option<&'a str> {
-    for name in names {
-        let prefix = format!("{name}[");
-        if s.starts_with(prefix.as_str()) && s.ends_with(']') {
-            return Some(&s[prefix.len()..s.len() - 1]);
-        }
-    }
-    None
+    let open = s.find('[')?;
+    let head = s[..open].trim();
+    let head = head.rsplit('.').next().unwrap_or(head);
+    (names.contains(&head) && s.ends_with(']')).then(|| &s[open + 1..s.len() - 1])
 }
 
 fn strip_union_none(s: &str) -> Option<&str> {
@@ -1514,7 +1567,7 @@ mod tests {
     }
 
     fn extract(source: &str, tree: &Tree) -> Vec<Model> {
-        extract_models(source, tree, &DashMap::new())
+        extract_classes(source, tree, &DashMap::new()).0
     }
 
     // ── Symbol table ──────────────────────────────────────────────────────────
@@ -1941,7 +1994,7 @@ class Project(Base):
     id: Mapped[UUIDPk]
 "#;
         let tree = parse(src);
-        let models = extract_models(src, &tree, &global);
+        let (models, _) = extract_classes(src, &tree, &global);
         assert_eq!(models.len(), 1);
         let col = &models[0].columns["id"];
         assert!(

@@ -53,11 +53,52 @@ pub struct Model {
     pub bases: Vec<String>,
     pub columns: HashMap<String, Column>,
     pub relationships: HashMap<String, Relationship>,
+    /// Attributes inherited from base classes in other files, filled by the pass-2 link step.
+    /// Their ranges point into the base's file, so per-attribute lints never report them.
+    pub inherited: Attributes,
     pub table_args: Vec<TableArg>,
     pub duplicate_columns: Vec<(String, Range)>,
     pub docstring: Option<String>,
     pub name_range: Range,
     pub full_range: Range,
+}
+
+impl Model {
+    /// A column declared on the model or inherited from any base.
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns
+            .get(name)
+            .or_else(|| self.inherited.columns.get(name))
+    }
+
+    /// Every column, declared or inherited.
+    pub fn all_columns(&self) -> impl Iterator<Item = &Column> {
+        self.columns.values().chain(self.inherited.columns.values())
+    }
+
+    /// A relationship declared on the model or inherited from any base.
+    pub fn relationship(&self, name: &str) -> Option<&Relationship> {
+        self.relationships
+            .get(name)
+            .or_else(|| self.inherited.relationships.get(name))
+    }
+}
+
+/// Columns and relationships, keyed by attribute name.
+#[derive(Clone, Debug, Default)]
+pub struct Attributes {
+    pub columns: HashMap<String, Column>,
+    pub relationships: HashMap<String, Relationship>,
+}
+
+/// A class that owns no table but declares attributes its subclasses inherit: a mixin, an
+/// `__abstract__` base, or a shared declarative `Base`. `attributes` already include those of
+/// same-file ancestors; `bases` lets the link step follow ancestors in other files.
+#[derive(Clone, Debug)]
+pub struct Mixin {
+    pub name: String,
+    pub bases: Vec<String>,
+    pub attributes: Attributes,
 }
 
 /// A `mapped_column(...)` attribute: its type, args, and optional foreign key.

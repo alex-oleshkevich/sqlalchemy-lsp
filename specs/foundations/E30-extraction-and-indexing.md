@@ -239,6 +239,8 @@ SQLAlchemy offers several ways to name a target that isn't defined yet. Extracti
 - `relationship("User")` — a string target argument.
 - `relationship(lambda: User)` — a lambda deferring to a name.
 - `Mapped[list["Post"]]` — a quoted name inside a collection.
+- `Mapped["User | None"]`, `Mapped[typing.Optional["User"]]` — a quoted or module-qualified optional; a fully quoted annotation is parsed like the unquoted one.
+- `Mapped[dict[str, "Item"]]`, `Mapped[typing.Mapping[str, "Item"]]` — a keyed collection (`collection_class=attribute_keyed_dict(...)`); the target is the value type and the relationship is a collection.
 
 For each, extraction strips the quoting or lambda wrapper to recover the bare name (`"User"` → `User`), stores it as `target_model`, and keeps the literal spelling in `explicit_target` so navigation can anchor on what the user actually typed. At lookup time the name resolves against `model_index` ([E07](E07-data-model.md)). The same recovery feeds `MappedType::ForwardRef` and `MappedType::List`, so hover renders `list[Post]` whether the source said `list["Post"]` or `List[Post]`.
 
@@ -266,7 +268,9 @@ The walk treats a class as a declarative base if it extends a known SQLAlchemy a
 
 Base resolution also carries the base's **`MetaData`**, including its `naming_convention=`. The no-naming-convention lint (`SQLA-H107`) reads the *resolved* base's `MetaData` — so a model inheriting a `Base` that sets a `naming_convention` is clean, while one whose resolved base sets none is flagged. The rule reads the resolved base, never the literal `DeclarativeBase`, which never carries a project convention.
 
-`MappedAsDataclass` is a mixin, not a base: `class M(MappedAsDataclass, Base)` is a model, and only `class B(MappedAsDataclass)` with no other base is a base. A model inherits the columns and relationships of same-file bases that do not declare their own `__tablename__` — mixins, `__abstract__` classes and a shared `Base` — and of their ancestors; a child's own declaration wins. A base that declares a table is joined-table inheritance and is not merged. Bases imported from other files are not followed.
+`MappedAsDataclass` is a mixin, not a base: `class M(MappedAsDataclass, Base)` is a model, and only `class B(MappedAsDataclass)` with no other base is a base. A model inherits the columns and relationships of same-file bases that do not declare their own `__tablename__` — mixins, `__abstract__` classes and a shared `Base` — and of their ancestors; a child's own declaration wins. A base that declares a table is joined-table inheritance and is not merged.
+
+Bases imported from other files are followed too, but not by extraction, which sees one file. Extraction also emits each table-less class that declares columns or relationships (or is `__abstract__`) as a `Mixin`, with its same-file ancestors already merged; the index keeps them per file. Pass 2 links every model to them before any diagnostic runs, filling `Model.inherited` — so a base and its subclasses resolve in any indexing order, and an edit to the base reaches every subclass. A base name resolves to a mixin in the same file, else to the only mixin of that name in the workspace; an ambiguous name is not followed. Inherited attributes keep their ranges in the base's file, so rules that report *on* a column or relationship never fire on inherited ones; rules that *look up* a column or relationship — a foreign-key target, a primary key, a `back_populates` counterpart — see them.
 
 ### 5.10 Alembic extraction
 
@@ -398,6 +402,7 @@ Each row is tested twice — plain and aliased — and both must yield the same 
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.5: bases imported from other files are linked in pass 2 through the per-file `Mixin` index into `Model.inherited`, resolved by same file, then unique name (§5.9); quoted unions, module-qualified `typing.Optional`/`typing.List` and keyed `dict`/`Mapping` collections resolve their relationship target (§5.7).
 - **2026-09-30** — v0.4: the class-body walk reads `x = Column(...)`, `__table__`, `__abstract__` and `__mapper_args__` primary keys (§5.4); dotted names through a from-import binding resolve (§5.5); aliases cover PEP 695, qualified calls and nested aliases, merge with a value-side `mapped_column`, and an unreadable imported alias is marked `unresolved_alias` (§5.6); `MappedAsDataclass` is a mixin and same-file mixin/abstract bases are inherited (§5.9).
 - **2026-06-18** — v0.3: REQ-EXTRACT-10 now also captures the revision **message** (from the filename slug and the module docstring's first line) into `MigrationFile.message`, feeding the narrowed [F08](../features/F08-symbols.md) Alembic-revision workspace symbols.
 - **2026-06-18** — Approved.
