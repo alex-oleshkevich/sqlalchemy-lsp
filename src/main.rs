@@ -103,14 +103,7 @@ fn init_cli_tracing(paths: &[std::path::PathBuf]) {
 }
 
 async fn run_lsp() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .init();
+    server::init_lsp_tracing();
 
     tracing::info!(
         "{} v{} (built {}) starting",

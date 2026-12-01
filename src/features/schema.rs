@@ -543,6 +543,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         }
     }
 

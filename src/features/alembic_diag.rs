@@ -290,6 +290,8 @@ mod tests {
             branch_labels: vec![],
             depends_on: vec![],
             op_calls: vec![],
+            down_revision_refs: vec![],
+            depends_on_refs: vec![],
         }
     }
 
@@ -324,6 +326,9 @@ mod tests {
             }),
             column_name: None,
             null_constraint_name_range: None,
+            columns: vec![],
+            opaque_columns: false,
+            new_column_name: None,
         }
     }
 
@@ -337,6 +342,9 @@ mod tests {
             }),
             column_name: None,
             null_constraint_name_range: Some(def_range()),
+            columns: vec![],
+            opaque_columns: false,
+            new_column_name: None,
         }
     }
 

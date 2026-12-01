@@ -8,8 +8,9 @@ use tree_sitter::Tree;
 use crate::alembic::MigrationFile;
 use crate::config::Config;
 use crate::model::types::{
-    Attributes, Column, ColumnArgs, FileFacts, ForeignKeyRef, Mixin, Model, ModelLocation,
+    Attributes, Column, FileFacts, ForeignKeyRef, Mixin, Model, ModelLocation,
 };
+use crate::parsing::extractor::AliasDef;
 
 pub type FileModels = Vec<Model>;
 
@@ -23,6 +24,8 @@ pub struct WorkspaceState {
     pub model_index: DashMap<String, ModelLocation>,
     pub table_index: DashMap<String, String>,
     pub file_sources: DashMap<Uri, String>,
+    /// Parse trees of files open in the editor only (REQ-ARCH-05 memory bound). A closed file's
+    /// tree is dropped after pass 1; use [`WorkspaceState::tree_for`] to get one for any file.
     pub parse_trees: DashMap<Uri, Tree>,
     pub migration_files: DashMap<Uri, MigrationFile>,
     pub revision_index: DashMap<String, Uri>,
@@ -30,13 +33,13 @@ pub struct WorkspaceState {
     pub diagnostics: DashMap<Uri, Vec<Diagnostic>>,
     /// URIs of files currently open in the editor (unsaved overlay takes precedence over disk).
     pub open_uris: DashMap<Uri, ()>,
-    /// Global annotated type-alias index: alias name → ColumnArgs.
+    /// Global annotated type-alias index: alias name → its `mapped_column` args, foreign key and base type.
     /// Populated from every file's `X = Annotated[T, mapped_column(...)]` definitions.
     /// Lets model files resolve imported type aliases (e.g. `from common import UUIDPk`).
-    pub annotated_alias_index: DashMap<String, ColumnArgs>,
+    pub annotated_alias_index: DashMap<String, AliasDef>,
     /// Aliases each file defines, so `annotated_alias_index` can be pruned when a file stops
     /// defining one (see `update_aliases`).
-    pub file_aliases: DashMap<Uri, HashMap<String, ColumnArgs>>,
+    pub file_aliases: DashMap<Uri, HashMap<String, AliasDef>>,
     /// Names of the models `link_inheritance` promoted from table-less classes, per file. Undone
     /// at the start of every link run and by `update_file`.
     promoted: DashMap<Uri, Vec<String>>,
@@ -189,15 +192,14 @@ impl WorkspaceState {
 
     /// Replace the annotated type aliases a file defines, pruning those it no longer defines
     /// from the global alias index (an alias another file still defines is kept).
-    pub fn update_aliases(&self, uri: &Uri, aliases: HashMap<String, ColumnArgs>) {
+    pub fn update_aliases(&self, uri: &Uri, aliases: HashMap<String, AliasDef>) {
         let old = if aliases.is_empty() {
             self.file_aliases.remove(uri).map(|(_, v)| v)
         } else {
             self.file_aliases.insert(uri.clone(), aliases.clone())
         };
-        for (name, args) in &aliases {
-            self.annotated_alias_index
-                .insert(name.clone(), args.clone());
+        for (name, def) in &aliases {
+            self.annotated_alias_index.insert(name.clone(), def.clone());
         }
         for name in old.iter().flat_map(|o| o.keys()) {
             if aliases.contains_key(name) {
@@ -208,8 +210,8 @@ impl WorkspaceState {
                 .iter()
                 .find_map(|e| e.value().get(name).cloned());
             match other {
-                Some(args) => {
-                    self.annotated_alias_index.insert(name.clone(), args);
+                Some(def) => {
+                    self.annotated_alias_index.insert(name.clone(), def);
                 }
                 None => {
                     self.annotated_alias_index.remove(name);
@@ -250,19 +252,6 @@ impl WorkspaceState {
             .or_else(|| by_class.then(|| model.column(&fk.column)).flatten())
             .cloned();
         Some((uri, model, column))
-    }
-
-    /// True when `table` names an ORM model's table OR a Core `Table(...)` from FileFacts.
-    pub fn table_exists(&self, table: &str) -> bool {
-        let short = short_name(table);
-        self.table_index.contains_key(table)
-            || self.table_index.contains_key(short)
-            || self.file_facts.iter().any(|e| {
-                e.value()
-                    .core_tables
-                    .iter()
-                    .any(|t| t.name == table || t.name == short)
-            })
     }
 
     /// Link cross-file class hierarchies, in pass 2 once every file is indexed (a base and its
@@ -536,6 +525,27 @@ impl WorkspaceState {
         }
     }
 
+    /// The parse tree of `uri`: the retained one (open files) or, for a closed file, a fresh
+    /// parse of its stored source. `None` when neither a tree nor a source is stored.
+    pub fn tree_for(&self, uri: &Uri) -> Option<Tree> {
+        if let Some(t) = self.parse_trees.get(uri) {
+            return Some(t.clone());
+        }
+        let source = self.file_sources.get(uri)?;
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .ok()?;
+        parser.parse(source.as_str(), None)
+    }
+
+    /// Drop the retained tree of `uri` unless the file is open in the editor.
+    pub fn release_tree_if_closed(&self, uri: &Uri) {
+        if !self.open_uris.contains_key(uri) {
+            self.parse_trees.remove(uri);
+        }
+    }
+
     /// Remove a file's facts from every map and clear its diagnostics entry.
     /// Caller is responsible for publishing an empty diagnostics list to the client.
     pub fn remove_file(&self, uri: &Uri) {
@@ -696,11 +706,91 @@ fn inherit<'a>(
     }
 }
 
+// ── Scan scope (REQ-CFG-02/03) ───────────────────────────────────────────────
+
+/// Decides which `.py` files the workspace scan and the watchers index, from the
+/// `model_paths` and `alembic_path` config keys.
+pub struct ScopeFilter {
+    model_paths: Vec<ModelPath>,
+    alembic_path: Option<std::path::PathBuf>,
+}
+
+struct ModelPath {
+    dir: std::path::PathBuf,
+    glob: Option<globset::GlobMatcher>,
+}
+
+fn normalize_rel(p: &str) -> &str {
+    p.trim_start_matches("./").trim_end_matches('/')
+}
+
+impl ScopeFilter {
+    pub fn new(cfg: &Config) -> Self {
+        let model_paths = cfg
+            .model_paths
+            .iter()
+            .map(|p| normalize_rel(p))
+            .filter(|p| !p.is_empty())
+            .map(|p| ModelPath {
+                dir: std::path::PathBuf::from(p),
+                glob: globset::Glob::new(p).ok().map(|g| g.compile_matcher()),
+            })
+            .collect();
+        let alembic_path = cfg
+            .alembic_path
+            .as_deref()
+            .map(normalize_rel)
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from);
+        Self {
+            model_paths,
+            alembic_path,
+        }
+    }
+
+    fn in_model_paths(&self, rel: &std::path::Path) -> bool {
+        self.model_paths.iter().any(|mp| {
+            rel.starts_with(&mp.dir)
+                || mp
+                    .glob
+                    .as_ref()
+                    .is_some_and(|g| rel.ancestors().any(|a| g.is_match(a)))
+        })
+    }
+
+    /// Should the file at workspace-relative `rel` with text `source` be indexed?
+    ///
+    /// * Neither SQLAlchemy nor Alembic code: never.
+    /// * Under `alembic_path`: yes. With `alembic_path` set, Alembic-only files elsewhere
+    ///   are not migrations and are skipped.
+    /// * Non-empty `model_paths`: a SQLAlchemy file must match one of them (an Alembic file
+    ///   found by auto-discovery is still a migration).
+    pub fn admits(&self, rel: &std::path::Path, source: &str) -> bool {
+        use crate::parsing::python::{has_alembic_indicators, has_sqlalchemy_indicators};
+        let sqla = has_sqlalchemy_indicators(source);
+        let alembic = has_alembic_indicators(source);
+        if !sqla && !alembic {
+            return false;
+        }
+        if let Some(ap) = &self.alembic_path {
+            if rel.starts_with(ap) {
+                return true;
+            }
+            if !sqla {
+                return false;
+            }
+        } else if alembic && !sqla {
+            return true;
+        }
+        self.model_paths.is_empty() || self.in_model_paths(rel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::alembic::DownRevision;
-    use crate::model::types::{MappedType, Range};
+    use crate::model::types::{ColumnArgs, MappedType, Range};
     use std::collections::HashMap;
 
     fn make_uri(s: &str) -> Uri {
@@ -741,6 +831,8 @@ mod tests {
             branch_labels: Vec::new(),
             depends_on: Vec::new(),
             op_calls: vec![],
+            down_revision_refs: vec![],
+            depends_on_refs: vec![],
         }
     }
 
@@ -889,7 +981,7 @@ mod tests {
         );
         assert_eq!(
             MappedType::List("Post".to_string()).to_string(),
-            "List[Post]"
+            "list[Post]"
         );
         assert_eq!(
             MappedType::ForwardRef("User".to_string()).to_string(),
@@ -967,16 +1059,20 @@ mod tests {
         let state = WorkspaceState::new();
         let a = make_uri("file:///p/a.py");
         let b = make_uri("file:///p/b.py");
-        let args = ColumnArgs {
-            primary_key: true,
-            nullable: false,
-            explicit_nullable_false: false,
-            explicit_nullable_true: false,
-            unique: false,
-            index: false,
-            default: None,
-            server_default: None,
-            unresolved_alias: false,
+        let args = AliasDef {
+            foreign_key: None,
+            mapped_type: MappedType::Int,
+            args: ColumnArgs {
+                primary_key: true,
+                nullable: false,
+                explicit_nullable_false: false,
+                explicit_nullable_true: false,
+                unique: false,
+                index: false,
+                default: None,
+                server_default: None,
+                unresolved_alias: false,
+            },
         };
         let one = |n: &str| HashMap::from([(n.to_string(), args.clone())]);
         state.update_aliases(&a, one("Pk"));
@@ -1105,16 +1201,67 @@ mod tests {
     }
 
     #[test]
-    fn table_exists_includes_core_tables() {
+    fn tree_for_reparses_a_closed_file_and_prefers_the_retained_tree() {
         let state = WorkspaceState::new();
-        index_src(&state, "file:///p/emp.py", EMP_PY);
-        index_src(
-            &state,
-            "file:///p/core.py",
-            "import sqlalchemy as sa\nmeta = sa.MetaData()\nlinks = sa.Table('links', meta, sa.Column('id', sa.Integer))\n",
-        );
-        assert!(state.table_exists("employees"));
-        assert!(state.table_exists("links"));
-        assert!(!state.table_exists("ghosts"));
+        let u = make_uri("file:///closed.py");
+        assert!(state.tree_for(&u).is_none());
+        state
+            .file_sources
+            .insert(u.clone(), "class A:\n    x = 1\n".to_string());
+        // No retained tree: reparsed from the stored source.
+        let t = state.tree_for(&u).expect("reparsed");
+        assert_eq!(t.root_node().kind(), "module");
+        assert!(!state.parse_trees.contains_key(&u));
+        // Closed files release their tree; open ones keep it.
+        state.parse_trees.insert(u.clone(), t);
+        state.release_tree_if_closed(&u);
+        assert!(!state.parse_trees.contains_key(&u));
+        state.open_uris.insert(u.clone(), ());
+        state
+            .parse_trees
+            .insert(u.clone(), state.tree_for(&u).expect("tree"));
+        state.release_tree_if_closed(&u);
+        assert!(state.parse_trees.contains_key(&u));
+    }
+
+    fn scope(model_paths: &[&str], alembic_path: Option<&str>) -> ScopeFilter {
+        ScopeFilter::new(&Config {
+            model_paths: model_paths.iter().map(|s| s.to_string()).collect(),
+            alembic_path: alembic_path.map(str::to_string),
+            ..Config::default()
+        })
+    }
+
+    const MODEL_SRC: &str =
+        "from sqlalchemy.orm import DeclarativeBase\nclass Base(DeclarativeBase): pass\n";
+    const MIG_SRC: &str = "from alembic import op\nrevision = 'a'\n";
+
+    #[test]
+    fn scope_filter_defaults_admit_models_and_migrations_anywhere() {
+        let f = scope(&[], None);
+        assert!(f.admits(std::path::Path::new("any/m.py"), MODEL_SRC));
+        assert!(f.admits(std::path::Path::new("any/v.py"), MIG_SRC));
+        assert!(!f.admits(std::path::Path::new("any/x.py"), "x = 1\n"));
+    }
+
+    #[test]
+    fn scope_filter_model_paths_restrict_models_by_dir_and_glob() {
+        let f = scope(&["app/models", "svc/*/db"], None);
+        assert!(f.admits(std::path::Path::new("app/models/user.py"), MODEL_SRC));
+        assert!(f.admits(std::path::Path::new("svc/a/db/user.py"), MODEL_SRC));
+        assert!(!f.admits(std::path::Path::new("other/user.py"), MODEL_SRC));
+        // Migrations are still auto-discovered.
+        assert!(f.admits(std::path::Path::new("migrations/versions/1.py"), MIG_SRC));
+    }
+
+    #[test]
+    fn scope_filter_alembic_path_restricts_and_extends_migrations() {
+        let f = scope(&["app/models"], Some("db/migrations"));
+        assert!(f.admits(std::path::Path::new("db/migrations/versions/1.py"), MIG_SRC));
+        assert!(!f.admits(std::path::Path::new("migrations/versions/1.py"), MIG_SRC));
+        // Under alembic_path wins over a restrictive model_paths.
+        assert!(f.admits(std::path::Path::new("db/migrations/env.py"), MODEL_SRC));
+        assert!(f.admits(std::path::Path::new("app/models/u.py"), MODEL_SRC));
+        assert!(!f.admits(std::path::Path::new("elsewhere/u.py"), MODEL_SRC));
     }
 }

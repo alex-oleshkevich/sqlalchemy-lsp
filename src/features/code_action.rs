@@ -10,7 +10,7 @@ use tower_lsp_server::ls_types::{
 use tree_sitter::{Node, Point, Tree};
 
 use crate::{
-    model::types::{Model, Range as MRange, Relationship},
+    model::types::{Column, FileFacts, FixKind, MappedType, Model, Range as MRange, Relationship},
     state::WorkspaceState,
 };
 
@@ -85,12 +85,115 @@ pub struct ActionData {
     pub model_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rel_name: Option<String>,
+    /// The column, declarative base, or import alias the fix targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attr_name: Option<String>,
+    /// Index into `Model::table_args` for constraint fixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+    /// REQ-CA-1A: the action's `FixKind` is Safe (false = Unsafe).
+    #[serde(default)]
+    pub safe: bool,
+}
+
+impl ActionData {
+    fn new(action_id: &str, uri: &Uri, model_name: &str) -> Self {
+        Self {
+            action_id: action_id.to_string(),
+            uri: uri.to_string(),
+            model_name: model_name.to_string(),
+            rel_name: None,
+            attr_name: None,
+            index: None,
+            safe: CATALOG
+                .iter()
+                .any(|(id, _, kind)| *id == action_id && *kind == FixKind::Safe),
+        }
+    }
+
+    fn rel(mut self, name: &str) -> Self {
+        self.rel_name = Some(name.to_string());
+        self
+    }
+
+    fn attr(mut self, name: &str) -> Self {
+        self.attr_name = Some(name.to_string());
+        self
+    }
+
+    fn index(mut self, index: usize) -> Self {
+        self.index = Some(index);
+        self
+    }
+}
+
+// ── Fix catalog ───────────────────────────────────────────────────────────────
+
+/// Every quick fix in catalog order (REQ-CA-20): action id, the codes it resolves, and its
+/// FixKind (REQ-CA-1A). `CA-06` is the proactive refactor and resolves no code.
+const CATALOG: &[(&str, &[&str], FixKind)] = &[
+    ("CA-03", &["SQLA-W101"], FixKind::Unsafe),
+    ("CA-04", &["SQLA-W402", "SQLA-W403"], FixKind::Safe),
+    ("CA-05", &["SQLA-H406"], FixKind::Unsafe),
+    ("CA-06", &[], FixKind::Safe),
+    ("CA-07", &["SQLA-W201"], FixKind::Safe),
+    ("CA-08", &["SQLA-H407"], FixKind::Unsafe),
+    ("CA-09", &["SQLA-W409"], FixKind::Unsafe),
+    ("CA-10", &["SQLA-W501"], FixKind::Unsafe),
+    ("CA-11", &["SQLA-W502"], FixKind::Unsafe),
+    ("CA-12", &["SQLA-H205"], FixKind::Unsafe),
+    ("CA-13", &["SQLA-W203"], FixKind::Safe),
+    ("CA-14", &["SQLA-W504"], FixKind::Safe),
+    ("CA-15", &["SQLA-H202"], FixKind::Safe),
+    ("CA-16", &["SQLA-H106"], FixKind::Unsafe),
+    ("CA-17", &["SQLA-H107"], FixKind::Unsafe),
+    ("CA-18", &["SQLA-W304", "SQLA-W305"], FixKind::Unsafe),
+    ("CA-19", &["SQLA-I505"], FixKind::Safe),
+];
+
+const FIX_ALL_ID: &str = "FIX-ALL";
+const FIX_ALL_KIND: &str = "source.fixAll.sqlalchemy";
+const FIX_ALL_TITLE: &str = "Fix all auto-fixable SQLAlchemy problems";
+
+fn catalog_rank(action_id: &str) -> usize {
+    CATALOG
+        .iter()
+        .position(|(id, _, _)| *id == action_id)
+        .unwrap_or(usize::MAX)
+}
+
+/// The FixKind of the quick fix that resolves `code` (`None` when the code has no fix).
+pub fn fix_kind_for_code(code: &str) -> FixKind {
+    CATALOG
+        .iter()
+        .find(|(_, codes, _)| codes.contains(&code))
+        .map_or(FixKind::None, |(_, _, kind)| *kind)
+}
+
+fn diag_code(diag: &Diagnostic) -> Option<&str> {
+    match &diag.code {
+        Some(NumberOrString::String(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Hierarchical `context.only` match: `source.fixAll` admits `source.fixAll.sqlalchemy`.
+fn kind_requested(only: Option<&[CodeActionKind]>, kind: &CodeActionKind) -> bool {
+    match only {
+        None | Some([]) => true,
+        Some(list) => list.iter().any(|k| {
+            kind.as_str() == k.as_str()
+                || kind
+                    .as_str()
+                    .strip_prefix(k.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        }),
+    }
 }
 
 fn meta_action(
     title: &str,
     kind: CodeActionKind,
-    is_preferred: bool,
     diag: Option<Diagnostic>,
     data: ActionData,
 ) -> CodeAction {
@@ -100,7 +203,8 @@ fn meta_action(
         diagnostics: diag.map(|d| vec![d]),
         edit: None,
         command: None,
-        is_preferred: if is_preferred { Some(true) } else { None },
+        // `isPreferred` is reserved for Safe fixes (REQ-CA-1A).
+        is_preferred: if data.safe { Some(true) } else { None },
         disabled: None,
         data: Some(serde_json::to_value(&data).unwrap_or(Value::Null)),
     }
@@ -113,140 +217,358 @@ pub fn provide_code_actions(
     state: &WorkspaceState,
 ) -> Vec<CodeActionOrCommand> {
     let uri = &params.text_document.uri;
-    let diags = &params.context.diagnostics;
+    let only = params.context.only.as_deref();
 
     let mut actions: Vec<CodeActionOrCommand> = Vec::new();
 
-    // Clone out of the DashMap: the loop below calls plan_ca_04,
+    // Clone out of the DashMap: the offers below call plan_ca_04,
     // which re-locks file_models via get() on the same shard. Holding this Ref across it
     // deadlocks under a concurrent writer (write-preferring RwLock).
     let file_models = match state.file_models.get(uri).map(|m| m.clone()) {
         Some(m) => m,
         None => return actions,
     };
+    let facts = state.file_facts.get(uri).map(|f| f.clone());
 
-    // For each reported diagnostic, check if we have a fix
-    for diag in diags {
-        let code = match &diag.code {
-            Some(NumberOrString::String(s)) => s.clone(),
-            _ => continue,
-        };
-
-        for model in file_models.iter() {
-            match code.as_str() {
-                // REQ-CA-03: generate __tablename__ (Unsafe)
-                "SQLA-W101" if diag_overlaps(diag, model.name_range) => {
-                    let table_name = to_snake_case(&model.name) + "s";
-                    let title = format!("Add `__tablename__ = \"{table_name}\"`");
-                    let data = ActionData {
-                        action_id: "CA-03".into(),
-                        uri: uri.to_string(),
-                        model_name: model.name.clone(),
-                        rel_name: None,
-                    };
-                    actions.push(CodeActionOrCommand::CodeAction(meta_action(
-                        &title,
+    // Quick fixes: one per reported diagnostic, returned in catalog order (REQ-CA-20).
+    if kind_requested(only, &CodeActionKind::QUICKFIX) {
+        let mut fixes: Vec<(usize, CodeAction)> = Vec::new();
+        for diag in &params.context.diagnostics {
+            for offer in offers_for_diag(uri, diag, &file_models, facts.as_ref(), state) {
+                let rank = catalog_rank(&offer.data.action_id);
+                fixes.push((
+                    rank,
+                    meta_action(
+                        &offer.title,
                         CodeActionKind::QUICKFIX,
-                        false,
                         Some(diag.clone()),
-                        data,
-                    )));
-                }
-
-                // REQ-CA-04: fix back_populates (Safe)
-                "SQLA-W402" | "SQLA-W403" => {
-                    for rel in model.relationships.values() {
-                        if let Some(bp_range) = rel.back_populates_range {
-                            if diag_overlaps(diag, bp_range) {
-                                if let Some(plan) = plan_ca_04(uri, &model.name, &rel.name, state) {
-                                    let title = match &plan {
-                                        Ca04Plan::ThisSide { counterpart } => {
-                                            format!("Fix `back_populates` to `{counterpart}`")
-                                        }
-                                        Ca04Plan::Counterpart {
-                                            model, rel, value, ..
-                                        } => format!(
-                                            "Set `back_populates` of `{model}.{}` to `{value}`",
-                                            rel.name
-                                        ),
-                                    };
-                                    let data = ActionData {
-                                        action_id: "CA-04".into(),
-                                        uri: uri.to_string(),
-                                        model_name: model.name.clone(),
-                                        rel_name: Some(rel.name.clone()),
-                                    };
-                                    actions.push(CodeActionOrCommand::CodeAction(meta_action(
-                                        &title,
-                                        CodeActionKind::QUICKFIX,
-                                        true,
-                                        Some(diag.clone()),
-                                        data,
-                                    )));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // REQ-CA-09: rewrite cascade to all, delete-orphan (Unsafe)
-                "SQLA-W409" => {
-                    for rel in model.relationships.values() {
-                        if let Some(c_range) = rel.cascade_range {
-                            if diag_overlaps(diag, c_range) {
-                                let data = ActionData {
-                                    action_id: "CA-09".into(),
-                                    uri: uri.to_string(),
-                                    model_name: model.name.clone(),
-                                    rel_name: Some(rel.name.clone()),
-                                };
-                                actions.push(CodeActionOrCommand::CodeAction(meta_action(
-                                    "Rewrite cascade to `all, delete-orphan`",
-                                    CodeActionKind::QUICKFIX,
-                                    false,
-                                    Some(diag.clone()),
-                                    data,
-                                )));
-                            }
-                        }
-                    }
-                }
-
-                _ => {}
+                        offer.data,
+                    ),
+                ));
             }
         }
+        fixes.sort_by_key(|(rank, _)| *rank);
+        actions.extend(
+            fixes
+                .into_iter()
+                .map(|(_, a)| CodeActionOrCommand::CodeAction(a)),
+        );
     }
 
     // REQ-CA-06: proactive back_populates refactor (Safe, no diagnostic)
     // Offered when cursor is inside a relationship with no back_populates but counterpart exists
-    for model in file_models.iter() {
-        for rel in model.relationships.values() {
-            if rel.back_populates.is_some() {
-                continue;
-            }
-            if !range_overlaps_lsp(&params.range, rel.full_range) {
-                continue;
-            }
-            if let Some(counterpart) = ca_06_counterpart(model, rel, state) {
-                let title = format!("Add `back_populates=\"{counterpart}\"`");
-                let data = ActionData {
-                    action_id: "CA-06".into(),
-                    uri: uri.to_string(),
-                    model_name: model.name.clone(),
-                    rel_name: Some(rel.name.clone()),
-                };
-                actions.push(CodeActionOrCommand::CodeAction(meta_action(
-                    &title,
-                    CodeActionKind::REFACTOR,
-                    true,
-                    None,
-                    data,
-                )));
+    if kind_requested(only, &CodeActionKind::REFACTOR) {
+        for model in file_models.iter() {
+            for rel in model.relationships.values() {
+                if rel.back_populates.is_some() {
+                    continue;
+                }
+                if !range_overlaps_lsp(&params.range, rel.full_range) {
+                    continue;
+                }
+                if let Some(counterpart) = ca_06_counterpart(model, rel, state) {
+                    let title = format!("Add `back_populates=\"{counterpart}\"`");
+                    let data = ActionData::new("CA-06", uri, &model.name).rel(&rel.name);
+                    actions.push(CodeActionOrCommand::CodeAction(meta_action(
+                        &title,
+                        CodeActionKind::REFACTOR,
+                        None,
+                        data,
+                    )));
+                }
             }
         }
     }
 
+    // REQ-CA-21: the document-wide fixAll action, only on request and only with a Safe fix.
+    let fix_all_kind = CodeActionKind::new(FIX_ALL_KIND);
+    if only.is_some() && kind_requested(only, &fix_all_kind) && has_safe_diagnostic(uri, state) {
+        let data = ActionData::new(FIX_ALL_ID, uri, "");
+        actions.push(CodeActionOrCommand::CodeAction(meta_action(
+            FIX_ALL_TITLE,
+            fix_all_kind,
+            None,
+            data,
+        )));
+    }
+
     actions
+}
+
+/// One quick fix to offer for a diagnostic.
+struct Offer {
+    title: String,
+    data: ActionData,
+}
+
+/// The quick fixes that resolve `diag`, built from its code, range, and the file's facts.
+/// A fix whose edit cannot be computed is not offered (REQ-CA-01).
+fn offers_for_diag(
+    uri: &Uri,
+    diag: &Diagnostic,
+    models: &[Model],
+    facts: Option<&FileFacts>,
+    state: &WorkspaceState,
+) -> Vec<Offer> {
+    let Some(code) = diag_code(diag) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Offer> = Vec::new();
+
+    for model in models {
+        match code {
+            // REQ-CA-03: generate __tablename__ (Unsafe)
+            "SQLA-W101" if diag_overlaps(diag, model.name_range) => {
+                let table_name = to_snake_case(&model.name) + "s";
+                out.push(Offer {
+                    title: format!("Add `__tablename__ = \"{table_name}\"`"),
+                    data: ActionData::new("CA-03", uri, &model.name),
+                });
+            }
+
+            // REQ-CA-04: fix back_populates (Safe)
+            "SQLA-W402" | "SQLA-W403" => {
+                for rel in model.relationships.values() {
+                    let Some(bp_range) = rel.back_populates_range else {
+                        continue;
+                    };
+                    if !diag_overlaps(diag, bp_range) {
+                        continue;
+                    }
+                    if let Some(plan) = plan_ca_04(uri, &model.name, &rel.name, state) {
+                        let title = match &plan {
+                            Ca04Plan::ThisSide { counterpart } => {
+                                format!("Fix `back_populates` to `{counterpart}`")
+                            }
+                            Ca04Plan::Counterpart {
+                                model, rel, value, ..
+                            } => format!(
+                                "Set `back_populates` of `{model}.{}` to `{value}`",
+                                rel.name
+                            ),
+                        };
+                        out.push(Offer {
+                            title,
+                            data: ActionData::new("CA-04", uri, &model.name).rel(&rel.name),
+                        });
+                    }
+                }
+            }
+
+            // REQ-CA-05: add the missing FK column (Unsafe)
+            "SQLA-H406" => {
+                for rel in sorted_rels(model) {
+                    if diag_touches(diag, rel.name_range) {
+                        out.push(Offer {
+                            title: format!(
+                                "Add FK column `{}_id`",
+                                to_snake_case(&rel.target_model)
+                            ),
+                            data: ActionData::new("CA-05", uri, &model.name).rel(&rel.name),
+                        });
+                    }
+                }
+            }
+
+            // REQ-CA-07: add Optional[...] (Safe)
+            "SQLA-W201" => column_offers(
+                uri,
+                diag,
+                model,
+                "CA-07",
+                "Add `Optional[…]`".to_string(),
+                &mut out,
+            ),
+            // REQ-CA-08: add unique=True (Unsafe)
+            "SQLA-H407" => column_offers(
+                uri,
+                diag,
+                model,
+                "CA-08",
+                "Add `unique=True`".to_string(),
+                &mut out,
+            ),
+
+            // REQ-CA-09: rewrite cascade to all, delete-orphan (Unsafe)
+            "SQLA-W409" => {
+                for rel in model.relationships.values() {
+                    if let Some(c_range) = rel.cascade_range {
+                        if diag_overlaps(diag, c_range) {
+                            out.push(Offer {
+                                title: "Rewrite cascade to `all, delete-orphan`".to_string(),
+                                data: ActionData::new("CA-09", uri, &model.name).rel(&rel.name),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // REQ-CA-10: backref -> back_populates pair (Unsafe)
+            "SQLA-W501" => {
+                for rel in sorted_rels(model) {
+                    if diag_touches(diag, rel.name_range) {
+                        out.push(Offer {
+                            title: "Rewrite `backref` into a `back_populates` pair".to_string(),
+                            data: ActionData::new("CA-10", uri, &model.name).rel(&rel.name),
+                        });
+                    }
+                }
+            }
+
+            // REQ-CA-12 / 13 / 14 / 15: column-argument fixes
+            "SQLA-H205" => column_offers(
+                uri,
+                diag,
+                model,
+                "CA-12",
+                "Add `timezone=True`".to_string(),
+                &mut out,
+            ),
+            "SQLA-W203" => column_offers(
+                uri,
+                diag,
+                model,
+                "CA-13",
+                "Wrap mutable default in its callable".to_string(),
+                &mut out,
+            ),
+            "SQLA-W504" => column_offers(
+                uri,
+                diag,
+                model,
+                "CA-14",
+                "Add `Mapped[…]` annotation".to_string(),
+                &mut out,
+            ),
+            "SQLA-H202" => column_offers(
+                uri,
+                diag,
+                model,
+                "CA-15",
+                "Drop the contradicting `nullable` flag".to_string(),
+                &mut out,
+            ),
+
+            // REQ-CA-16: name the constraint (Unsafe)
+            "SQLA-H106" => {
+                for (i, ta) in model.table_args.iter().enumerate() {
+                    if diag_touches(diag, ta.full_range) {
+                        out.push(Offer {
+                            title: "Name the constraint".to_string(),
+                            data: ActionData::new("CA-16", uri, &model.name).index(i),
+                        });
+                    }
+                }
+            }
+
+            // REQ-CA-18: add foreign_keys= (Unsafe)
+            "SQLA-W304" | "SQLA-W305" => {
+                for rel in sorted_rels(model) {
+                    if diag_touches(diag, rel.name_range) {
+                        out.push(Offer {
+                            title: "Add `foreign_keys=…`".to_string(),
+                            data: ActionData::new("CA-18", uri, &model.name).rel(&rel.name),
+                        });
+                    }
+                }
+            }
+
+            _ => {}
+        }
+    }
+
+    if let Some(facts) = facts {
+        match code {
+            // REQ-CA-11: declarative_base() -> DeclarativeBase (Unsafe)
+            "SQLA-W502" => {
+                for base in &facts.declarative_bases {
+                    if base.legacy_call && diag_touches(diag, base.range) {
+                        out.push(Offer {
+                            title: format!("Use `class {}(DeclarativeBase)`", base.name),
+                            data: ActionData::new("CA-11", uri, "").attr(&base.name),
+                        });
+                    }
+                }
+            }
+            // REQ-CA-17: scaffold a naming_convention (Unsafe)
+            "SQLA-H107" => {
+                for base in &facts.declarative_bases {
+                    if !base.legacy_call && diag_touches(diag, base.range) {
+                        out.push(Offer {
+                            title: "Scaffold a `naming_convention`".to_string(),
+                            data: ActionData::new("CA-17", uri, "").attr(&base.name),
+                        });
+                    }
+                }
+            }
+            // REQ-CA-19: rename the import alias to `sa` (Safe)
+            "SQLA-I505" => {
+                for (alias, range) in &facts.sqlalchemy_aliases {
+                    if diag_touches(diag, *range) {
+                        out.push(Offer {
+                            title: "Rename the import alias to `sa`".to_string(),
+                            data: ActionData::new("CA-19", uri, "").attr(alias),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Legacy ported fixes keep their list-time contract; every other fix is verified now so
+    // the menu never offers an action that resolves to nothing.
+    out.retain(|o| {
+        matches!(o.data.action_id.as_str(), "CA-03" | "CA-04" | "CA-09")
+            || build_edit(&o.data, state).is_some()
+    });
+    out
+}
+
+/// Offers `action_id` for every column of `model` the diagnostic touches.
+fn column_offers(
+    uri: &Uri,
+    diag: &Diagnostic,
+    model: &Model,
+    action_id: &str,
+    title: String,
+    out: &mut Vec<Offer>,
+) {
+    for col in sorted_cols(model) {
+        if diag_touches(diag, col.name_range) {
+            out.push(Offer {
+                title: title.clone(),
+                data: ActionData::new(action_id, uri, &model.name).attr(&col.name),
+            });
+        }
+    }
+}
+
+fn sorted_cols(model: &Model) -> Vec<&Column> {
+    let mut v: Vec<&Column> = model.columns.values().collect();
+    v.sort_by_key(|c| (c.name_range.start_line, c.name_range.start_col));
+    v
+}
+
+fn sorted_rels(model: &Model) -> Vec<&Relationship> {
+    let mut v: Vec<&Relationship> = model.relationships.values().collect();
+    v.sort_by_key(|r| (r.name_range.start_line, r.name_range.start_col));
+    v
+}
+
+/// True when the diagnostic's range intersects `r` (positions inclusive at both ends).
+fn diag_touches(diag: &Diagnostic, r: MRange) -> bool {
+    let ds = (diag.range.start.line, diag.range.start.character);
+    let de = (diag.range.end.line, diag.range.end.character);
+    ds <= (r.end_line, r.end_col) && de >= (r.start_line, r.start_col)
+}
+
+/// True when the document's live diagnostics include a code with a Safe fix.
+fn has_safe_diagnostic(uri: &Uri, state: &WorkspaceState) -> bool {
+    state.diagnostics.get(uri).is_some_and(|ds| {
+        ds.iter()
+            .any(|d| diag_code(d).is_some_and(|c| fix_kind_for_code(c) == FixKind::Safe))
+    })
 }
 
 fn range_overlaps_lsp(lsp: &Range, model_r: MRange) -> bool {
@@ -345,33 +667,139 @@ pub fn resolve_code_action(mut action: CodeAction, state: &WorkspaceState) -> Co
         Err(_) => return action,
     };
 
-    let edit = match data.action_id.as_str() {
-        "CA-03" => build_ca_03_edit(&uri, &data.model_name, state),
-        "CA-04" => build_ca_04_edit(
-            &uri,
-            &data.model_name,
-            data.rel_name.as_deref().unwrap_or(""),
-            state,
-        ),
-        "CA-06" => build_ca_06_edit(
-            &uri,
-            &data.model_name,
-            data.rel_name.as_deref().unwrap_or(""),
-            state,
-        ),
-        "CA-09" => build_ca_09_edit(
-            &uri,
-            &data.model_name,
-            data.rel_name.as_deref().unwrap_or(""),
-            state,
-        ),
-        _ => None,
-    };
+    // REQ-CA-24: an empty edit (not an error) when no Safe fix remains.
+    if data.action_id == FIX_ALL_ID {
+        let (diags, edits) = build_fix_all(&uri, state);
+        let mut changes = HashMap::new();
+        if !edits.is_empty() {
+            changes.insert(uri, edits);
+        }
+        action.diagnostics = if diags.is_empty() { None } else { Some(diags) };
+        action.edit = Some(WorkspaceEdit::new(changes));
+        return action;
+    }
 
-    if let Some(we) = edit {
+    if let Some(we) = build_edit(&data, state) {
         action.edit = Some(we);
     }
     action
+}
+
+/// The shared fix function: the edit for one action, used by the editor and `check --fix`.
+fn build_edit(data: &ActionData, state: &WorkspaceState) -> Option<WorkspaceEdit> {
+    let uri: Uri = data.uri.parse().ok()?;
+    let model = data.model_name.as_str();
+    let rel = data.rel_name.as_deref().unwrap_or("");
+    let attr = data.attr_name.as_deref().unwrap_or("");
+    match data.action_id.as_str() {
+        "CA-03" => build_ca_03_edit(&uri, model, state),
+        "CA-04" => build_ca_04_edit(&uri, model, rel, state),
+        "CA-05" => build_ca_05_edit(&uri, model, rel, state),
+        "CA-06" => build_ca_06_edit(&uri, model, rel, state),
+        "CA-07" => build_ca_07_edit(&uri, model, attr, state),
+        "CA-08" => build_ca_08_edit(&uri, model, attr, state),
+        "CA-09" => build_ca_09_edit(&uri, model, rel, state),
+        "CA-10" => build_ca_10_edit(&uri, model, rel, state),
+        "CA-11" => build_ca_11_edit(&uri, attr, state),
+        "CA-12" => build_ca_12_edit(&uri, model, attr, state),
+        "CA-13" => build_ca_13_edit(&uri, model, attr, state),
+        "CA-14" => build_ca_14_edit(&uri, model, attr, state),
+        "CA-15" => build_ca_15_edit(&uri, model, attr, state),
+        "CA-16" => build_ca_16_edit(&uri, model, data.index?, state),
+        "CA-17" => build_ca_17_edit(&uri, attr, state),
+        "CA-18" => build_ca_18_edit(&uri, model, rel, state),
+        "CA-19" => build_ca_19_edit(&uri, attr, state),
+        _ => None,
+    }
+}
+
+// ── source.fixAll.sqlalchemy ──────────────────────────────────────────────────
+
+/// One Safe fix collected for fixAll: its catalog rank, the finding it resolves, its edits.
+struct FixGroup {
+    rank: usize,
+    diag: Diagnostic,
+    edits: Vec<TextEdit>,
+}
+
+fn pos_key(p: Position) -> (u32, u32) {
+    (p.line, p.character)
+}
+
+/// Two distinct edits clash when their ranges overlap or start at the same position.
+fn edits_conflict(a: &TextEdit, b: &TextEdit) -> bool {
+    let (as_, ae) = (pos_key(a.range.start), pos_key(a.range.end));
+    let (bs, be) = (pos_key(b.range.start), pos_key(b.range.end));
+    as_ == bs || (as_ < be && bs < ae)
+}
+
+/// REQ-CA-23: order fixes by start offset then catalog rank, accept greedily, and skip a
+/// whole fix when any of its edits clashes with an accepted one (exact duplicates are shared).
+/// Returns the diagnostics the accepted fixes resolve and the merged, position-sorted edits.
+fn merge_fixes(mut groups: Vec<FixGroup>) -> (Vec<Diagnostic>, Vec<TextEdit>) {
+    groups.sort_by_key(|g| (g.edits.iter().map(|e| pos_key(e.range.start)).min(), g.rank));
+    let mut accepted: Vec<TextEdit> = Vec::new();
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    for g in groups {
+        let clash = g
+            .edits
+            .iter()
+            .any(|t| accepted.iter().any(|a| a != t && edits_conflict(a, t)));
+        if clash {
+            continue;
+        }
+        for t in g.edits {
+            if !accepted.contains(&t) {
+                accepted.push(t);
+            }
+        }
+        diags.push(g.diag);
+    }
+    accepted.sort_by_key(|e| (pos_key(e.range.start), pos_key(e.range.end)));
+    (diags, accepted)
+}
+
+/// REQ-CA-22: every Safe, single-document fix for the document's live diagnostics, merged.
+fn build_fix_all(uri: &Uri, state: &WorkspaceState) -> (Vec<Diagnostic>, Vec<TextEdit>) {
+    let diags = state
+        .diagnostics
+        .get(uri)
+        .map(|d| d.clone())
+        .unwrap_or_default();
+    let models = state
+        .file_models
+        .get(uri)
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let facts = state.file_facts.get(uri).map(|f| f.clone());
+
+    let mut groups: Vec<FixGroup> = Vec::new();
+    for diag in &diags {
+        for offer in offers_for_diag(uri, diag, &models, facts.as_ref(), state) {
+            if !offer.data.safe {
+                continue;
+            }
+            let Some(mut changes) = build_edit(&offer.data, state).and_then(|we| we.changes) else {
+                continue;
+            };
+            // A fix touching another file is out of scope for a document-scoped action.
+            if changes.len() != 1 {
+                continue;
+            }
+            let Some(edits) = changes.remove(uri) else {
+                continue;
+            };
+            if edits.is_empty() {
+                continue;
+            }
+            groups.push(FixGroup {
+                rank: catalog_rank(&offer.data.action_id),
+                diag: diag.clone(),
+                edits,
+            });
+        }
+    }
+    merge_fixes(groups)
 }
 
 // ── Fix implementations ───────────────────────────────────────────────────────
@@ -549,6 +977,893 @@ fn build_ca_09_edit(
     Some(WorkspaceEdit::new(changes))
 }
 
+/// REQ-CA-05: scaffold the missing FK column before the relationship.
+fn build_ca_05_edit(
+    uri: &Uri,
+    model_name: &str,
+    rel_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let rel = doc.model.relationships.get(rel_name)?;
+    let (_, target) = state.find_model(&rel.target_model)?;
+    let table = target.table_name.as_deref()?;
+    let mut pks = target.all_columns().filter(|c| c.args.primary_key);
+    let pk = pks.next()?;
+    if pks.next().is_some() {
+        return None;
+    }
+    let py_type = column_py_type(pk)?;
+    let fk_name = format!("{}_id", to_snake_case(&target.name));
+    if doc.model.column(&fk_name).is_some() {
+        return None;
+    }
+    let row = rel.full_range.start_line as usize;
+    let line = doc.source.lines().nth(row)?;
+    let indent = line.get(..rel.full_range.start_col as usize)?;
+    if !indent.trim().is_empty() {
+        return None;
+    }
+    let new_text = format!(
+        "{indent}{fk_name}: Mapped[{py_type}] = mapped_column(ForeignKey(\"{table}.{}\"))\n",
+        pk.db_name()
+    );
+    let at = Position {
+        line: row as u32,
+        character: 0,
+    };
+    Some(single_file(uri, vec![insert_at(at, new_text)]))
+}
+
+/// REQ-CA-07: wrap the inner type of `Mapped[T]` in `Optional[...]`.
+fn build_ca_07_edit(
+    uri: &Uri,
+    model_name: &str,
+    col_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let col = doc.model.columns.get(col_name)?;
+    let assign = assignment_at(&doc.tree, col.name_range)?;
+    let ty = assign.child_by_field_name("type")?;
+    let full = text(ty, &doc.source);
+    let open = full.find('[')?;
+    let close = full.rfind(']')?;
+    if close <= open || !full[..open].trim_end().ends_with("Mapped") {
+        return None;
+    }
+    let inner = &full[open + 1..close];
+    let trimmed = inner.trim();
+    if trimmed.is_empty()
+        || trimmed == "None"
+        || trimmed.starts_with("Optional[")
+        || trimmed.starts_with("None |")
+        || trimmed.ends_with("| None")
+    {
+        return None;
+    }
+    let start = ty.start_byte() + open + 1 + (inner.len() - inner.trim_start().len());
+    let end = start + trimmed.len();
+    let edit = TextEdit {
+        range: Range {
+            start: offset_pos(&doc.source, start),
+            end: offset_pos(&doc.source, end),
+        },
+        new_text: format!("Optional[{trimmed}]"),
+    };
+    Some(single_file(uri, vec![edit]))
+}
+
+/// REQ-CA-08: add `unique=True` to the FK column's `mapped_column(...)`.
+fn build_ca_08_edit(
+    uri: &Uri,
+    model_name: &str,
+    col_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let col = doc.model.columns.get(col_name)?;
+    let assign = assignment_at(&doc.tree, col.name_range)?;
+    let args = call_args(assign)?;
+    let edits = match kwarg(args, "unique", &doc.source) {
+        Some(kw) => {
+            let value = kw.child_by_field_name("value")?;
+            if text(value, &doc.source) != "False" {
+                return None;
+            }
+            vec![replace_node(value, "True")]
+        }
+        None => append_arg_edits(&doc.source, args, "unique=True")?,
+    };
+    Some(single_file(uri, edits))
+}
+
+/// REQ-CA-10: `backref="x"` -> `back_populates="x"` here, plus the counterpart attribute
+/// appended to the target model (possibly in another file).
+fn build_ca_10_edit(
+    uri: &Uri,
+    model_name: &str,
+    rel_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let rel = doc.model.relationships.get(rel_name)?;
+    let assign = assignment_at(&doc.tree, rel.name_range)?;
+    let args = call_args(assign)?;
+    let kw = kwarg(args, "backref", &doc.source)?;
+    let counterpart = plain_identifier_string(kw.child_by_field_name("value")?, &doc.source)?;
+    let (target_uri, target) = state.find_model(&rel.target_model)?;
+    if target.relationship(&counterpart).is_some() || target.column(&counterpart).is_some() {
+        return None;
+    }
+
+    let target_source = state.file_sources.get(&target_uri)?.clone();
+    let target_tree = parse_python(&target_source)?;
+    let class = find_class_node(&target_tree, target.name_range)?;
+    let annotation = if rel.is_list {
+        format!("Mapped[\"{model_name}\"]")
+    } else {
+        format!("Mapped[list[\"{model_name}\"]]")
+    };
+    let line = format!("{counterpart}: {annotation} = relationship(back_populates=\"{rel_name}\")");
+    let added = class_body_append_edit(&target_source, class, &[line])?;
+
+    let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+    changes.entry(uri.clone()).or_default().push(replace_node(
+        kw.child_by_field_name("name")?,
+        "back_populates",
+    ));
+    changes.entry(target_uri).or_default().push(added);
+    Some(WorkspaceEdit::new(changes))
+}
+
+/// REQ-CA-11: `Base = declarative_base()` -> `class Base(DeclarativeBase): pass`, importing
+/// `DeclarativeBase` when missing.
+fn build_ca_11_edit(uri: &Uri, base_name: &str, state: &WorkspaceState) -> Option<WorkspaceEdit> {
+    let (source, tree) = load_source(uri, state)?;
+    let range = state
+        .file_facts
+        .get(uri)?
+        .declarative_bases
+        .iter()
+        .find(|b| b.legacy_call && b.name == base_name)?
+        .range;
+    let assign = assignment_at(&tree, range)?;
+    let stmt = assign
+        .parent()
+        .filter(|p| p.kind() == "expression_statement")?;
+    if stmt.start_position().column != 0 || assign.child_by_field_name("type").is_some() {
+        return None;
+    }
+    let call = assign.child_by_field_name("right")?;
+    let args = call.child_by_field_name("arguments")?;
+    if call.kind() != "call" || args.named_child_count() > 0 {
+        return None;
+    }
+    let end_row = stmt.end_position().row;
+    let rest = source
+        .lines()
+        .nth(end_row)?
+        .get(stmt.end_position().column..)?;
+    if !(rest.trim().is_empty() || rest.trim_start().starts_with('#')) {
+        return None;
+    }
+
+    let mut repl = replace_node(
+        stmt,
+        &format!("class {base_name}(DeclarativeBase):\n    pass"),
+    );
+    let mut edits = Vec::new();
+    if let Some(imp) = import_edit(
+        &source,
+        &tree,
+        "sqlalchemy.orm",
+        "DeclarativeBase",
+        point_pos(stmt.start_position()),
+    ) {
+        if imp.range.start == repl.range.start {
+            repl.new_text = format!("{}{}", imp.new_text, repl.new_text);
+        } else {
+            edits.push(imp);
+        }
+    }
+    edits.push(repl);
+    Some(single_file(uri, edits))
+}
+
+/// REQ-CA-12: add `timezone=True` to the column's `DateTime` type.
+fn build_ca_12_edit(
+    uri: &Uri,
+    model_name: &str,
+    col_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let col = doc.model.columns.get(col_name)?;
+    let assign = assignment_at(&doc.tree, col.name_range)?;
+    let args = call_args(assign)?;
+    let mut c = args.walk();
+    for arg in args.named_children(&mut c) {
+        match arg.kind() {
+            "identifier" | "attribute" if last_segment(text(arg, &doc.source)) == "DateTime" => {
+                let at = point_pos(arg.end_position());
+                return Some(single_file(
+                    uri,
+                    vec![insert_at(at, "(timezone=True)".to_string())],
+                ));
+            }
+            "call" => {
+                let is_datetime = arg
+                    .child_by_field_name("function")
+                    .is_some_and(|f| last_segment(text(f, &doc.source)) == "DateTime");
+                let Some(inner) = arg
+                    .child_by_field_name("arguments")
+                    .filter(|a| is_datetime && a.kind() == "argument_list")
+                else {
+                    continue;
+                };
+                let edits = match kwarg(inner, "timezone", &doc.source) {
+                    Some(kw) => {
+                        let value = kw.child_by_field_name("value")?;
+                        if text(value, &doc.source) != "False" {
+                            return None;
+                        }
+                        vec![replace_node(value, "True")]
+                    }
+                    None => append_arg_edits(&doc.source, inner, "timezone=True")?,
+                };
+                return Some(single_file(uri, edits));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// REQ-CA-13: `default=[]` -> `list`, `{}` -> `dict`, `set()` -> `set`.
+fn build_ca_13_edit(
+    uri: &Uri,
+    model_name: &str,
+    col_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let col = doc.model.columns.get(col_name)?;
+    let assign = assignment_at(&doc.tree, col.name_range)?;
+    let args = call_args(assign)?;
+    let value = kwarg(args, "default", &doc.source)?.child_by_field_name("value")?;
+    let compact: String = text(value, &doc.source)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let callable = match compact.as_str() {
+        "[]" => "list",
+        "{}" => "dict",
+        "set()" => "set",
+        _ => return None,
+    };
+    Some(single_file(uri, vec![replace_node(value, callable)]))
+}
+
+/// REQ-CA-14: add `: Mapped[<type>]` to a bare `name = mapped_column(<SQLType>)`.
+fn build_ca_14_edit(
+    uri: &Uri,
+    model_name: &str,
+    col_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let col = doc.model.columns.get(col_name)?;
+    if col.annotated {
+        return None;
+    }
+    let assign = assignment_at(&doc.tree, col.name_range)?;
+    let left = assign.child_by_field_name("left")?;
+    if left.kind() != "identifier" || assign.child_by_field_name("type").is_some() {
+        return None;
+    }
+    let py_type = col
+        .sql_type
+        .as_ref()
+        .and_then(py_type_of)
+        .or_else(|| py_type_of(&col.mapped_type))?;
+    let annotation = if col.args.nullable && !col.args.primary_key {
+        format!("Optional[{py_type}]")
+    } else {
+        py_type
+    };
+    let at = point_pos(left.end_position());
+    Some(single_file(
+        uri,
+        vec![insert_at(at, format!(": Mapped[{annotation}]"))],
+    ))
+}
+
+/// REQ-CA-15: remove `nullable=False`, trimming the surrounding comma and whitespace.
+fn build_ca_15_edit(
+    uri: &Uri,
+    model_name: &str,
+    col_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let col = doc.model.columns.get(col_name)?;
+    let assign = assignment_at(&doc.tree, col.name_range)?;
+    let args = call_args(assign)?;
+    let kw = kwarg(args, "nullable", &doc.source)?;
+    if text(kw.child_by_field_name("value")?, &doc.source) != "False" {
+        return None;
+    }
+    let mut c = args.walk();
+    let items: Vec<Node> = args.named_children(&mut c).collect();
+    let real: Vec<Node> = items
+        .iter()
+        .copied()
+        .filter(|n| n.kind() != "comment")
+        .collect();
+    let pos = real.iter().position(|n| n.id() == kw.id())?;
+
+    let (start, end) = if real.len() == 1 {
+        // Only argument: empty the parentheses.
+        (args.start_byte() + 1, args.end_byte() - 1)
+    } else if let Some(next) = real.get(pos + 1) {
+        (kw.start_byte(), next.start_byte())
+    } else {
+        (real[pos - 1].end_byte(), kw.end_byte())
+    };
+    let swallows_comment = items
+        .iter()
+        .any(|n| n.kind() == "comment" && n.start_byte() >= start && n.end_byte() <= end);
+    if swallows_comment {
+        return None;
+    }
+    let edit = TextEdit {
+        range: Range {
+            start: offset_pos(&doc.source, start),
+            end: offset_pos(&doc.source, end),
+        },
+        new_text: String::new(),
+    };
+    Some(single_file(uri, vec![edit]))
+}
+
+/// REQ-CA-16: insert `name="uq_<table>_<cols>"` into an unnamed constraint.
+fn build_ca_16_edit(
+    uri: &Uri,
+    model_name: &str,
+    index: usize,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let ta = doc.model.table_args.get(index)?;
+    let prefix = match ta.kind.as_str() {
+        "UniqueConstraint" => "uq",
+        "ForeignKeyConstraint" => "fk",
+        _ => return None,
+    };
+    let table = doc.model.table_name.as_deref()?;
+    if ta.columns.is_empty() {
+        return None;
+    }
+    let name = format!("{prefix}_{table}_{}", ta.columns.join("_"));
+    let start = Point {
+        row: ta.full_range.start_line as usize,
+        column: ta.full_range.start_col as usize,
+    };
+    let mut node = node_at(&doc.tree, ta.full_range)?;
+    while node.kind() != "call" || node.start_position() != start {
+        node = node.parent()?;
+    }
+    let args = node.child_by_field_name("arguments")?;
+    if args.kind() != "argument_list" || kwarg(args, "name", &doc.source).is_some() {
+        return None;
+    }
+    let edits = append_arg_edits(&doc.source, args, &format!("name=\"{name}\""))?;
+    Some(single_file(uri, edits))
+}
+
+/// The conventional `naming_convention` scaffold (F02 REQ-LINT-04), one entry per line.
+fn naming_convention_block() -> Vec<String> {
+    [
+        "metadata = MetaData(naming_convention={",
+        "    \"ix\": \"ix_%(column_0_label)s\",",
+        "    \"uq\": \"uq_%(table_name)s_%(column_0_name)s\",",
+        "    \"fk\": \"fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s\",",
+        "    \"pk\": \"pk_%(table_name)s\",",
+        "})",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// REQ-CA-17: scaffold `metadata = MetaData(naming_convention={...})` in the base class body.
+fn build_ca_17_edit(uri: &Uri, base_name: &str, state: &WorkspaceState) -> Option<WorkspaceEdit> {
+    let (source, tree) = load_source(uri, state)?;
+    let range = state
+        .file_facts
+        .get(uri)?
+        .declarative_bases
+        .iter()
+        .find(|b| !b.legacy_call && !b.naming_convention && b.name == base_name)?
+        .range;
+    let class = find_class_node(&tree, range)?;
+    if class.start_position().column != 0 {
+        return None;
+    }
+    let body = class.child_by_field_name("body")?;
+    let mut c = body.walk();
+    let stmts: Vec<Node> = body
+        .named_children(&mut c)
+        .filter(|n| n.kind() != "comment")
+        .collect();
+    let block = naming_convention_block();
+
+    let body_edit = match stmts.as_slice() {
+        [only] if only.kind() == "pass_statement" => {
+            if only.start_position().row == class_colon_row(class)? {
+                return None;
+            }
+            let indent = indent_before(&source, *only)?;
+            replace_node(*only, &block.join(&format!("\n{indent}")))
+        }
+        _ => class_body_append_edit(&source, class, &block)?,
+    };
+    let mut edits = Vec::new();
+    if let Some(imp) = import_edit(
+        &source,
+        &tree,
+        "sqlalchemy",
+        "MetaData",
+        point_pos(class.start_position()),
+    ) {
+        edits.push(imp);
+    }
+    edits.push(body_edit);
+    Some(single_file(uri, edits))
+}
+
+/// Columns to list in `foreign_keys=`: the composite `ForeignKeyConstraint` columns aimed at
+/// `target`, else the model's single-column FKs to it (at least two).
+fn fk_candidates(model: &Model, target: &Model) -> Option<Vec<Column>> {
+    let to_target = |table: &str| {
+        table == target.name
+            || target
+                .table_name
+                .as_deref()
+                .is_some_and(|t| table == t || last_segment(table) == t)
+    };
+    for ta in &model.table_args {
+        if ta.kind != "ForeignKeyConstraint" || ta.columns.len() < 2 {
+            continue;
+        }
+        let aimed = !ta.referred_columns.is_empty()
+            && ta
+                .referred_columns
+                .iter()
+                .all(|r| r.rsplit_once('.').is_some_and(|(t, _)| to_target(t)));
+        if aimed {
+            return ta
+                .columns
+                .iter()
+                .map(|c| model.column_by_db_name(c).cloned())
+                .collect();
+        }
+    }
+    let mut cols: Vec<Column> = model
+        .all_columns()
+        .filter(|c| {
+            c.foreign_key
+                .as_ref()
+                .is_some_and(|fk| to_target(&fk.table))
+        })
+        .cloned()
+        .collect();
+    if cols.len() < 2 {
+        return None;
+    }
+    cols.sort_by(|a, b| {
+        (
+            a.origin.is_some(),
+            a.name_range.start_line,
+            a.name_range.start_col,
+            &a.name,
+        )
+            .cmp(&(
+                b.origin.is_some(),
+                b.name_range.start_line,
+                b.name_range.start_col,
+                &b.name,
+            ))
+    });
+    Some(cols)
+}
+
+/// REQ-CA-18: scaffold `foreign_keys=[...]` on the relationship. Bare names are used when
+/// every column is declared above the relationship; otherwise the string form
+/// `"[Model.col, ...]"` (resolved lazily by SQLAlchemy).
+fn build_ca_18_edit(
+    uri: &Uri,
+    model_name: &str,
+    rel_name: &str,
+    state: &WorkspaceState,
+) -> Option<WorkspaceEdit> {
+    let doc = load_doc(uri, model_name, state)?;
+    let rel = doc.model.relationships.get(rel_name)?;
+    if rel.has_foreign_keys {
+        return None;
+    }
+    let (_, target) = state.find_model(&rel.target_model)?;
+    let cols = fk_candidates(&doc.model, &target)?;
+    let rel_pos = (rel.name_range.start_line, rel.name_range.start_col);
+    let declared_above = cols.iter().all(|c| {
+        c.origin.is_none()
+            && doc.model.columns.contains_key(&c.name)
+            && (c.name_range.start_line, c.name_range.start_col) < rel_pos
+    });
+    let arg = if declared_above {
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        format!("foreign_keys=[{}]", names.join(", "))
+    } else {
+        let names: Vec<String> = cols
+            .iter()
+            .map(|c| format!("{model_name}.{}", c.name))
+            .collect();
+        format!("foreign_keys=\"[{}]\"", names.join(", "))
+    };
+    let assign = assignment_at(&doc.tree, rel.name_range)?;
+    let args = call_args(assign)?;
+    Some(single_file(uri, append_arg_edits(&doc.source, args, &arg)?))
+}
+
+/// REQ-CA-19: rename `import sqlalchemy as <alias>` and every use of `<alias>` to `sa`.
+/// Declines when `sa` is already a name in the file or `<alias>` is rebound anywhere
+/// (a parameter, assignment target, ...), since the uses could not be told apart.
+fn build_ca_19_edit(uri: &Uri, alias: &str, state: &WorkspaceState) -> Option<WorkspaceEdit> {
+    let (source, tree) = load_source(uri, state)?;
+    let mut edits: Vec<TextEdit> = Vec::new();
+    let mut imported = false;
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let mut c = node.walk();
+        stack.extend(node.children(&mut c));
+        if node.kind() != "identifier" {
+            continue;
+        }
+        let name = text(node, &source);
+        if name != alias && name != "sa" {
+            continue;
+        }
+        let parent = node.parent()?;
+        let is_field = |f: &str| {
+            parent
+                .child_by_field_name(f)
+                .is_some_and(|n| n.id() == node.id())
+        };
+        match parent.kind() {
+            "attribute" if is_field("attribute") => continue,
+            "keyword_argument" if is_field("name") => continue,
+            _ => {}
+        }
+        if name == "sa" {
+            return None;
+        }
+        match parent.kind() {
+            "aliased_import" if is_field("alias") => {
+                if text(parent.child_by_field_name("name")?, &source) != "sqlalchemy" {
+                    return None;
+                }
+                imported = true;
+            }
+            "parameters"
+            | "typed_parameter"
+            | "global_statement"
+            | "nonlocal_statement"
+            | "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "list_splat_pattern"
+            | "as_pattern"
+            | "dotted_name"
+            | "import_from_statement" => return None,
+            "default_parameter"
+            | "typed_default_parameter"
+            | "function_definition"
+            | "class_definition"
+            | "named_expression"
+                if is_field("name") =>
+            {
+                return None;
+            }
+            "for_statement" | "for_in_clause" | "assignment" | "augmented_assignment"
+                if is_field("left") =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        edits.push(replace_node(node, "sa"));
+    }
+    if !imported {
+        return None;
+    }
+    edits.sort_by_key(|e| (pos_key(e.range.start), pos_key(e.range.end)));
+    Some(single_file(uri, edits))
+}
+
+// ── Shared edit helpers ───────────────────────────────────────────────────────
+
+struct Doc {
+    source: String,
+    tree: Tree,
+    model: Model,
+}
+
+fn load_source(uri: &Uri, state: &WorkspaceState) -> Option<(String, Tree)> {
+    let source = state.file_sources.get(uri)?.clone();
+    let tree = parse_python(&source)?;
+    Some((source, tree))
+}
+
+fn load_doc(uri: &Uri, model_name: &str, state: &WorkspaceState) -> Option<Doc> {
+    let (source, tree) = load_source(uri, state)?;
+    let model = state
+        .file_models
+        .get(uri)?
+        .iter()
+        .find(|m| m.name == model_name)?
+        .clone();
+    Some(Doc {
+        source,
+        tree,
+        model,
+    })
+}
+
+fn single_file(uri: &Uri, edits: Vec<TextEdit>) -> WorkspaceEdit {
+    let mut changes = HashMap::new();
+    changes.insert(uri.clone(), edits);
+    WorkspaceEdit::new(changes)
+}
+
+fn text<'s>(node: Node, source: &'s str) -> &'s str {
+    source.get(node.byte_range()).unwrap_or("")
+}
+
+fn node_range(node: Node) -> Range {
+    Range {
+        start: point_pos(node.start_position()),
+        end: point_pos(node.end_position()),
+    }
+}
+
+fn replace_node(node: Node, new_text: &str) -> TextEdit {
+    TextEdit {
+        range: node_range(node),
+        new_text: new_text.to_string(),
+    }
+}
+
+fn insert_at(at: Position, new_text: String) -> TextEdit {
+    TextEdit {
+        range: Range { start: at, end: at },
+        new_text,
+    }
+}
+
+/// Position (UTF-8 byte column) of a byte offset in `source`.
+fn offset_pos(source: &str, offset: usize) -> Position {
+    let before = source.get(..offset).unwrap_or(source);
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    Position {
+        line: before.matches('\n').count() as u32,
+        character: (before.len() - line_start) as u32,
+    }
+}
+
+fn last_segment(s: &str) -> &str {
+    s.rsplit('.').next().unwrap_or(s)
+}
+
+/// The smallest node spanning `r`.
+fn node_at(tree: &Tree, r: MRange) -> Option<Node<'_>> {
+    let start = Point {
+        row: r.start_line as usize,
+        column: r.start_col as usize,
+    };
+    let end = Point {
+        row: r.end_line as usize,
+        column: r.end_col as usize,
+    };
+    tree.root_node().descendant_for_point_range(start, end)
+}
+
+/// The `assignment` whose left side starts at `name_range`.
+fn assignment_at(tree: &Tree, name_range: MRange) -> Option<Node<'_>> {
+    let at = Point {
+        row: name_range.start_line as usize,
+        column: name_range.start_col as usize,
+    };
+    let mut node = node_at(tree, name_range)?;
+    loop {
+        if node.kind() == "assignment"
+            && node
+                .child_by_field_name("left")
+                .is_some_and(|l| l.start_position() == at)
+        {
+            return Some(node);
+        }
+        node = node.parent()?;
+    }
+}
+
+/// The `argument_list` of the call on an assignment's right-hand side.
+fn call_args(assign: Node) -> Option<Node> {
+    let call = assign.child_by_field_name("right")?;
+    if call.kind() != "call" {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    (args.kind() == "argument_list").then_some(args)
+}
+
+fn kwarg<'t>(args: Node<'t>, name: &str, source: &str) -> Option<Node<'t>> {
+    let mut c = args.walk();
+    args.named_children(&mut c).find(|n| {
+        n.kind() == "keyword_argument"
+            && n.child_by_field_name("name")
+                .is_some_and(|k| text(k, source) == name)
+    })
+}
+
+/// The text of a plain single-quoted/double-quoted identifier-like string literal.
+fn plain_identifier_string(node: Node, source: &str) -> Option<String> {
+    if node.kind() != "string" {
+        return None;
+    }
+    let t = text(node, source);
+    let q = t.chars().next().filter(|q| *q == '"' || *q == '\'')?;
+    let inner = t.strip_prefix(q)?.strip_suffix(q)?;
+    (!inner.is_empty() && inner.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .then(|| inner.to_string())
+}
+
+fn class_colon_row(class: Node) -> Option<usize> {
+    let mut c = class.walk();
+    class
+        .children(&mut c)
+        .find(|n| n.kind() == ":")
+        .map(|n| n.start_position().row)
+}
+
+/// The indentation preceding `node` on its line, when only whitespace precedes it.
+fn indent_before<'s>(source: &'s str, node: Node) -> Option<&'s str> {
+    let line = source.lines().nth(node.start_position().row)?;
+    let prefix = line.get(..node.start_position().column)?;
+    prefix.trim().is_empty().then_some(prefix)
+}
+
+/// Append `lines` after the last statement of a multi-line class body, at the body's
+/// indentation. Insertion is at the end of the statement's last line, so a trailing comment
+/// stays put. A one-line body (`class A(B): pass`) yields `None`.
+fn class_body_append_edit(source: &str, class: Node, lines: &[String]) -> Option<TextEdit> {
+    let body = class.child_by_field_name("body")?;
+    let mut c = body.walk();
+    let stmts: Vec<Node> = body
+        .named_children(&mut c)
+        .filter(|n| n.kind() != "comment")
+        .collect();
+    let first = *stmts.first()?;
+    let last = *stmts.last()?;
+    if first.start_position().row == class_colon_row(class)? {
+        return None;
+    }
+    let indent = indent_before(source, first)?;
+    let row = last.end_position().row;
+    let line = source.lines().nth(row)?;
+    let at = Position {
+        line: row as u32,
+        character: line.len() as u32,
+    };
+    let new_text: String = lines.iter().map(|l| format!("\n{indent}{l}")).collect();
+    Some(insert_at(at, new_text))
+}
+
+/// The edit that makes `from <module> import <name>` available, or `None` when `name` is
+/// already imported. Extends an existing `from <module> import ...`, else adds a line after
+/// the last top-level import, else inserts at `fallback`.
+fn import_edit(
+    source: &str,
+    tree: &Tree,
+    module: &str,
+    name: &str,
+    fallback: Position,
+) -> Option<TextEdit> {
+    let root = tree.root_node();
+    let mut c = root.walk();
+    let mut last_import: Option<Node> = None;
+    let mut same_module_last_name: Option<Node> = None;
+    for stmt in root.named_children(&mut c) {
+        match stmt.kind() {
+            "import_statement" => last_import = Some(stmt),
+            "import_from_statement" => {
+                last_import = Some(stmt);
+                let module_text = stmt
+                    .child_by_field_name("module_name")
+                    .map_or("", |m| text(m, source));
+                let mut nc = stmt.walk();
+                let names: Vec<Node> = stmt.children_by_field_name("name", &mut nc).collect();
+                if names.iter().any(|n| text(*n, source) == name) {
+                    return None;
+                }
+                if module_text == module {
+                    let mut wc = stmt.walk();
+                    let wildcard = stmt
+                        .named_children(&mut wc)
+                        .any(|n| n.kind() == "wildcard_import");
+                    if wildcard {
+                        return None;
+                    }
+                    if let Some(last) = names.last() {
+                        same_module_last_name.get_or_insert(*last);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(last_name) = same_module_last_name {
+        return Some(insert_at(
+            point_pos(last_name.end_position()),
+            format!(", {name}"),
+        ));
+    }
+    if let Some(imp) = last_import {
+        let row = imp.end_position().row;
+        let line = source.lines().nth(row)?;
+        let at = Position {
+            line: row as u32,
+            character: line.len() as u32,
+        };
+        return Some(insert_at(at, format!("\nfrom {module} import {name}")));
+    }
+    Some(insert_at(
+        fallback,
+        format!("from {module} import {name}\n\n"),
+    ))
+}
+
+/// The Python type a SQL column type maps to (REQ-CA-14); `None` when unclassifiable.
+fn py_type_of(t: &MappedType) -> Option<String> {
+    let s = match t {
+        MappedType::Int => "int",
+        MappedType::Str => "str",
+        MappedType::Float => "float",
+        MappedType::Bool => "bool",
+        MappedType::DateTime => "datetime.datetime",
+        MappedType::SqlType { name, .. } => match last_segment(name) {
+            "String" | "Text" | "Unicode" | "UnicodeText" => "str",
+            "Integer" | "BigInteger" | "SmallInteger" => "int",
+            "Boolean" => "bool",
+            "DateTime" => "datetime.datetime",
+            "Float" => "float",
+            "Numeric" => "decimal.Decimal",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(s.to_string())
+}
+
+/// The Python type to write in `Mapped[...]` for a column: its annotation when scalar,
+/// else the one inferred from its SQL type.
+fn column_py_type(col: &Column) -> Option<String> {
+    match &col.mapped_type {
+        MappedType::Unknown(s) if col.annotated && !s.is_empty() => Some(s.clone()),
+        t => py_type_of(t).or_else(|| col.sql_type.as_ref().and_then(py_type_of)),
+    }
+}
+
 // ── Tree helpers ──────────────────────────────────────────────────────────────
 
 fn parse_python(source: &str) -> Option<Tree> {
@@ -607,15 +1922,14 @@ fn insert_back_populates_edits(
     while node.kind() != "assignment" {
         node = node.parent()?;
     }
-    let call = node.child_by_field_name("right")?;
-    if call.kind() != "call" {
-        return None;
-    }
-    let args = call.child_by_field_name("arguments")?;
-    if args.kind() != "argument_list" {
-        return None;
-    }
-    let kw = format!("back_populates=\"{value}\"");
+    let args = call_args(node)?;
+    append_arg_edits(source, args, &format!("back_populates=\"{value}\""))
+}
+
+/// Edits appending the argument `kw` after the last argument of `args`: no leading comma for
+/// an empty call, no extra comma after an existing trailing comma, and one-per-line layouts
+/// keep their indentation (the new argument goes on its own line).
+fn append_arg_edits(source: &str, args: Node, kw: &str) -> Option<Vec<TextEdit>> {
     let insert = |at: Position, new_text: String| TextEdit {
         range: Range { start: at, end: at },
         new_text,
@@ -631,7 +1945,7 @@ fn insert_back_populates_edits(
             line: args.start_position().row as u32,
             character: args.start_position().column as u32 + 1,
         };
-        return Some(vec![insert(open, kw)]);
+        return Some(vec![insert(open, kw.to_string())]);
     };
 
     let comma = last.next_sibling().filter(|n| n.kind() == ",");
@@ -751,6 +2065,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         }
     }
 
@@ -1307,5 +2622,636 @@ mod tests {
         let params = mk_params(u, vec![diag], lsp_rng(0, 0, 0, 10));
         let actions = provide_code_actions(&params, &state);
         assert!(actions.is_empty());
+    }
+
+    // ── Catalog fixes (REQ-CA-05, 07, 08, 10..19), FixKind, ordering, fixAll ─────
+
+    const HDR: &str = "from sqlalchemy import DateTime, ForeignKey, ForeignKeyConstraint, Integer, String, UniqueConstraint\nfrom sqlalchemy.orm import Mapped, mapped_column, relationship\n\n\n";
+
+    fn index_into(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(src, None).unwrap();
+        let (models, mixins) =
+            crate::parsing::extractor::extract_classes(src, &tree, &dashmap::DashMap::new());
+        let u = uri(path);
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_file(&u, models);
+        state.update_mixins(&u, mixins);
+        state.update_facts(&u, crate::parsing::facts::extract_file_facts(src, &tree));
+        u
+    }
+
+    fn index_src(src: &str) -> (WorkspaceState, Uri) {
+        let state = WorkspaceState::new();
+        let u = index_into(&state, "file:///fixture.py", src);
+        (state, u)
+    }
+
+    fn model_of(state: &WorkspaceState, u: &Uri, name: &str) -> Model {
+        state
+            .file_models
+            .get(u)
+            .unwrap()
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap()
+            .clone()
+    }
+
+    fn col_range(state: &WorkspaceState, u: &Uri, model: &str, col: &str) -> MRange {
+        model_of(state, u, model).columns[col].name_range
+    }
+
+    fn rel_range(state: &WorkspaceState, u: &Uri, model: &str, rel: &str) -> MRange {
+        model_of(state, u, model).relationships[rel].name_range
+    }
+
+    fn quickfix(state: &WorkspaceState, u: &Uri, code: &str, r: MRange) -> Option<CodeAction> {
+        let params = mk_params(
+            u.clone(),
+            vec![dummy_diag(code, lsp_range(r))],
+            lsp_range(r),
+        );
+        provide_code_actions(&params, state)
+            .into_iter()
+            .find_map(|a| match a {
+                CodeActionOrCommand::CodeAction(a) if a.kind == Some(CodeActionKind::QUICKFIX) => {
+                    Some(a)
+                }
+                _ => None,
+            })
+    }
+
+    /// The file text after applying the quick fix for `code` at `r`; asserts valid Python.
+    fn fixed(state: &WorkspaceState, u: &Uri, code: &str, r: MRange) -> Option<String> {
+        let action = quickfix(state, u, code, r)?;
+        let resolved = resolve_code_action(action, state);
+        let edits = resolved
+            .edit
+            .expect("edit")
+            .changes
+            .expect("changes")
+            .get(u)
+            .cloned()
+            .unwrap_or_default();
+        let src = state.file_sources.get(u).unwrap().clone();
+        let out = apply(&src, &edits);
+        assert!(
+            !parse_python(&out).unwrap().root_node().has_error(),
+            "invalid python:\n{out}"
+        );
+        Some(out)
+    }
+
+    #[test]
+    fn ca_07_wraps_inner_type_in_optional() {
+        let body = "class A(Base):\n    __tablename__ = \"a\"\n    user_id: Mapped[int] = mapped_column(ForeignKey(\"u.id\"), nullable=True)\n";
+        let before = format!("{HDR}{body}");
+        let (state, u) = index_src(&before);
+        let r = col_range(&state, &u, "A", "user_id");
+        let out = fixed(&state, &u, "SQLA-W201", r).unwrap();
+        assert_eq!(out, before.replace("Mapped[int]", "Mapped[Optional[int]]"));
+
+        let already = before.replace("Mapped[int]", "Mapped[Optional[int]]");
+        let (state, u) = index_src(&already);
+        let r = col_range(&state, &u, "A", "user_id");
+        assert!(quickfix(&state, &u, "SQLA-W201", r).is_none());
+    }
+
+    #[test]
+    fn ca_08_adds_unique_true() {
+        let body = "class A(Base):\n    __tablename__ = \"a\"\n    owner_id: Mapped[int] = mapped_column(ForeignKey(\"u.id\"))\n";
+        let before = format!("{HDR}{body}");
+        let (state, u) = index_src(&before);
+        let r = col_range(&state, &u, "A", "owner_id");
+        let out = fixed(&state, &u, "SQLA-H407", r).unwrap();
+        assert_eq!(
+            out,
+            before.replace(
+                "ForeignKey(\"u.id\"))",
+                "ForeignKey(\"u.id\"), unique=True)"
+            )
+        );
+
+        let explicit = before.replace(
+            "ForeignKey(\"u.id\"))",
+            "ForeignKey(\"u.id\"), unique=False)",
+        );
+        let (state, u) = index_src(&explicit);
+        let r = col_range(&state, &u, "A", "owner_id");
+        let out = fixed(&state, &u, "SQLA-H407", r).unwrap();
+        assert_eq!(out, explicit.replace("unique=False", "unique=True"));
+    }
+
+    #[test]
+    fn ca_05_inserts_fk_column_before_relationship() {
+        let body = "class User(Base):\n    __tablename__ = \"users\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n\n\nclass Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    author: Mapped[\"User\"] = relationship()\n";
+        let before = format!("{HDR}{body}");
+        let (state, u) = index_src(&before);
+        let r = rel_range(&state, &u, "Post", "author");
+        let out = fixed(&state, &u, "SQLA-H406", r).unwrap();
+        assert_eq!(
+            out,
+            before.replace(
+                "    author: Mapped",
+                "    user_id: Mapped[int] = mapped_column(ForeignKey(\"users.id\"))\n    author: Mapped"
+            )
+        );
+
+        // No primary key on the target: nothing to reference, no fix.
+        let no_pk = before.replace(
+            "mapped_column(primary_key=True)\n\n\nclass Post",
+            "mapped_column()\n\n\nclass Post",
+        );
+        let (state, u) = index_src(&no_pk);
+        let r = rel_range(&state, &u, "Post", "author");
+        assert!(quickfix(&state, &u, "SQLA-H406", r).is_none());
+    }
+
+    #[test]
+    fn ca_10_rewrites_backref_and_adds_counterpart() {
+        let body = "class User(Base):\n    __tablename__ = \"users\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    posts: Mapped[List[\"Post\"]] = relationship(backref=\"author\")\n\n\nclass Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n";
+        let before = format!("{HDR}{body}");
+        let (state, u) = index_src(&before);
+        let r = rel_range(&state, &u, "User", "posts");
+        let out = fixed(&state, &u, "SQLA-W501", r).unwrap();
+        let expected = format!(
+            "{}    author: Mapped[\"User\"] = relationship(back_populates=\"posts\")\n",
+            before.replace("backref=", "back_populates=")
+        );
+        assert_eq!(out, expected);
+
+        // The counterpart name is already taken on the target: no fix.
+        let taken = format!("{before}    author: Mapped[str] = mapped_column()\n");
+        let (state, u) = index_src(&taken);
+        let r = rel_range(&state, &u, "User", "posts");
+        assert!(quickfix(&state, &u, "SQLA-W501", r).is_none());
+    }
+
+    #[test]
+    fn ca_10_edits_the_target_in_its_own_file() {
+        let state = WorkspaceState::new();
+        let user_src = format!(
+            "{HDR}class User(Base):\n    __tablename__ = \"users\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    posts: Mapped[List[\"Post\"]] = relationship(backref=\"author\")\n"
+        );
+        let post_src = format!(
+            "{HDR}class Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+        );
+        let uu = index_into(&state, "file:///user.py", &user_src);
+        let pu = index_into(&state, "file:///post.py", &post_src);
+        let r = rel_range(&state, &uu, "User", "posts");
+        let action = quickfix(&state, &uu, "SQLA-W501", r).unwrap();
+        let changes = resolve_code_action(action, &state)
+            .edit
+            .unwrap()
+            .changes
+            .unwrap();
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            apply(&user_src, &changes[&uu]),
+            user_src.replace("backref=", "back_populates=")
+        );
+        assert_eq!(
+            apply(&post_src, &changes[&pu]),
+            format!(
+                "{post_src}    author: Mapped[\"User\"] = relationship(back_populates=\"posts\")\n"
+            )
+        );
+    }
+
+    fn base_diag_range(state: &WorkspaceState, u: &Uri) -> MRange {
+        state.file_facts.get(u).unwrap().declarative_bases[0].range
+    }
+
+    #[test]
+    fn ca_11_rewrites_declarative_base_and_extends_import() {
+        let before = "from sqlalchemy.orm import Mapped\nfrom sqlalchemy.ext.declarative import declarative_base\n\nBase = declarative_base()\n";
+        let (state, u) = index_src(before);
+        let r = base_diag_range(&state, &u);
+        assert_eq!(
+            fixed(&state, &u, "SQLA-W502", r).unwrap(),
+            "from sqlalchemy.orm import Mapped, DeclarativeBase\nfrom sqlalchemy.ext.declarative import declarative_base\n\nclass Base(DeclarativeBase):\n    pass\n"
+        );
+
+        // Already imported: only the statement changes.
+        let before = "from sqlalchemy.orm import DeclarativeBase\nfrom sqlalchemy.ext.declarative import declarative_base\n\nBase = declarative_base()\n";
+        let (state, u) = index_src(before);
+        let r = base_diag_range(&state, &u);
+        assert_eq!(
+            fixed(&state, &u, "SQLA-W502", r).unwrap(),
+            "from sqlalchemy.orm import DeclarativeBase\nfrom sqlalchemy.ext.declarative import declarative_base\n\nclass Base(DeclarativeBase):\n    pass\n"
+        );
+
+        // No sqlalchemy.orm import yet: a new line after the last import.
+        let before = "from sqlalchemy.ext.declarative import declarative_base\n\nBase = declarative_base()\n";
+        let (state, u) = index_src(before);
+        let r = base_diag_range(&state, &u);
+        assert_eq!(
+            fixed(&state, &u, "SQLA-W502", r).unwrap(),
+            "from sqlalchemy.ext.declarative import declarative_base\nfrom sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase):\n    pass\n"
+        );
+
+        // Arguments (a custom metadata) would be dropped: no fix.
+        let before = "from sqlalchemy.ext.declarative import declarative_base\n\nBase = declarative_base(metadata=md)\n";
+        let (state, u) = index_src(before);
+        let r = base_diag_range(&state, &u);
+        assert!(quickfix(&state, &u, "SQLA-W502", r).is_none());
+    }
+
+    #[test]
+    fn ca_12_adds_timezone_true() {
+        for (ty, want) in [
+            ("DateTime", "DateTime(timezone=True)"),
+            ("DateTime()", "DateTime(timezone=True)"),
+            ("DateTime(timezone=False)", "DateTime(timezone=True)"),
+        ] {
+            let body = format!(
+                "class A(Base):\n    __tablename__ = \"a\"\n    created: Mapped[datetime] = mapped_column({ty})\n"
+            );
+            let before = format!("{HDR}{body}");
+            let (state, u) = index_src(&before);
+            let r = col_range(&state, &u, "A", "created");
+            let out = fixed(&state, &u, "SQLA-H205", r).unwrap();
+            assert_eq!(out, format!("{HDR}{}", body.replace(ty, want)), "type {ty}");
+        }
+        // No DateTime type argument to extend: no fix.
+        let before = format!(
+            "{HDR}class A(Base):\n    __tablename__ = \"a\"\n    created: Mapped[datetime] = mapped_column()\n"
+        );
+        let (state, u) = index_src(&before);
+        let r = col_range(&state, &u, "A", "created");
+        assert!(quickfix(&state, &u, "SQLA-H205", r).is_none());
+    }
+
+    #[test]
+    fn ca_13_wraps_mutable_default() {
+        for (lit, want) in [("[]", "list"), ("{}", "dict"), ("set()", "set")] {
+            let before = format!(
+                "{HDR}class A(Base):\n    __tablename__ = \"a\"\n    tags: Mapped[list] = mapped_column(default={lit})\n"
+            );
+            let (state, u) = index_src(&before);
+            let r = col_range(&state, &u, "A", "tags");
+            let out = fixed(&state, &u, "SQLA-W203", r).unwrap();
+            assert_eq!(out, before.replace(lit, want), "default {lit}");
+        }
+        let before = format!(
+            "{HDR}class A(Base):\n    __tablename__ = \"a\"\n    tags: Mapped[list] = mapped_column(default=[1])\n"
+        );
+        let (state, u) = index_src(&before);
+        let r = col_range(&state, &u, "A", "tags");
+        assert!(quickfix(&state, &u, "SQLA-W203", r).is_none());
+    }
+
+    #[test]
+    fn ca_14_adds_mapped_annotation_inferred_from_sql_type() {
+        let cases = [
+            (
+                "name = mapped_column(String(120))",
+                "name: Mapped[Optional[str]] = mapped_column(String(120))",
+            ),
+            (
+                "name = mapped_column(String(120), nullable=False)",
+                "name: Mapped[str] = mapped_column(String(120), nullable=False)",
+            ),
+            (
+                "name = mapped_column(Integer, primary_key=True)",
+                "name: Mapped[int] = mapped_column(Integer, primary_key=True)",
+            ),
+        ];
+        for (line, want) in cases {
+            let before = format!("{HDR}class A(Base):\n    __tablename__ = \"a\"\n    {line}\n");
+            let (state, u) = index_src(&before);
+            let r = col_range(&state, &u, "A", "name");
+            let out = fixed(&state, &u, "SQLA-W504", r).unwrap();
+            assert_eq!(out, before.replace(line, want), "{line}");
+        }
+        // Unclassifiable SQL type: no fix.
+        let before = format!(
+            "{HDR}class A(Base):\n    __tablename__ = \"a\"\n    name = mapped_column(JSON)\n"
+        );
+        let (state, u) = index_src(&before);
+        let r = col_range(&state, &u, "A", "name");
+        assert!(quickfix(&state, &u, "SQLA-W504", r).is_none());
+    }
+
+    #[test]
+    fn ca_15_drops_nullable_false() {
+        let cases = [
+            ("mapped_column(nullable=False)", "mapped_column()"),
+            (
+                "mapped_column(String(50), nullable=False)",
+                "mapped_column(String(50))",
+            ),
+            (
+                "mapped_column(nullable=False, index=True)",
+                "mapped_column(index=True)",
+            ),
+            (
+                "mapped_column(\n        String(50),\n        nullable=False,\n    )",
+                "mapped_column(\n        String(50),\n    )",
+            ),
+        ];
+        for (call, want) in cases {
+            let before = format!(
+                "{HDR}class A(Base):\n    __tablename__ = \"a\"\n    bio: Mapped[Optional[str]] = {call}\n"
+            );
+            let (state, u) = index_src(&before);
+            let r = col_range(&state, &u, "A", "bio");
+            let out = fixed(&state, &u, "SQLA-H202", r).unwrap();
+            assert_eq!(out, before.replace(call, want), "{call}");
+        }
+    }
+
+    #[test]
+    fn ca_16_names_the_constraint() {
+        let before = format!(
+            "{HDR}class A(Base):\n    __tablename__ = \"users\"\n    email: Mapped[str] = mapped_column(String)\n    __table_args__ = (UniqueConstraint(\"email\"),)\n"
+        );
+        let (state, u) = index_src(&before);
+        let r = model_of(&state, &u, "A").table_args[0].full_range;
+        let out = fixed(&state, &u, "SQLA-H106", r).unwrap();
+        assert_eq!(
+            out,
+            before.replace(
+                "UniqueConstraint(\"email\")",
+                "UniqueConstraint(\"email\", name=\"uq_users_email\")"
+            )
+        );
+    }
+
+    #[test]
+    fn ca_17_scaffolds_naming_convention() {
+        let before = "from sqlalchemy.orm import DeclarativeBase\n\n\nclass Base(DeclarativeBase):\n    pass\n";
+        let (state, u) = index_src(before);
+        let r = base_diag_range(&state, &u);
+        let block = "    metadata = MetaData(naming_convention={\n        \"ix\": \"ix_%(column_0_label)s\",\n        \"uq\": \"uq_%(table_name)s_%(column_0_name)s\",\n        \"fk\": \"fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s\",\n        \"pk\": \"pk_%(table_name)s\",\n    })\n";
+        assert_eq!(
+            fixed(&state, &u, "SQLA-H107", r).unwrap(),
+            format!(
+                "from sqlalchemy.orm import DeclarativeBase\nfrom sqlalchemy import MetaData\n\n\nclass Base(DeclarativeBase):\n{block}"
+            )
+        );
+
+        // A body with other statements gets the block appended.
+        let before = "from sqlalchemy import MetaData\nfrom sqlalchemy.orm import DeclarativeBase\n\n\nclass Base(DeclarativeBase):\n    type_annotation_map = {}\n";
+        let (state, u) = index_src(before);
+        let r = base_diag_range(&state, &u);
+        assert_eq!(
+            fixed(&state, &u, "SQLA-H107", r).unwrap(),
+            format!("{before}{block}")
+        );
+    }
+
+    #[test]
+    fn ca_18_adds_foreign_keys_for_ambiguous_and_composite() {
+        let ambiguous = format!(
+            "{HDR}class User(Base):\n    __tablename__ = \"user\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n\n\nclass Post(Base):\n    __tablename__ = \"post\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    author_id: Mapped[int] = mapped_column(ForeignKey(\"user.id\"))\n    editor_id: Mapped[int] = mapped_column(ForeignKey(\"user.id\"))\n    author: Mapped[\"User\"] = relationship()\n"
+        );
+        let (state, u) = index_src(&ambiguous);
+        let r = rel_range(&state, &u, "Post", "author");
+        assert_eq!(
+            fixed(&state, &u, "SQLA-W304", r).unwrap(),
+            ambiguous.replace(
+                "relationship()",
+                "relationship(foreign_keys=[author_id, editor_id])"
+            )
+        );
+
+        // Columns declared after the relationship: the lazy string form.
+        let late = format!(
+            "{HDR}class User(Base):\n    __tablename__ = \"user\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n\n\nclass Post(Base):\n    __tablename__ = \"post\"\n    author: Mapped[\"User\"] = relationship()\n    author_id: Mapped[int] = mapped_column(ForeignKey(\"user.id\"))\n    editor_id: Mapped[int] = mapped_column(ForeignKey(\"user.id\"))\n"
+        );
+        let (state, u) = index_src(&late);
+        let r = rel_range(&state, &u, "Post", "author");
+        assert_eq!(
+            fixed(&state, &u, "SQLA-W304", r).unwrap(),
+            late.replace(
+                "relationship()",
+                "relationship(foreign_keys=\"[Post.author_id, Post.editor_id]\")"
+            )
+        );
+
+        let composite = format!(
+            "{HDR}class Parent(Base):\n    __tablename__ = \"parent\"\n    a: Mapped[int] = mapped_column(primary_key=True)\n    b: Mapped[int] = mapped_column(primary_key=True)\n\n\nclass Child(Base):\n    __tablename__ = \"child\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    a_id: Mapped[int] = mapped_column()\n    b_id: Mapped[int] = mapped_column()\n    __table_args__ = (ForeignKeyConstraint([\"a_id\", \"b_id\"], [\"parent.a\", \"parent.b\"]),)\n    parent: Mapped[\"Parent\"] = relationship()\n"
+        );
+        let (state, u) = index_src(&composite);
+        let r = rel_range(&state, &u, "Child", "parent");
+        assert_eq!(
+            fixed(&state, &u, "SQLA-W305", r).unwrap(),
+            composite.replace("relationship()", "relationship(foreign_keys=[a_id, b_id])")
+        );
+
+        // Already disambiguated: no fix.
+        let done = ambiguous.replace("relationship()", "relationship(foreign_keys=[author_id])");
+        let (state, u) = index_src(&done);
+        let r = rel_range(&state, &u, "Post", "author");
+        assert!(quickfix(&state, &u, "SQLA-W304", r).is_none());
+    }
+
+    fn alias_range(state: &WorkspaceState, u: &Uri) -> MRange {
+        state.file_facts.get(u).unwrap().sqlalchemy_aliases[0].1
+    }
+
+    #[test]
+    fn ca_19_renames_alias_and_every_use() {
+        let before = "import sqlalchemy as sql\n\n\nclass A(Base):\n    __tablename__ = \"a\"\n    id = sql.Column(sql.Integer, primary_key=True)\n    name = sql.Column(sql.String(10), nullable=False)\n";
+        let (state, u) = index_src(before);
+        let r = alias_range(&state, &u);
+        assert_eq!(
+            fixed(&state, &u, "SQLA-I505", r).unwrap(),
+            before.replace("as sql\n", "as sa\n").replace("sql.", "sa.")
+        );
+
+        // `sql` is rebound as a parameter somewhere: uses cannot be told apart, no fix.
+        let shadowed = format!("{before}\n\ndef run(sql):\n    return sql\n");
+        let (state, u) = index_src(&shadowed);
+        let r = alias_range(&state, &u);
+        assert!(quickfix(&state, &u, "SQLA-I505", r).is_none());
+
+        // `sa` already names something else: no fix.
+        let taken = format!("{before}\nsa = 1\n");
+        let (state, u) = index_src(&taken);
+        let r = alias_range(&state, &u);
+        assert!(quickfix(&state, &u, "SQLA-I505", r).is_none());
+    }
+
+    #[test]
+    fn actions_return_in_catalog_order_with_fix_kind_marks() {
+        let before = format!(
+            "{HDR}class A(Base):\n    __tablename__ = \"a\"\n    user_id: Mapped[int] = mapped_column(ForeignKey(\"u.id\"), nullable=True)\n"
+        );
+        let (state, u) = index_src(&before);
+        let col = col_range(&state, &u, "A", "user_id");
+        let name = model_of(&state, &u, "A").name_range;
+        // Diagnostic order is the reverse of catalog order (CA-07 before CA-03).
+        let params = mk_params(
+            u.clone(),
+            vec![
+                dummy_diag("SQLA-W201", lsp_range(col)),
+                dummy_diag("SQLA-W101", lsp_range(name)),
+            ],
+            lsp_range(name),
+        );
+        let actions: Vec<CodeAction> = provide_code_actions(&params, &state)
+            .into_iter()
+            .filter_map(|a| match a {
+                CodeActionOrCommand::CodeAction(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions.len(), 2);
+        assert!(actions[0].title.contains("__tablename__"), "{actions:?}");
+        assert!(actions[1].title.contains("Optional"), "{actions:?}");
+
+        let data = |a: &CodeAction| -> ActionData {
+            serde_json::from_value(a.data.clone().unwrap()).unwrap()
+        };
+        // Unsafe (CA-03): no preferred flag; Safe (CA-07): preferred.
+        assert!(!data(&actions[0]).safe);
+        assert_eq!(actions[0].is_preferred, None);
+        assert!(data(&actions[1]).safe);
+        assert_eq!(actions[1].is_preferred, Some(true));
+
+        assert_eq!(fix_kind_for_code("SQLA-W101"), FixKind::Unsafe);
+        assert_eq!(fix_kind_for_code("SQLA-I505"), FixKind::Safe);
+        assert_eq!(fix_kind_for_code("SQLA-W104"), FixKind::None);
+    }
+
+    fn te(sl: u32, sc: u32, el: u32, ec: u32, text: &str) -> TextEdit {
+        TextEdit {
+            range: lsp_rng(sl, sc, el, ec),
+            new_text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn merge_drops_overlapping_fixes_atomically_and_deterministically() {
+        let group = |rank: usize, code: &str, edits: Vec<TextEdit>| FixGroup {
+            rank,
+            diag: dummy_diag(code, lsp_rng(0, 0, 0, 0)),
+            edits,
+        };
+        let groups = vec![
+            group(3, "INSERT_SAME_START", vec![te(0, 0, 0, 0, "x")]),
+            group(2, "OVERLAP", vec![te(0, 3, 0, 4, "y")]),
+            group(1, "FIRST", vec![te(0, 0, 0, 5, "z")]),
+            // Second edit overlaps FIRST: the whole fix is skipped, not just that edit.
+            group(4, "ATOMIC", vec![te(1, 0, 1, 2, "a"), te(0, 2, 0, 3, "b")]),
+            group(5, "FAR", vec![te(2, 0, 2, 1, "c")]),
+            // An exact duplicate of an accepted edit is shared, not a conflict.
+            group(6, "DUP", vec![te(2, 0, 2, 1, "c")]),
+        ];
+        let (diags, edits) = merge_fixes(groups);
+        let codes: Vec<&str> = diags.iter().filter_map(diag_code).collect();
+        assert_eq!(codes, ["FIRST", "FAR", "DUP"]);
+        assert_eq!(edits, vec![te(0, 0, 0, 5, "z"), te(2, 0, 2, 1, "c")]);
+    }
+
+    fn fix_all_params(u: &Uri, only: Option<Vec<CodeActionKind>>) -> CodeActionParams {
+        let mut p = mk_params(u.clone(), vec![], lsp_rng(0, 0, 0, 0));
+        p.context.only = only;
+        p
+    }
+
+    #[test]
+    fn fix_all_applies_only_safe_fixes_merged() {
+        let before = "import sqlalchemy as sql\nfrom sqlalchemy.orm import Mapped, mapped_column\n\n\nclass A(Base):\n    __tablename__ = \"a\"\n    user_id: Mapped[int] = mapped_column(sql.ForeignKey(\"u.id\"), nullable=True)\n";
+        let (state, u) = index_src(before);
+        let alias = alias_range(&state, &u);
+        let col = col_range(&state, &u, "A", "user_id");
+        let name = model_of(&state, &u, "A").name_range;
+        state.diagnostics.insert(
+            u.clone(),
+            vec![
+                dummy_diag("SQLA-W101", lsp_range(name)), // Unsafe: excluded
+                dummy_diag("SQLA-W201", lsp_range(col)),
+                dummy_diag("SQLA-I505", lsp_range(alias)),
+            ],
+        );
+
+        // Listing: metadata only, only on request.
+        let want = CodeActionKind::new("source.fixAll");
+        let actions = provide_code_actions(&fix_all_params(&u, Some(vec![want])), &state);
+        assert_eq!(actions.len(), 1);
+        let CodeActionOrCommand::CodeAction(action) = actions.into_iter().next().unwrap() else {
+            panic!("expected CodeAction")
+        };
+        assert_eq!(action.title, "Fix all auto-fixable SQLAlchemy problems");
+        assert_eq!(
+            action.kind,
+            Some(CodeActionKind::new("source.fixAll.sqlalchemy"))
+        );
+        assert!(action.edit.is_none() && action.diagnostics.is_none());
+
+        let resolved = resolve_code_action(action, &state);
+        let edits = resolved.edit.unwrap().changes.unwrap().remove(&u).unwrap();
+        let out = apply(before, &edits);
+        assert_eq!(
+            out,
+            "import sqlalchemy as sa\nfrom sqlalchemy.orm import Mapped, mapped_column\n\n\nclass A(Base):\n    __tablename__ = \"a\"\n    user_id: Mapped[Optional[int]] = mapped_column(sa.ForeignKey(\"u.id\"), nullable=True)\n"
+        );
+        let resolved_codes: Vec<&str> = resolved
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(diag_code)
+            .collect();
+        assert_eq!(resolved_codes, ["SQLA-I505", "SQLA-W201"]);
+    }
+
+    #[test]
+    fn fix_all_is_requested_hierarchically_and_never_unprompted() {
+        let before = format!(
+            "{HDR}class A(Base):\n    __tablename__ = \"a\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+        );
+        let (state, u) = index_src(&before);
+        let name = model_of(&state, &u, "A").name_range;
+        let fix_all_count = |only: Option<Vec<CodeActionKind>>| {
+            provide_code_actions(&fix_all_params(&u, only), &state)
+                .into_iter()
+                .filter(|a| {
+                    matches!(a, CodeActionOrCommand::CodeAction(c)
+                        if c.kind == Some(CodeActionKind::new("source.fixAll.sqlalchemy")))
+                })
+                .count()
+        };
+
+        // Only an Unsafe finding: no Safe fix exists, so no action.
+        state
+            .diagnostics
+            .insert(u.clone(), vec![dummy_diag("SQLA-W101", lsp_range(name))]);
+        assert_eq!(
+            fix_all_count(Some(vec![CodeActionKind::new("source.fixAll")])),
+            0
+        );
+
+        state
+            .diagnostics
+            .insert(u.clone(), vec![dummy_diag("SQLA-W201", lsp_range(name))]);
+        assert_eq!(fix_all_count(None), 0);
+        assert_eq!(fix_all_count(Some(vec![CodeActionKind::QUICKFIX])), 0);
+        assert_eq!(
+            fix_all_count(Some(vec![CodeActionKind::new("source.fixAll")])),
+            1
+        );
+        assert_eq!(
+            fix_all_count(Some(vec![CodeActionKind::new("source.fixAll.sqlalchemy")])),
+            1
+        );
+
+        // Nothing fixable left at resolve time: an empty edit, not an error.
+        state.diagnostics.insert(u.clone(), vec![]);
+        let stale = meta_action(
+            FIX_ALL_TITLE,
+            CodeActionKind::new(FIX_ALL_KIND),
+            None,
+            ActionData::new(FIX_ALL_ID, &u, ""),
+        );
+        let resolved = resolve_code_action(stale, &state);
+        assert!(resolved.edit.unwrap().changes.unwrap().is_empty());
     }
 }

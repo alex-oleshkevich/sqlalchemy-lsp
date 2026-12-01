@@ -68,6 +68,24 @@ The server enables 22 of the 27 F02 rules out of the box, so a project with no c
 
 To turn a default-on rule off, name it in `diagnostics.ignore`. To turn an off-by-default rule on, name it in `diagnostics.select`. To re-level any rule, set `diagnostics.severity` — the code stays stable. The resolution order and these keys are owned by [E15 REQ-CFG-07](../foundations/E15-app-config.md#55-the-diagnostic-code-scheme) and [REQ-CFG-08](../foundations/E15-app-config.md#55-the-diagnostic-code-scheme).
 
+#### Implementation status
+
+All 27 rules are implemented in `src/features/f02.rs` (`SQLA-W502`, `I503`, `W504`, `I505`, `I506` in `src/features/f02_modern.rs`, called from `f02::check_file`). Implementation notes where behavior is narrower or more specific than the prose above:
+
+- **`SQLA-W304` / `SQLA-W411`** stay silent when the relationship sets `primaryjoin=` (it orients or disambiguates the join, e.g. `primaryjoin=remote(Team.id) == Team.parent_id`).
+- **`SQLA-H106`** stays silent when the model's declarative root (`Model.declarative_root`) has a base fact with a `naming_convention`. A named `Index("ix", ...)` never fires.
+- **`SQLA-H107`** fires once per declarative base fact without a `naming_convention`, anchored on the base's range in the file that declares it.
+- **`SQLA-W203`** suggests the matching callable: `list` for `[]`/`list(...)`, `dict` for `{}`/`{k: v}`/`dict(...)`, `set` for `{a, b}`/`set(...)`.
+- **`SQLA-H205`** reads the explicit SQL type (`DateTime(timezone=True)`) when present, so `Mapped[datetime]` + `mapped_column(DateTime(timezone=True))` is silent; legacy `Column(DateTime)` without `timezone=True` fires.
+- **`SQLA-H206`** fires for a `String`/`VARCHAR` SQL type with no length argument when `target_dialect` (the part before any `+driver`, case-insensitive) is `mysql`, `mariadb`, `oracle` or `mssql`; silent when unset. The CLI and the server both pass the configured dialect into F02.
+- **`SQLA-I207`** checks the model's own columns only (inherited columns are reported on their declaring class).
+- **`SQLA-W305`** fires on a relationship without `foreign_keys=`/`primaryjoin=` when the model has a multi-column `ForeignKeyConstraint` referring to the target table. Several single-column FKs to the target are `SQLA-W304`'s case.
+- **`SQLA-H412`** matches `secondary=` (identifier or string) against Core `Table("name", ...)` declarations by table name; a column without a `ForeignKey` counts as a data column.
+- **`SQLA-H416`** matches a `viewonly=True` relationship's name against any file's recorded write sites (`attribute_writes`); the receiver is not checked.
+- **`SQLA-H601`** looks for `<name>.expression` / `<name>.inplace.expression` among the class's decorated methods.
+- **`SQLA-H602`** reports a proxy whose relationship is not on the model (inherited included) or whose attribute is not a column, relationship, method or proxy of the target model; silent when the target model cannot be resolved.
+- **`SQLA-H603`** parses every string argument of `validates(...)` and fires once per name that is a list relationship while `include_removes=True` is absent.
+
 ### 5.2 Structure & constraints (`SQLA-1xx`)
 
 These three rules sit alongside the F01 structure diagnostics (`SQLA-W101` missing-tablename, `SQLA-E102` duplicate-tablename, `SQLA-E103` duplicate-column, `SQLA-E105` table-arg-column-not-found, all owned by [F01](F01-orm-correctness-diagnostics.md)). F02 owns the three that are about good practice rather than correctness.
@@ -278,7 +296,7 @@ These two rules sit alongside F01's foreign-key correctness core (`SQLA-E301` un
   parent: Mapped["Parent"] = relationship(foreign_keys=[a_id, b_id])
   ```
 
-- **Detectability:** **heuristic.** It detects a `ForeignKeyConstraint` in `__table_args__` (a composite FK) or two single-column FKs to the same target table, then checks the relationship for `foreign_keys=`. Composite-FK detection from `__table_args__` is the harder half; when the constraint can't be parsed, the rule stays silent. F11 offers a quick-fix listing the composite columns.
+- **Detectability:** **heuristic.** It detects a `ForeignKeyConstraint` in `__table_args__` (a composite FK) to the target table, then checks the relationship for `foreign_keys=`. Composite-FK detection from `__table_args__` is the harder half; when the constraint can't be parsed, the rule stays silent. F11 offers a quick-fix listing the composite columns.
 
 ### 5.5 Relationships (`SQLA-4xx`)
 
@@ -323,7 +341,7 @@ These six rules sit alongside F01's relationship correctness core (`SQLA-E401`, 
 **REQ-LINT-15 — `SQLA-W413` non-collection-mapped.**
 
 - **Default:** warning · **on**.
-- **Triggers when** a relationship's annotation is a bare scalar (`Mapped["Post"]`) but its wiring implies a collection — its `back_populates` counterpart is a collection, or `uselist=True` is set. The annotation and the cardinality disagree, so the typed attribute lies about its shape.
+- **Triggers when** a relationship's annotation is a bare scalar (`Mapped["Post"]`), it sets no explicit `uselist=`, and its `back_populates` counterpart is a **many-to-many** collection (`is_list` with a `secondary`). A plain many-to-one scalar facing a one-to-many collection is the normal shape and never fires. The annotation and the cardinality disagree, so the typed attribute lies about its shape.
 - **Message:** `relationship \`User.posts\` is typed as a scalar but is a collection; use Mapped[list[Post]]`.
 - **Example.**
 
@@ -800,6 +818,9 @@ Accessibility (§13.2) is N/A — F02 is a pure-data diagnostics feature with no
 - **Related:** [F01-orm-correctness-diagnostics](F01-orm-correctness-diagnostics.md) — the correctness core this spec sits beside and cross-references but never duplicates; [F11-code-actions](F11-code-actions.md) — the quick-fixes that repair the fixable lints (byte-identical to `check --fix`); [E17-testing](../foundations/E17-testing.md) — the per-code fixtures registry and the CLI/server parity rule; [E29-e2e-testing](../foundations/E29-e2e-testing.md) — the harness and shared protocol-conformance journeys; [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md) — the default-on-except-two decision, as amended by [ADR-008](../decisions/ADR-008-default-off-missing-column-comment.md) — `SQLA-I207` off by default for noise/opinion — and [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) — `SQLA-W204` off by default for the same reason.
 
 ## 17. Changelog
+
+- **2026-12-01** — Implementation pass: added "Implementation status" (§5.1) documenting every rule's concrete trigger. `SQLA-W304`/`W411` honor `primaryjoin=`; `SQLA-H106` honors a base `naming_convention`; `SQLA-W203` suggests `dict`/`set` for those literals; `SQLA-H205` reads `DateTime(timezone=True)` and legacy `Column(DateTime)`; `SQLA-H107`, `H206`, `I207`, `W305`, `H412`, `H416`, `H601`, `H602`, `H603` are now implemented; `SQLA-H206` is gated on `mysql`/`mariadb`/`oracle`/`mssql`.
+- **2026-12-01** — v0.7: REQ-LINT-15 (`SQLA-W413`) trigger text narrowed to what the rule checks — a scalar annotation whose `back_populates` counterpart is a many-to-many collection — instead of every many-to-one.
 
 - **2026-09-30** — v0.6: `SQLA-H414` (lazy-select-scalar) now ships off by default ([ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md)); the off-by-default set is now five rules (§5.1, REQ-LINT-01, REQ-LINT-16, §6 catalog).
 - **2026-09-21** — v0.5: `SQLA-W204` (default-and-server-default) now ships off by default ([ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md)) — off for noise/opinion (it fires on the deliberate dual-default idiom, not only mistakes), not heuristic instability; reframed the default-off set from three rules to four.

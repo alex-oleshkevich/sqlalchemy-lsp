@@ -1329,7 +1329,7 @@ pub fn provide_completions(
     }
 
     let source_bytes = source.as_bytes();
-    let tree_ref = state.parse_trees.get(uri);
+    let tree_ref = state.tree_for(uri);
     let leaf = tree_ref.as_ref().map(|t| {
         let root = t.root_node();
         let cursor_pt = tree_sitter::Point {
@@ -1518,6 +1518,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         }
     }
 
@@ -1581,6 +1582,8 @@ mod tests {
                 branch_labels: Vec::new(),
                 depends_on: Vec::new(),
                 op_calls: vec![],
+                down_revision_refs: vec![],
+                depends_on_refs: vec![],
             },
         );
     }
@@ -1634,6 +1637,8 @@ mod tests {
                 branch_labels: Vec::new(),
                 depends_on: Vec::new(),
                 op_calls: vec![],
+                down_revision_refs: vec![],
+                depends_on_refs: vec![],
             },
         );
         let pos = Position {

@@ -66,6 +66,7 @@ fn declarative_bases(root: Node, src: &[u8]) -> Vec<DeclarativeBaseFact> {
                 name: node_text(name, src).to_string(),
                 legacy_call: false,
                 naming_convention: class_declares_naming_convention(*class, src, &nc_names),
+                has_repr: class_defines_repr(*class, src),
                 range: ts_range(name),
             });
         }
@@ -104,6 +105,7 @@ fn declarative_bases(root: Node, src: &[u8]) -> Vec<DeclarativeBaseFact> {
             name: node_text(left, src).to_string(),
             legacy_call,
             naming_convention: passes_nc_metadata(config, src, &nc_names),
+            has_repr: false,
             range: ts_range(left),
         });
     }
@@ -131,6 +133,23 @@ fn collect_module_level<'t>(
     for child in node.children(&mut c) {
         collect_module_level(child, classes, assignments);
     }
+}
+
+/// True when the class body defines `def __repr__` (decorated or not).
+fn class_defines_repr(class: Node, src: &[u8]) -> bool {
+    let Some(body) = class.child_by_field_name("body") else {
+        return false;
+    };
+    let mut c = body.walk();
+    body.named_children(&mut c).any(|stmt| {
+        let def = if stmt.kind() == "decorated_definition" {
+            stmt.child_by_field_name("definition")
+        } else {
+            Some(stmt)
+        };
+        def.filter(|d| d.kind() == "function_definition")
+            .is_some_and(|d| field_text(d, "name", src) == "__repr__")
+    })
 }
 
 fn class_declares_naming_convention(class: Node, src: &[u8], nc: &HashSet<&str>) -> bool {

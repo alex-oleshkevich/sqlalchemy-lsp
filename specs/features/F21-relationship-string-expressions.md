@@ -207,4 +207,6 @@ Target: **100%** — every `REQ-SEK-NN` and every §10 case ([E17](../foundation
 
 ## 16. Changelog
 
+- **2026-12-01** — Extraction (REQ-SEK-01) implemented: `StringKwarg.mentions` holds every identifier chain the tokenizer finds (head plus first attribute, bare heads included), whether or not the head is a model — the request-time resolution against the model index drops `and_`, `func`, `remote`, … . Content ranges are byte columns between the quotes and track lines in triple-quoted strings. Bead `njq.3` prerequisite.
+
 - **2026-12-01** — Initial draft (REQ-SEK-01..06): string-kwarg extraction and mention tokenizer, `secondary` and `Model.attr` completion, definition and hover on mentions. Bead `njq.3`.

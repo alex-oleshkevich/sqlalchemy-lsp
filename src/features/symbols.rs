@@ -119,6 +119,8 @@ mod tests {
             branch_labels: Vec::new(),
             depends_on: Vec::new(),
             op_calls: vec![],
+            down_revision_refs: vec![],
+            depends_on_refs: vec![],
         }
     }
 

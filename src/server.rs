@@ -1,7 +1,7 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -10,7 +10,7 @@ use std::{
 };
 
 use dashmap::{DashMap, mapref::entry::Entry};
-use tokio::task::JoinHandle;
+use tokio::{sync::mpsc, task::JoinHandle};
 use tower_lsp_server::{
     Client, LanguageServer,
     jsonrpc::Result,
@@ -22,16 +22,19 @@ use tower_lsp_server::{
         DidChangeWorkspaceFoldersParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
         DidSaveTextDocumentParams, DocumentDiagnosticParams, DocumentDiagnosticReport,
         DocumentDiagnosticReportResult, ExecuteCommandOptions, ExecuteCommandParams,
-        FileChangeType, FileSystemWatcher, FullDocumentDiagnosticReport, GlobPattern,
+        FileChangeType, FileEvent, FileSystemWatcher, FullDocumentDiagnosticReport, GlobPattern,
         GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams, InitializeParams,
         InitializeResult, InitializedParams, InlayHint, InlayHintParams, Location, MessageType,
-        OneOf, Position, PositionEncodingKind, PrepareRenameResponse, Range, ReferenceParams,
-        Registration, RelatedFullDocumentDiagnosticReport, RenameOptions, RenameParams,
-        SaveOptions, ServerCapabilities, ServerInfo, SignatureHelpOptions, SignatureHelpParams,
+        NumberOrString, OneOf, Position, PositionEncodingKind, PrepareRenameResponse,
+        ProgressParams, ProgressParamsValue, Range, ReferenceParams, Registration,
+        RelatedFullDocumentDiagnosticReport, RenameOptions, RenameParams, SaveOptions,
+        ServerCapabilities, ServerInfo, SignatureHelpOptions, SignatureHelpParams,
         TextDocumentContentChangeEvent, TextDocumentPositionParams, TextDocumentSyncCapability,
         TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Uri,
-        WorkspaceEdit, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
-        WorkspaceSymbolOptions, WorkspaceSymbolParams, WorkspaceSymbolResponse,
+        WorkDoneProgress, WorkDoneProgressBegin, WorkDoneProgressCreateParams, WorkDoneProgressEnd,
+        WorkDoneProgressReport, WorkspaceEdit, WorkspaceFoldersServerCapabilities,
+        WorkspaceServerCapabilities, WorkspaceSymbolOptions, WorkspaceSymbolParams,
+        WorkspaceSymbolResponse,
     },
 };
 
@@ -40,9 +43,8 @@ use crate::{
         code_action, completion, definition, hover, inlay_hints, references, rename, schema,
         signature_help, symbols,
     },
-    parsing::python::{has_alembic_indicators, has_sqlalchemy_indicators},
-    pipeline::{Pass2Ctx, run_pass1, run_pass2},
-    state::WorkspaceState,
+    pipeline::{Pass2Ctx, is_skipped_dir, run_pass1, run_pass2},
+    state::{ScopeFilter, WorkspaceState},
     util::positions::{apply_changes, position_to_utf8, range_from_utf8, range_to_utf8},
 };
 
@@ -168,12 +170,6 @@ impl Conv<'_> {
     }
 }
 
-/// Directory names the workspace scan never descends into (mirrors
-/// `pipeline::collect_py_files`).
-fn is_skipped_dir(name: &str) -> bool {
-    name.starts_with('.') || name == "__pycache__" || name == "node_modules"
-}
-
 /// True when `uri` is a `.py` file the startup scan would visit: inside one of `roots`
 /// and not below a hidden/cache directory.
 fn in_scan_scope(roots: &[Uri], uri: &Uri) -> bool {
@@ -190,9 +186,29 @@ fn in_scan_scope(roots: &[Uri], uri: &Uri) -> bool {
     })
 }
 
-/// The startup scan only indexes files that look like SQLAlchemy or Alembic code.
-fn looks_indexable(source: &str) -> bool {
-    has_sqlalchemy_indicators(source) || has_alembic_indicators(source)
+/// Path of `path` relative to the first workspace root containing it.
+fn rel_to_roots(roots: &[Uri], path: &Path) -> Option<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|r| r.to_file_path())
+        .find_map(|root| path.strip_prefix(root.as_ref()).ok().map(Path::to_path_buf))
+}
+
+/// The scan scope (`model_paths` / `alembic_path`) of the current config.
+async fn scope_filter(state: &WorkspaceState) -> ScopeFilter {
+    ScopeFilter::new(&*state.config.read().await)
+}
+
+/// The startup scan only indexes files inside the configured scope that look like
+/// SQLAlchemy or Alembic code.
+fn admits_file(filter: &ScopeFilter, roots: &[Uri], path: &Path, source: &str) -> bool {
+    rel_to_roots(roots, path).is_some_and(|rel| filter.admits(&rel, source))
+}
+
+/// Remove `uri`'s serializing lock when no task holds or waits on it (REQ-ARCH-09 locks must
+/// not outlive the file). Atomic with `Backend::uri_lock`, which clones under the shard lock.
+fn evict_uri_lock(locks: &DashMap<Uri, Arc<tokio::sync::Mutex<()>>>, uri: &Uri) {
+    locks.remove_if(uri, |_, l| Arc::strong_count(l) == 1);
 }
 
 /// Every URI that currently has any indexed data.
@@ -221,11 +237,17 @@ struct Env {
     encoding: PositionEncodingKind,
     /// Workspace roots, for per-path config overrides in Pass 2.
     roots: Arc<Mutex<Vec<Uri>>>,
+    /// Per-URI Pass 1 locks (shared with `Backend`), so purges can evict them.
+    uri_locks: Arc<DashMap<Uri, Arc<tokio::sync::Mutex<()>>>>,
+    /// True when the client advertised `window.workDoneProgress`.
+    progress_supported: bool,
 }
 
 impl Env {
+    /// Pass 1 for `uri`; the parse tree is kept only while the file is open in the editor.
     async fn pass1(&self, uri: Uri, source: String) {
-        run_pass1(uri, source, &self.state, &self.client).await;
+        run_pass1(uri.clone(), source, &self.state, &self.client).await;
+        self.state.release_tree_if_closed(&uri);
     }
 
     /// Bump the generation counter and schedule a debounced Pass 2 (~300 ms). Any
@@ -285,6 +307,10 @@ pub struct Backend {
     supports_diagnostic_refresh: Arc<AtomicBool>,
     /// True when the client advertised `workspace.didChangeWatchedFiles.dynamicRegistration`.
     supports_dynamic_registration: Arc<AtomicBool>,
+    /// True when the client advertised `window.workDoneProgress`.
+    supports_progress: Arc<AtomicBool>,
+    /// Feed of the native file watcher (REQ-ARCH-14 fallback), when one is running.
+    native_watch: Arc<Mutex<Option<mpsc::UnboundedSender<WatchMsg>>>>,
     /// Per-URI locks serializing Pass 1 runs for each URI.
     uri_locks: Arc<DashMap<Uri, Arc<tokio::sync::Mutex<()>>>>,
     /// Workspace folders: from `initialize`, kept current by `didChangeWorkspaceFolders`.
@@ -302,6 +328,8 @@ impl Backend {
             supports_inlay_hint_refresh: Arc::new(AtomicBool::new(false)),
             supports_diagnostic_refresh: Arc::new(AtomicBool::new(false)),
             supports_dynamic_registration: Arc::new(AtomicBool::new(false)),
+            supports_progress: Arc::new(AtomicBool::new(false)),
+            native_watch: Arc::new(Mutex::new(None)),
             uri_locks: Arc::new(DashMap::new()),
             roots: Arc::new(Mutex::new(Vec::new())),
         }
@@ -325,6 +353,8 @@ impl Backend {
             diag_refresh: self.supports_diagnostic_refresh.load(Ordering::Relaxed),
             encoding: self.encoding(),
             roots: Arc::clone(&self.roots),
+            uri_locks: Arc::clone(&self.uri_locks),
+            progress_supported: self.supports_progress.load(Ordering::Relaxed),
         }
     }
 
@@ -360,25 +390,26 @@ impl Backend {
             env.schedule_relink();
         });
     }
+}
 
-    /// Drop every indexed file under `root` (except open buffers and files still covered
-    /// by `keep_roots`) and publish empty diagnostics for each.
-    async fn purge_under(&self, root: &Uri, keep_roots: &[Uri]) {
-        let base = root.path().as_str().trim_end_matches('/').to_string();
-        let prefix = format!("{base}/");
-        let victims: Vec<Uri> = indexed_uris(&self.state)
-            .into_iter()
-            .filter(|u| {
-                let p = u.path().as_str();
-                (p == base || p.starts_with(&prefix))
-                    && !self.state.open_uris.contains_key(u)
-                    && !in_scan_scope(keep_roots, u)
-            })
-            .collect();
-        for uri in victims {
-            self.state.remove_file(&uri);
-            self.client.publish_diagnostics(uri, vec![], None).await;
-        }
+/// Drop every indexed file under `root` (except open buffers and files still covered
+/// by `keep_roots`) and publish empty diagnostics for each.
+async fn purge_under(env: &Env, root: &Uri, keep_roots: &[Uri]) {
+    let base = root.path().as_str().trim_end_matches('/').to_string();
+    let prefix = format!("{base}/");
+    let victims: Vec<Uri> = indexed_uris(&env.state)
+        .into_iter()
+        .filter(|u| {
+            let p = u.path().as_str();
+            (p == base || p.starts_with(&prefix))
+                && !env.state.open_uris.contains_key(u)
+                && !in_scan_scope(keep_roots, u)
+        })
+        .collect();
+    for uri in victims {
+        env.state.remove_file(&uri);
+        evict_uri_lock(&env.uri_locks, &uri);
+        env.client.publish_diagnostics(uri, vec![], None).await;
     }
 }
 
@@ -437,6 +468,16 @@ impl LanguageServer for Backend {
         self.supports_dynamic_registration
             .store(dyn_reg, Ordering::Relaxed);
 
+        self.supports_progress.store(
+            params
+                .capabilities
+                .window
+                .as_ref()
+                .and_then(|w| w.work_done_progress)
+                .unwrap_or(false),
+            Ordering::Relaxed,
+        );
+
         // Every workspace folder is indexed; the scan starts in `initialized`.
         #[allow(deprecated)]
         let roots: Vec<Uri> = match params.workspace_folders.as_deref() {
@@ -490,6 +531,7 @@ impl LanguageServer for Backend {
                         code_action_kinds: Some(vec![
                             CodeActionKind::QUICKFIX,
                             CodeActionKind::REFACTOR,
+                            CodeActionKind::new("source.fixAll.sqlalchemy"),
                         ]),
                         resolve_provider: Some(true),
                         work_done_progress_options: Default::default(),
@@ -579,8 +621,15 @@ impl LanguageServer for Backend {
             }
         }
 
-        // Kick off the background workspace scan after returning from `initialized`.
+        // REQ-ARCH-14 fallback: no dynamic registration → watch the roots natively.
         let roots = self.roots();
+        if !self.supports_dynamic_registration.load(Ordering::Relaxed) {
+            if let Some(tx) = spawn_native_watcher(self.env(), &roots) {
+                *lock(&self.native_watch) = Some(tx);
+            }
+        }
+
+        // Kick off the background workspace scan after returning from `initialized`.
         if !roots.is_empty() {
             tracing::info!(roots = roots.len(), "workspace scan starting");
             let env = self.env();
@@ -595,6 +644,8 @@ impl LanguageServer for Backend {
         if let Some(h) = lock(&self.debounce_handle).take() {
             h.abort();
         }
+        // Dropping the sender ends the native watcher task (and the watcher with it).
+        lock(&self.native_watch).take();
         Ok(())
     }
 
@@ -618,8 +669,23 @@ impl LanguageServer for Backend {
             removed = event.removed.len(),
             "workspace folders changed"
         );
+        {
+            let watch = lock(&self.native_watch);
+            if let Some(tx) = watch.as_ref() {
+                for f in &event.removed {
+                    if let Some(p) = f.uri.to_file_path() {
+                        let _ = tx.send(WatchMsg::RemoveRoot(p.to_path_buf()));
+                    }
+                }
+                for f in &event.added {
+                    if let Some(p) = f.uri.to_file_path() {
+                        let _ = tx.send(WatchMsg::AddRoot(p.to_path_buf()));
+                    }
+                }
+            }
+        }
         for f in &event.removed {
-            self.purge_under(&f.uri, &remaining).await;
+            purge_under(&self.env(), &f.uri, &remaining).await;
         }
         // Config comes from the first folder; follow it when it changes.
         if old_first != new_first {
@@ -707,30 +773,43 @@ impl LanguageServer for Backend {
         // Hand the URI back to the watcher and drop the unsaved overlay: re-sync the index
         // from disk, or forget the file if it is gone or outside every root.
         self.state.open_uris.remove(&uri);
+        // Only open files keep a parse tree.
+        self.state.parse_trees.remove(&uri);
         let env = self.env();
         let roots = self.roots();
         let uri_lock = self.uri_lock(&uri);
         tokio::spawn(async move {
-            let _guard = uri_lock.lock().await;
+            let guard = uri_lock.lock().await;
             // Re-opened meanwhile: the editor buffer owns the file again.
             if env.state.open_uris.contains_key(&uri) {
                 return;
             }
             let disk = match uri.to_file_path() {
-                Some(p) if in_scan_scope(&roots, &uri) => {
-                    tokio::fs::read_to_string(p.as_ref()).await.ok()
-                }
+                Some(p) if in_scan_scope(&roots, &uri) => tokio::fs::read_to_string(p.as_ref())
+                    .await
+                    .ok()
+                    .map(|text| (p.to_path_buf(), text)),
                 _ => None,
             };
+            let filter = scope_filter(&env.state).await;
+            let mut removed = false;
             match disk {
-                Some(text) if looks_indexable(&text) => {
+                Some((path, text)) if admits_file(&filter, &roots, &path, &text) => {
                     env.state.file_sources.insert(uri.clone(), text.clone());
-                    env.pass1(uri, text).await;
+                    env.pass1(uri.clone(), text).await;
                 }
                 _ => {
                     env.state.remove_file(&uri);
-                    env.client.publish_diagnostics(uri, vec![], None).await;
+                    env.client
+                        .publish_diagnostics(uri.clone(), vec![], None)
+                        .await;
+                    removed = true;
                 }
+            }
+            drop(guard);
+            drop(uri_lock);
+            if removed {
+                evict_uri_lock(&env.uri_locks, &uri);
             }
             env.schedule_relink();
         });
@@ -740,61 +819,7 @@ impl LanguageServer for Backend {
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         tracing::debug!(events = params.changes.len(), "did_change_watched_files");
-
-        let mut config_changed = false;
-        let mut file_events = vec![];
-        for event in params.changes {
-            if is_workspace_config_file(&event.uri) {
-                config_changed = true;
-            } else {
-                file_events.push(event);
-            }
-        }
-
-        // Config files only reload config (then the relink below re-filters); they are
-        // never parsed as Python.
-        if config_changed {
-            let first = self.roots().first().cloned();
-            if let Some(root) = first {
-                reload_config(&self.state, &root).await;
-            }
-        }
-
-        let roots = self.roots();
-        let env = self.env();
-        for event in file_events {
-            let uri = event.uri;
-            // Open-buffer overlay: ignore watcher events for files open in the editor.
-            if self.state.open_uris.contains_key(&uri) {
-                continue;
-            }
-            if event.typ == FileChangeType::DELETED {
-                // The URI may name a directory: purge it and everything indexed beneath it.
-                self.purge_under(&uri, &[]).await;
-            } else if (event.typ == FileChangeType::CREATED || event.typ == FileChangeType::CHANGED)
-                && uri.path().as_str().ends_with(".py")
-            {
-                // Same admission rules as the startup scan.
-                if !in_scan_scope(&roots, &uri) {
-                    continue;
-                }
-                let Some(path) = uri.to_file_path() else {
-                    continue;
-                };
-                let Ok(source) = std::fs::read_to_string(path.as_ref()) else {
-                    continue;
-                };
-                if looks_indexable(&source) {
-                    self.state.file_sources.insert(uri.clone(), source.clone());
-                    env.pass1(uri, source).await;
-                } else if indexed_uris(&self.state).contains(&uri) {
-                    // No longer SQLAlchemy/Alembic code: forget it.
-                    self.state.remove_file(&uri);
-                    self.client.publish_diagnostics(uri, vec![], None).await;
-                }
-            }
-        }
-        env.schedule_relink();
+        handle_file_events(&self.env(), params.changes).await;
     }
 
     // ── Pull diagnostics (LSP 3.17) ───────────────────────────────────────────
@@ -1017,12 +1042,24 @@ impl LanguageServer for Backend {
             return Ok(fallback);
         };
         let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
         if let Some(e) = resolved.edit.as_mut() {
-            Conv {
-                state: &self.state,
-                enc: &enc,
+            conv.out_edit(e);
+        }
+        // Diagnostics the client sent come back untouched; the fixAll action has none on
+        // list, so resolve fills them from the engine (UTF-8) and they need converting.
+        if fallback.diagnostics.is_none() {
+            let uri = fallback
+                .data
+                .clone()
+                .and_then(|d| serde_json::from_value::<code_action::ActionData>(d).ok())
+                .and_then(|d| d.uri.parse::<Uri>().ok());
+            if let (Some(uri), Some(ds)) = (uri, resolved.diagnostics.as_mut()) {
+                conv.out_diagnostics(&uri, ds);
             }
-            .out_edit(e);
         }
         Ok(resolved)
     }
@@ -1137,19 +1174,455 @@ impl LanguageServer for Backend {
     }
 }
 
+// ── File events (client watcher or native fallback) ──────────────────────────
+
+/// Apply file-change events to the index (REQ-ARCH-14). Shared by the client-driven
+/// `workspace/didChangeWatchedFiles` and the native watcher fallback; open files are skipped
+/// (the editor buffer owns them).
+async fn handle_file_events(env: &Env, changes: Vec<FileEvent>) {
+    let mut config_changed = false;
+    let mut file_events = vec![];
+    for event in changes {
+        if is_workspace_config_file(&event.uri) {
+            config_changed = true;
+        } else {
+            file_events.push(event);
+        }
+    }
+
+    let roots = lock(&env.roots).clone();
+
+    // Config files only reload config; they are never parsed as Python.
+    if config_changed {
+        if let Some(root) = roots.first() {
+            reload_config(&env.state, root).await;
+        }
+    }
+
+    let filter = scope_filter(&env.state).await;
+    for event in file_events {
+        let uri = event.uri;
+        // Open-buffer overlay: ignore watcher events for files open in the editor.
+        if env.state.open_uris.contains_key(&uri) {
+            continue;
+        }
+        if event.typ == FileChangeType::DELETED {
+            // The URI may name a directory: purge it and everything indexed beneath it.
+            purge_under(env, &uri, &[]).await;
+        } else if (event.typ == FileChangeType::CREATED || event.typ == FileChangeType::CHANGED)
+            && uri.path().as_str().ends_with(".py")
+        {
+            // Same admission rules as the startup scan.
+            if !in_scan_scope(&roots, &uri) {
+                continue;
+            }
+            let Some(path) = uri.to_file_path() else {
+                continue;
+            };
+            let Ok(source) = std::fs::read_to_string(path.as_ref()) else {
+                continue;
+            };
+            if admits_file(&filter, &roots, path.as_ref(), &source) {
+                env.state.file_sources.insert(uri.clone(), source.clone());
+                env.pass1(uri, source).await;
+            } else if indexed_uris(&env.state).contains(&uri) {
+                // No longer in scope / not SQLAlchemy or Alembic code: forget it.
+                env.state.remove_file(&uri);
+                evict_uri_lock(&env.uri_locks, &uri);
+                env.client.publish_diagnostics(uri, vec![], None).await;
+            }
+        }
+    }
+
+    if config_changed {
+        // A new `model_paths` / `alembic_path` changes what is indexed: re-index (the scan
+        // ends with its own Pass 2).
+        prune_unadmitted(env, &roots).await;
+        let env = env.clone();
+        tokio::spawn(async move {
+            scan_workspace(env, roots, false).await;
+        });
+    } else {
+        env.schedule_relink();
+    }
+}
+
+/// Forget indexed (non-open) files that the current scope no longer admits.
+async fn prune_unadmitted(env: &Env, roots: &[Uri]) {
+    let filter = scope_filter(&env.state).await;
+    let victims: Vec<Uri> = indexed_uris(&env.state)
+        .into_iter()
+        .filter(|u| !env.state.open_uris.contains_key(u))
+        .filter(|u| {
+            let (Some(path), Some(src)) = (u.to_file_path(), env.state.file_sources.get(u)) else {
+                return false;
+            };
+            !admits_file(&filter, roots, path.as_ref(), &src)
+        })
+        .collect();
+    for uri in victims {
+        env.state.remove_file(&uri);
+        evict_uri_lock(&env.uri_locks, &uri);
+        env.client.publish_diagnostics(uri, vec![], None).await;
+    }
+}
+
+// ── Native file watcher (REQ-ARCH-14 fallback) ───────────────────────────────
+
+/// Burst window: events are collected until the stream is quiet for this long.
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(200);
+
+enum WatchMsg {
+    Event(notify::Event),
+    AddRoot(PathBuf),
+    RemoveRoot(PathBuf),
+}
+
+/// True for paths the watcher cares about: Python sources, the three config files, and
+/// extension-less paths (possibly directories, whose creation/removal affects many files).
+fn is_watched_path(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    name.ends_with(".py")
+        || name == "pyproject.toml"
+        || name == "sqlalchemy-lsp.toml"
+        || name == "alembic.ini"
+        || path.extension().is_none()
+}
+
+/// Watch `root` without descending into hidden/cache dirs (a `.venv` would exhaust inotify
+/// watches): the root itself non-recursively, every other top-level directory recursively.
+fn watch_root<W: notify::Watcher>(watcher: &mut W, watched: &mut HashSet<PathBuf>, root: &Path) {
+    use notify::RecursiveMode;
+    if watched.insert(root.to_path_buf()) {
+        if let Err(e) = watcher.watch(root, RecursiveMode::NonRecursive) {
+            tracing::warn!(root = %root.display(), "cannot watch workspace root: {e}");
+            return;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let skipped = path
+            .file_name()
+            .is_some_and(|n| is_skipped_dir(&n.to_string_lossy()));
+        if path.is_dir() && !skipped && watched.insert(path.clone()) {
+            if let Err(e) = watcher.watch(&path, RecursiveMode::Recursive) {
+                tracing::warn!(dir = %path.display(), "cannot watch directory: {e}");
+            }
+        }
+    }
+}
+
+/// Start the native watcher over `roots`. Returns the channel through which roots are added
+/// and removed later; dropping it stops the watcher.
+fn spawn_native_watcher(env: Env, roots: &[Uri]) -> Option<mpsc::UnboundedSender<WatchMsg>> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<WatchMsg>();
+    let cb_tx = tx.clone();
+    let mut watcher =
+        match notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+            Ok(ev) => {
+                let _ = cb_tx.send(WatchMsg::Event(ev));
+            }
+            Err(e) => tracing::warn!("file watcher error: {e}"),
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!("native file watcher unavailable: {e}");
+                return None;
+            }
+        };
+    let mut watched = HashSet::new();
+    for root in roots.iter().filter_map(|r| r.to_file_path()) {
+        watch_root(&mut watcher, &mut watched, root.as_ref());
+    }
+    tracing::info!(roots = roots.len(), "native file watcher started");
+
+    tokio::spawn(async move {
+        // path → created? (a created directory is expanded into its `.py` files)
+        let mut pending: HashMap<PathBuf, bool> = HashMap::new();
+        let mut open = true;
+        while open {
+            let Some(first) = rx.recv().await else { break };
+            let mut next = Some(first);
+            while let Some(msg) = next.take() {
+                absorb_watch_msg(msg, &mut watcher, &mut watched, &mut pending);
+                match tokio::time::timeout(WATCH_DEBOUNCE, rx.recv()).await {
+                    Ok(Some(m)) => next = Some(m),
+                    Ok(None) => open = false,
+                    Err(_) => {}
+                }
+            }
+            let changes = watch_events_from(std::mem::take(&mut pending)).await;
+            // New top-level directories get a watch of their own.
+            let roots = lock(&env.roots).clone();
+            for root in roots.iter().filter_map(|r| r.to_file_path()) {
+                watch_root(&mut watcher, &mut watched, root.as_ref());
+            }
+            if !changes.is_empty() {
+                handle_file_events(&env, changes).await;
+            }
+        }
+    });
+    Some(tx)
+}
+
+fn absorb_watch_msg<W: notify::Watcher>(
+    msg: WatchMsg,
+    watcher: &mut W,
+    watched: &mut HashSet<PathBuf>,
+    pending: &mut HashMap<PathBuf, bool>,
+) {
+    match msg {
+        WatchMsg::AddRoot(root) => watch_root(watcher, watched, &root),
+        WatchMsg::RemoveRoot(root) => {
+            watched.retain(|w| {
+                if w.starts_with(&root) {
+                    let _ = watcher.unwatch(w);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        WatchMsg::Event(ev) => {
+            use notify::EventKind;
+            let created = match ev.kind {
+                EventKind::Create(_) => true,
+                EventKind::Modify(_) | EventKind::Remove(_) => false,
+                _ => return,
+            };
+            for path in ev.paths {
+                if is_watched_path(&path) {
+                    *pending.entry(path).or_insert(false) |= created;
+                }
+            }
+        }
+    }
+}
+
+/// Turn the debounced path set into LSP file events. Existence at flush time decides
+/// CHANGED vs DELETED, which also covers renames; a created directory yields one event per
+/// `.py` file inside it (their own create events may predate the directory's watch).
+async fn watch_events_from(pending: HashMap<PathBuf, bool>) -> Vec<FileEvent> {
+    let paths: Vec<(PathBuf, bool)> = pending.into_iter().collect();
+    tokio::task::spawn_blocking(move || {
+        let mut out: HashMap<PathBuf, FileChangeType> = HashMap::new();
+        for (path, created) in paths {
+            if !path.exists() {
+                out.insert(path, FileChangeType::DELETED);
+            } else if path.is_dir() {
+                if created {
+                    for f in crate::pipeline::collect_py_files(&path) {
+                        out.insert(f, FileChangeType::CHANGED);
+                    }
+                }
+            } else {
+                out.insert(path, FileChangeType::CHANGED);
+            }
+        }
+        out.into_iter()
+            .filter_map(|(p, typ)| Uri::from_file_path(&p).map(|uri| FileEvent { uri, typ }))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+// ── Logging (REQ-CONV-05, lsp mode) ──────────────────────────────────────────
+
+/// Log sink that goes to stderr until a `log_file` is configured. Never stdout.
+#[derive(Clone, Default)]
+struct SwitchWriter(Arc<Mutex<Option<std::fs::File>>>);
+
+impl std::io::Write for SwitchWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match lock(&self.0).as_mut() {
+            Some(file) => file.write(buf),
+            None => std::io::stderr().write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match lock(&self.0).as_mut() {
+            Some(file) => file.flush(),
+            None => std::io::stderr().flush(),
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SwitchWriter {
+    type Writer = SwitchWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+struct LogControl {
+    filter: tracing_subscriber::reload::Handle<
+        tracing_subscriber::EnvFilter,
+        tracing_subscriber::Registry,
+    >,
+    file: Arc<Mutex<Option<std::fs::File>>>,
+    /// `RUST_LOG` was set: it wins over the config's `log_level`.
+    env_override: bool,
+}
+
+static LOG_CONTROL: std::sync::OnceLock<LogControl> = std::sync::OnceLock::new();
+
+/// Install the `lsp`-mode subscriber: stderr, level from `RUST_LOG` (default `info`), with
+/// the filter and sink swappable once the workspace config is known ([`apply_log_config`]).
+pub fn init_lsp_tracing() {
+    use tracing_subscriber::{EnvFilter, prelude::*, reload};
+    let env_override = std::env::var_os("RUST_LOG").is_some();
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let (filter_layer, handle) = reload::Layer::new(filter);
+    let writer = SwitchWriter::default();
+    let file = Arc::clone(&writer.0);
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .with_ansi(false);
+    if tracing_subscriber::registry()
+        .with(filter_layer)
+        .with(fmt)
+        .try_init()
+        .is_ok()
+    {
+        let _ = LOG_CONTROL.set(LogControl {
+            filter: handle,
+            file,
+            env_override,
+        });
+    }
+}
+
+/// Resolve a configured `log_file` (relative paths against the workspace root) and open it
+/// for appending.
+fn open_log_file(log_file: &str, root: &Path) -> Option<std::fs::File> {
+    let path = Path::new(log_file);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
+/// Apply the config's `log_level` / `log_file` to the running `lsp` subscriber. `RUST_LOG`
+/// still wins over `log_level`; an unset key restores the default (`info` / stderr).
+pub fn apply_log_config(cfg: &crate::config::Config, root: &Path) {
+    let Some(ctl) = LOG_CONTROL.get() else {
+        return;
+    };
+    if !ctl.env_override {
+        let level = cfg.log_level.as_deref().unwrap_or("info");
+        match tracing_subscriber::EnvFilter::try_new(level) {
+            Ok(f) => {
+                let _ = ctl.filter.reload(f);
+            }
+            Err(e) => tracing::warn!("invalid log_level {level:?}: {e}"),
+        }
+    }
+    *lock(&ctl.file) = cfg.log_file.as_deref().and_then(|f| open_log_file(f, root));
+}
+
 // ── Background workspace scan ─────────────────────────────────────────────────
 
-/// Load the workspace config rooted at `root` into the shared state.
+/// Load the workspace config rooted at `root` into the shared state, and apply its logging
+/// keys to the `lsp` subscriber.
 async fn reload_config(state: &WorkspaceState, root: &Uri) {
     let Some(root_path) = root.to_file_path() else {
         return;
     };
     let root_owned: PathBuf = root_path.as_ref().to_path_buf();
-    if let Ok(cfg) =
-        tokio::task::spawn_blocking(move || crate::config::load_config(&root_owned)).await
+    if let Ok(cfg) = tokio::task::spawn_blocking(move || {
+        let cfg = crate::config::load_config(&root_owned);
+        apply_log_config(&cfg, &root_owned);
+        cfg
+    })
+    .await
     {
         *state.config.write().await = cfg;
         tracing::info!("workspace config loaded");
+    }
+}
+
+/// `window/workDoneProgress` reporting of the workspace scan (REQ-ARCH-12).
+struct ScanProgress {
+    client: Client,
+    token: NumberOrString,
+    last_pct: u32,
+}
+
+impl ScanProgress {
+    async fn begin(client: &Client) -> Option<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let token = NumberOrString::String(format!(
+            "sqlalchemy-lsp/scan/{}",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        client
+            .send_request::<tower_lsp_server::ls_types::request::WorkDoneProgressCreate>(
+                WorkDoneProgressCreateParams {
+                    token: token.clone(),
+                },
+            )
+            .await
+            .ok()?;
+        let p = Self {
+            client: client.clone(),
+            token,
+            last_pct: 0,
+        };
+        p.send(WorkDoneProgress::Begin(WorkDoneProgressBegin {
+            title: "Indexing SQLAlchemy models".to_string(),
+            cancellable: Some(false),
+            message: None,
+            percentage: Some(0),
+        }))
+        .await;
+        Some(p)
+    }
+
+    async fn send(&self, value: WorkDoneProgress) {
+        self.client
+            .send_notification::<tower_lsp_server::ls_types::notification::Progress>(
+                ProgressParams {
+                    token: self.token.clone(),
+                    value: ProgressParamsValue::WorkDone(value),
+                },
+            )
+            .await;
+    }
+
+    /// Report `done` of `total` files; only when the whole percentage moved.
+    async fn report(&mut self, done: usize, total: usize) {
+        let pct = (done * 100 / total.max(1)).min(100) as u32;
+        if pct == self.last_pct {
+            return;
+        }
+        self.last_pct = pct;
+        self.send(WorkDoneProgress::Report(WorkDoneProgressReport {
+            cancellable: Some(false),
+            message: Some(format!("{done}/{total} files")),
+            percentage: Some(pct),
+        }))
+        .await;
+    }
+
+    async fn end(self, message: String) {
+        self.send(WorkDoneProgress::End(WorkDoneProgressEnd {
+            message: Some(message),
+        }))
+        .await;
     }
 }
 
@@ -1161,42 +1634,57 @@ async fn scan_workspace(env: Env, roots: Vec<Uri>, load_cfg: bool) {
             reload_config(&env.state, first).await;
         }
     }
+    let filter = scope_filter(&env.state).await;
+    let all_roots = lock(&env.roots).clone();
 
+    let mut py_files: Vec<PathBuf> = Vec::new();
     for root_uri in &roots {
         let Some(root_path) = root_uri.to_file_path() else {
             continue;
         };
         let root_owned: PathBuf = root_path.as_ref().to_path_buf();
-        let Ok(py_files) =
+        let Ok(files) =
             tokio::task::spawn_blocking(move || crate::pipeline::collect_py_files(&root_owned))
                 .await
         else {
             continue;
         };
-
         tracing::info!(
             root = root_uri.as_str(),
-            total_py = py_files.len(),
+            total_py = files.len(),
             "workspace scan: processing files"
         );
-        // Read and filter files, then run Pass 1 on each matching one.
-        for path in &py_files {
-            let Ok(source) = std::fs::read_to_string(path) else {
-                continue;
-            };
-            if !looks_indexable(&source) {
-                continue;
-            }
-            let Some(uri) = Uri::from_file_path(path) else {
-                continue;
-            };
-            // Skip files already open in the editor (editor buffer takes precedence).
-            if env.state.open_uris.contains_key(&uri) {
-                continue;
-            }
-            env.state.file_sources.insert(uri.clone(), source.clone());
-            env.pass1(uri, source).await;
+        py_files.extend(files);
+    }
+
+    let mut progress = if env.progress_supported {
+        ScanProgress::begin(&env.client).await
+    } else {
+        None
+    };
+    let total = py_files.len();
+    let mut indexed = 0usize;
+    // Read and filter files, then run Pass 1 on each matching one.
+    for (i, path) in py_files.iter().enumerate() {
+        if let Some(p) = progress.as_mut() {
+            p.report(i, total).await;
         }
+        let Ok(source) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if !admits_file(&filter, &all_roots, path, &source) {
+            continue;
+        }
+        let Some(uri) = Uri::from_file_path(path) else {
+            continue;
+        };
+        // Skip files already open in the editor (editor buffer takes precedence).
+        if env.state.open_uris.contains_key(&uri) {
+            continue;
+        }
+        env.state.file_sources.insert(uri.clone(), source.clone());
+        env.pass1(uri, source).await;
+        indexed += 1;
     }
 
     // Bump generation first so any editor Pass-2 tasks already queued (but scheduled
@@ -1218,6 +1706,9 @@ async fn scan_workspace(env: Env, roots: Vec<Uri>, load_cfg: bool) {
         },
     )
     .await;
+    if let Some(p) = progress {
+        p.end(format!("Indexed {indexed} files")).await;
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -1309,5 +1800,123 @@ mod tests {
         assert_eq!(conv.out_range(&b, r), r);
         // And back.
         assert_eq!(conv.in_range(&a, out), r);
+    }
+    #[test]
+    fn skipped_dir_rule_is_shared_with_the_scan() {
+        let roots = [uri("file:///w")];
+        for d in [".venv", ".git", "__pycache__", "node_modules"] {
+            assert!(is_skipped_dir(d));
+            assert!(!in_scan_scope(&roots, &uri(&format!("file:///w/{d}/m.py"))));
+        }
+        assert!(!is_skipped_dir("models"));
+        assert!(in_scan_scope(&roots, &uri("file:///w/models/m.py")));
+    }
+
+    #[test]
+    fn uri_lock_is_evicted_only_when_unheld() {
+        let locks: DashMap<Uri, Arc<tokio::sync::Mutex<()>>> = DashMap::new();
+        let u = uri("file:///t.py");
+        let held = Arc::clone(&*locks.entry(u.clone()).or_default());
+        evict_uri_lock(&locks, &u);
+        assert!(locks.contains_key(&u), "a held lock must survive");
+        drop(held);
+        evict_uri_lock(&locks, &u);
+        assert!(!locks.contains_key(&u));
+    }
+
+    #[test]
+    fn watched_paths_cover_sources_config_and_directories() {
+        assert!(is_watched_path(Path::new("/w/a/m.py")));
+        assert!(is_watched_path(Path::new("/w/pyproject.toml")));
+        assert!(is_watched_path(Path::new("/w/sqlalchemy-lsp.toml")));
+        assert!(is_watched_path(Path::new("/w/alembic.ini")));
+        assert!(is_watched_path(Path::new("/w/models")));
+        assert!(!is_watched_path(Path::new("/w/a/m.pyc")));
+        assert!(!is_watched_path(Path::new("/w/notes.txt")));
+    }
+
+    #[test]
+    fn log_file_resolves_against_root_and_writer_switches_sink() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut w = SwitchWriter::default();
+        *lock(&w.0) = open_log_file("logs.txt", dir.path());
+        w.write_all(b"hello\n").expect("write");
+        w.flush().expect("flush");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("logs.txt")).expect("read"),
+            "hello\n"
+        );
+        let abs = dir.path().join("abs.txt");
+        assert!(open_log_file(abs.to_str().expect("utf8"), Path::new("/nonexistent")).is_some());
+        assert!(open_log_file("x.txt", Path::new("/nonexistent/dir")).is_none());
+    }
+
+    #[test]
+    fn watch_bursts_coalesce_and_existence_decides_the_event() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let live = dir.path().join("a.py");
+        std::fs::write(&live, "x = 1\n").expect("write");
+        let gone = dir.path().join("gone.py");
+        let sub = dir.path().join("pkg");
+        std::fs::create_dir(&sub).expect("mkdir");
+        std::fs::write(sub.join("m.py"), "y = 1\n").expect("write");
+        let mut pending = HashMap::new();
+        let mut watched = HashSet::new();
+        let mut no_watch = notify::recommended_watcher(|_| {}).expect("watcher");
+        let mk = |kind, p: &PathBuf| WatchMsg::Event(notify::Event::new(kind).add_path(p.clone()));
+        for _ in 0..3 {
+            absorb_watch_msg(
+                mk(
+                    notify::EventKind::Modify(notify::event::ModifyKind::Any),
+                    &live,
+                ),
+                &mut no_watch,
+                &mut watched,
+                &mut pending,
+            );
+        }
+        absorb_watch_msg(
+            mk(
+                notify::EventKind::Remove(notify::event::RemoveKind::File),
+                &gone,
+            ),
+            &mut no_watch,
+            &mut watched,
+            &mut pending,
+        );
+        absorb_watch_msg(
+            mk(
+                notify::EventKind::Create(notify::event::CreateKind::Folder),
+                &sub,
+            ),
+            &mut no_watch,
+            &mut watched,
+            &mut pending,
+        );
+        absorb_watch_msg(
+            mk(
+                notify::EventKind::Modify(notify::event::ModifyKind::Any),
+                &dir.path().join("x.txt"),
+            ),
+            &mut no_watch,
+            &mut watched,
+            &mut pending,
+        );
+        assert_eq!(pending.len(), 3, "burst deduped, non-source ignored");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("rt");
+        let events = rt.block_on(watch_events_from(pending));
+        let find = |p: &Path| {
+            events
+                .iter()
+                .find(|e| e.uri.to_file_path().is_some_and(|f| f.as_ref() == p))
+                .map(|e| e.typ)
+        };
+        assert_eq!(find(&live), Some(FileChangeType::CHANGED));
+        assert_eq!(find(&gone), Some(FileChangeType::DELETED));
+        assert_eq!(find(&sub.join("m.py")), Some(FileChangeType::CHANGED));
+        assert_eq!(events.len(), 3);
     }
 }

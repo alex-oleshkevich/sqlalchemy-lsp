@@ -51,8 +51,16 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+/// Project-wide style lints that fire on every minimal fixture (no `naming_convention`,
+/// no `__repr__`); they are not what these regressions guard against.
+const STYLE: &str = "SQLA-H107,SQLA-I506";
+
 fn assert_clean(fixture: &str) {
-    let found = check(fixture, &[]);
+    assert_clean_ignoring(fixture, STYLE);
+}
+
+fn assert_clean_ignoring(fixture: &str, ignore: &str) {
+    let found = check(fixture, &["--ignore", ignore]);
     assert!(
         found.is_empty(),
         "{fixture}: expected no findings, got {found:?}"
@@ -81,7 +89,9 @@ fn orm_submodule_import_is_recognised() {
 
 #[test]
 fn classic_column_style_counts_as_columns() {
-    assert_clean("classic_column");
+    // Classic `x = Column(...)` attributes are columns; their missing `Mapped[...]` is W504's
+    // business, not a false positive.
+    assert_clean_ignoring("classic_column", &format!("{STYLE},SQLA-W504"));
 }
 
 #[test]

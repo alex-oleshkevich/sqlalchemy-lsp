@@ -13,7 +13,7 @@ use crate::{
     config::{self, Config},
     features::code_action,
     model::types::FixKind,
-    pipeline::build_workspace_index,
+    pipeline::build_workspace_index_with,
     state::WorkspaceState,
     util::positions::range_to_byte_range,
 };
@@ -152,7 +152,8 @@ pub fn run_check(args: CheckArgs) -> i32 {
     };
 
     // Build the full workspace index
-    let state = build_workspace_index(&resolved.root);
+    let state =
+        build_workspace_index_with(&resolved.root, resolved.config.target_dialect.as_deref());
     let files_checked = state.file_sources.len();
 
     // Findings under the target paths, with config select/ignore/severity,
@@ -296,7 +297,7 @@ pub(crate) fn collect_entries(state: &Arc<WorkspaceState>, resolved: &Resolved) 
                 col: diag.range.start.character + 1,
                 end_line: diag.range.end.line + 1,
                 end_col: diag.range.end.character + 1,
-                fix_kind: fix_kind_for_code(&code),
+                fix_kind: code_action::fix_kind_for_code(&code),
                 source_line,
             };
             entries.push(Entry {
@@ -317,14 +318,6 @@ pub(crate) fn collect_entries(state: &Arc<WorkspaceState>, resolved: &Resolved) 
     });
 
     entries
-}
-
-fn fix_kind_for_code(code: &str) -> FixKind {
-    match code {
-        "SQLA-W402" | "SQLA-W403" => FixKind::Safe,
-        "SQLA-W101" | "SQLA-W409" => FixKind::Unsafe,
-        _ => FixKind::None,
-    }
 }
 
 // ── Filter tokens (--select / --ignore) ───────────────────────────────────────

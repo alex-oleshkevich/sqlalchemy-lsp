@@ -367,6 +367,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         }
     }
 
@@ -396,6 +397,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         }
     }
 
@@ -708,6 +710,7 @@ mod tests {
                     relationships: HashMap::new(),
                 },
                 is_abstract: false,
+                has_repr: false,
                 name_range: Default::default(),
                 full_range: Default::default(),
             }],

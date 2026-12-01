@@ -165,7 +165,7 @@ pub fn resolve_definition(
         }
     }
 
-    let tree_ref = state.parse_trees.get(uri)?;
+    let tree_ref = state.tree_for(uri)?;
     let source = state.file_sources.get(uri)?;
     let source_bytes = source.as_bytes();
     let root = tree_ref.root_node();
@@ -399,6 +399,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         };
         let mut post = simple_model("Post", "posts", &[]);
         post.relationships.insert("author".into(), rel);
@@ -440,6 +441,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         };
         user.relationships.insert("posts".into(), posts_rel);
         state.update_file(&user_u, vec![user]);
@@ -471,6 +473,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         };
         let mut post = simple_model("Post", "posts", &[]);
         post.relationships.insert("author".into(), rel);
@@ -648,6 +651,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         };
         let mut app = simple_model("Applicant", "applicants", &[]);
         app.relationships.insert("check".into(), rel);
@@ -748,7 +752,12 @@ mod tests {
                         range: rng(2, 38, 2, 41),
                     }),
                     null_constraint_name_range: None,
+                    columns: vec![],
+                    opaque_columns: false,
+                    new_column_name: None,
                 }],
+                down_revision_refs: vec![],
+                depends_on_refs: vec![],
             },
         );
         // On the column string → the model column.

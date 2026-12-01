@@ -17,6 +17,17 @@ pub struct MigrationFile {
     /// `depends_on = "x"` / `("x", "y")` / `["x"]`; empty when `None` or absent.
     pub depends_on: Vec<String>,
     pub op_calls: Vec<OpCall>,
+    /// One per string member of `down_revision`, with the string's content range.
+    pub down_revision_refs: Vec<RevisionRef>,
+    /// One per string member of `depends_on`, with the string's content range.
+    pub depends_on_refs: Vec<RevisionRef>,
+}
+
+/// A revision id string literal with the range of its content (no quotes).
+#[derive(Clone, Debug)]
+pub struct RevisionRef {
+    pub id: String,
+    pub range: Range,
 }
 
 /// The parent-revision pointer: none, one, or many (merge migration).
@@ -37,6 +48,21 @@ pub struct OpCall {
     /// Range of the `None` literal when a constraint op's first positional arg is `None`
     /// or the call's full_range when the constraint name is absent entirely.
     pub null_constraint_name_range: Option<Range>,
+    /// `create_table`: the literal name of each positional `Column(...)`;
+    /// `batch_op.add_column(Column(...))`: that column.
+    pub columns: Vec<OpColumn>,
+    /// `create_table` has an argument the extractor could not read (`*cols`, a variable, a
+    /// helper call, a non-literal `Column` name): consumers must stay silent for the table.
+    pub opaque_columns: bool,
+    /// Literal `new_column_name=` of `alter_column`.
+    pub new_column_name: Option<ColumnRef>,
+}
+
+/// A column declared inside an op call, with the range of its name string's content.
+#[derive(Clone, Debug)]
+pub struct OpColumn {
+    pub name: String,
+    pub range: Range,
 }
 
 /// A table name reference inside an op call.

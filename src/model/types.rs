@@ -116,6 +116,8 @@ pub struct Mixin {
     pub attributes: Attributes,
     /// The class body sets `__abstract__ = True`.
     pub is_abstract: bool,
+    /// The class body defines `__repr__` (as `Model.has_repr`).
+    pub has_repr: bool,
     pub name_range: Range,
     pub full_range: Range,
 }
@@ -171,8 +173,9 @@ pub struct ColumnArgs {
 
 impl ColumnArgs {
     /// Layers `self` (what a column sets itself) over `base` (an `Annotated` alias).
-    /// Flags accumulate; `nullable`, `default` and `server_default` take `self`'s value
-    /// only when `self` actually set one.
+    /// Flags accumulate; `nullable` (with its two `explicit_nullable_*` flags), `default`
+    /// and `server_default` take `self`'s value only when `self` actually set one, so
+    /// `nullable=True` over an alias's `nullable=False` is explicitly true only.
     pub fn over(self, base: &ColumnArgs) -> ColumnArgs {
         let sets_nullable = self.explicit_nullable_false || self.explicit_nullable_true;
         ColumnArgs {
@@ -182,8 +185,16 @@ impl ColumnArgs {
             } else {
                 base.nullable
             },
-            explicit_nullable_false: self.explicit_nullable_false || base.explicit_nullable_false,
-            explicit_nullable_true: self.explicit_nullable_true || base.explicit_nullable_true,
+            explicit_nullable_false: if sets_nullable {
+                self.explicit_nullable_false
+            } else {
+                base.explicit_nullable_false
+            },
+            explicit_nullable_true: if sets_nullable {
+                self.explicit_nullable_true
+            } else {
+                base.explicit_nullable_true
+            },
             unique: self.unique || base.unique,
             index: self.index || base.index,
             default: self.default.or_else(|| base.default.clone()),
@@ -261,8 +272,33 @@ pub struct Relationship {
     pub primaryjoin: Option<String>,
     pub secondaryjoin: Option<String>,
     pub order_by: Option<String>,
+    /// String values of `secondary` / `foreign_keys` / `order_by` / `remote_side` /
+    /// `primaryjoin` / `secondaryjoin` given as one plain string literal (F21).
+    pub string_kwargs: Vec<StringKwarg>,
     /// File the relationship is declared in, when inherited from a base in another file.
     pub origin: Option<Uri>,
+}
+
+/// A string-valued relationship kwarg (`primaryjoin="Post.user_id == User.id"`) with the
+/// identifier chains its text mentions. Whether a chain's head is a model is decided at request time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StringKwarg {
+    pub kwarg: String,
+    /// Decoded string content (no quotes).
+    pub text: String,
+    /// Range of the content, between the quotes.
+    pub content_range: Range,
+    pub mentions: Vec<Mention>,
+}
+
+/// A dotted identifier chain in a `StringKwarg`: `Post.created_at.desc()` → `model` `Post`,
+/// `attr` `created_at`; a lone `User` has no attribute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mention {
+    pub model: String,
+    pub model_range: Range,
+    pub attr: Option<String>,
+    pub attr_range: Option<Range>,
 }
 
 /// One entry in `__table_args__`: an Index, UniqueConstraint, or PrimaryKeyConstraint.
@@ -304,7 +340,7 @@ impl fmt::Display for MappedType {
             MappedType::Bool => write!(f, "bool"),
             MappedType::DateTime => write!(f, "datetime"),
             MappedType::Optional(inner) => write!(f, "Optional[{inner}]"),
-            MappedType::List(model) => write!(f, "List[{model}]"),
+            MappedType::List(model) => write!(f, "list[{model}]"),
             MappedType::ForwardRef(name) => write!(f, "\"{name}\""),
             MappedType::SqlType { name, args } => {
                 if args.is_empty() {
@@ -368,6 +404,8 @@ pub struct DeclarativeBaseFact {
     pub legacy_call: bool,
     /// The base sets `metadata = MetaData(naming_convention=...)` (or passes one to declarative_base).
     pub naming_convention: bool,
+    /// The base class body defines `__repr__` (always false for the legacy call form).
+    pub has_repr: bool,
     pub range: Range,
 }
 

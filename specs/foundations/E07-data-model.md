@@ -239,7 +239,7 @@ pub enum MappedType {
 
 `Unknown` is the honesty valve. When the server can't classify a type, it keeps the source text and stays silent rather than guessing — the constitution's P4 in a single variant. A type diagnostic that compares an FK column against its target skips the check entirely when either side is `Unknown`.
 
-`MappedType` renders for hover via a `display()` method: `Optional(Str)` shows as `Optional[str]`, `List("Post")` as `List[Post]`, `SqlType { name: "String", args: ["120"] }` as `String(120)`.
+`MappedType` renders for hover via a `display()` method: `Optional(Str)` shows as `Optional[str]`, `List("Post")` as `list[Post]`, `SqlType { name: "String", args: ["120"] }` as `String(120)`.
 
 ### 5.6 The Alembic facts
 
@@ -459,8 +459,10 @@ When you hover `Post.author_id`, the hover feature reads the `Column`, sees the 
 
 ## 17. Changelog
 
+- **2026-12-01** — `MappedType::List` renders `list[Post]` (matching E30 §5.7); `Mixin.has_repr` and `DeclarativeBaseFact.has_repr` (the body defines `__repr__`, as `Model.has_repr`; `SQLA-I506` follows a model's bases into mixins and declarative bases); `ColumnArgs::over` takes the `explicit_nullable_*` flags from the layer that set `nullable=`; the alias index stores an `AliasDef { args, foreign_key, mapped_type }` per alias (E30 REQ-EXTRACT-08a). `Relationship.string_kwargs`, `StringKwarg` and `Mention` are implemented as REQ-DATA-05a.
+
 - **2026-12-01** — Added `Relationship.string_kwargs` (`StringKwarg`, `Mention`; REQ-DATA-05a) and `OpCall.columns` / `opaque_columns` / `new_column_name`, `MigrationFile.down_revision_refs` / `depends_on_refs` (`RevisionRef`; REQ-DATA-09a). Beads `njq.1`, `njq.3`, `njq.11`.
-- **2026-12-01** — v0.5: `Mixin` gains `is_abstract`, `name_range`, `full_range` (used to promote it to a model at link time); `WorkspaceState` gains per-file alias tracking (`file_aliases`, `update_aliases`), link-promotion bookkeeping, and the lookups `find_model`, `model_for_table`, `resolve_fk_target` (schema prefix stripped, DB-name column match) and `table_exists` (ORM tables plus Core `Table(...)`); index removal is owner-aware.
+- **2026-12-01** — v0.5: `Mixin` gains `is_abstract`, `name_range`, `full_range` (used to promote it to a model at link time); `WorkspaceState` gains per-file alias tracking (`file_aliases`, `update_aliases`), link-promotion bookkeeping, and the lookups `find_model`, `model_for_table`, `resolve_fk_target` (schema prefix stripped, DB-name column match); index removal is owner-aware.
 - **2026-12-01** — v0.4: documented the new fact fields: `Model.schema`, `declarative_root`, `has_repr`, `methods` (`DecoratedMethod`), `association_proxies` (`AssociationProxy`); `Column.sql_type`, `comment`, `annotated`, `origin` and `Column::db_name()`; `Relationship.primaryjoin`, `secondaryjoin`, `order_by`, `origin`; `TableArg.name_range`, `referred_columns`; the `FileFacts` shape (§5.8, REQ-DATA-14/15) and `WorkspaceState.file_facts` with `update_facts`, purged by `remove_file`.
 - **2026-12-01** — v0.3: added `Model.inherited` (attributes of bases in other files, filled by the pass-2 link step) and `WorkspaceState.file_mixins` (per-file table-less classes those bases come from, kept by `update_mixins` and purged by `remove_file`).
 - **2026-06-18** — v0.2: added a `message` field to `MigrationFile` (REQ-DATA-08) — the revision's human label, taken from the filename slug and/or the module docstring's first line — so a migration can be found by message, feeding the narrowed [F08](../features/F08-symbols.md) Alembic-revision workspace symbols.

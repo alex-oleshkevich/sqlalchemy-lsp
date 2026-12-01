@@ -17,16 +17,16 @@ use crate::{
     alembic::{MigrationFile, extractor::extract_migration},
     config::{Config, apply_noqa_with_config, filter_diagnostics},
     features::{alembic_diag, f01, f02},
-    model::types::{ColumnArgs, FileFacts, Mixin, Model},
+    model::types::{FileFacts, Mixin, Model},
     parsing::{
-        extractor::{extract_annotated_aliases, extract_classes},
+        extractor::{AliasDef, extract_annotated_aliases, extract_classes},
         facts::extract_file_facts,
         python::{has_alembic_indicators, has_sqlalchemy_indicators},
     },
     state::WorkspaceState,
 };
 
-type AliasMap = HashMap<String, ColumnArgs>;
+type AliasMap = HashMap<String, AliasDef>;
 type Pass1Result = Option<(
     tree_sitter::Tree,
     (Vec<Model>, Vec<Mixin>),
@@ -47,6 +47,15 @@ fn uri_file_stem(uri: &Uri) -> Option<String> {
 /// migration metadata, and compute diagnostics — without any LSP client.
 /// Returns a fully indexed `WorkspaceState` ready for CLI reporting.
 pub fn build_workspace_index(root: &Path) -> Arc<WorkspaceState> {
+    build_workspace_index_with(root, None)
+}
+
+/// Like [`build_workspace_index`], with the configured `target_dialect` that gates
+/// dialect-sensitive lints (`SQLA-H206`).
+pub fn build_workspace_index_with(
+    root: &Path,
+    target_dialect: Option<&str>,
+) -> Arc<WorkspaceState> {
     let state = Arc::new(WorkspaceState::new());
     let py_files = collect_py_files(root);
 
@@ -117,13 +126,19 @@ pub fn build_workspace_index(root: &Path) -> Arc<WorkspaceState> {
 
     // Cross-file inheritance, then diagnostics (no client.publish_diagnostics needed for CLI).
     // Filtering and `# noqa` are applied by the caller, per file.
-    if let Some(all) = compute_raw_diagnostics(&state, &|| false) {
+    if let Some(all) = compute_raw_diagnostics(&state, target_dialect, &|| false) {
         for (uri, diags) in all {
             state.diagnostics.insert(uri, diags);
         }
     }
 
     state
+}
+
+/// Directory names the workspace scan and the file watchers never descend into:
+/// hidden directories, `__pycache__` and `node_modules`.
+pub fn is_skipped_dir(name: &str) -> bool {
+    name.starts_with('.') || name == "__pycache__" || name == "node_modules"
 }
 
 /// Recursively collect `.py` files under `root`, skipping hidden and cache dirs.
@@ -137,11 +152,7 @@ pub fn collect_py_files(root: &Path) -> Vec<PathBuf> {
         if path.is_dir() {
             let skip = path
                 .file_name()
-                .map(|n| {
-                    let s = n.to_string_lossy();
-                    s.starts_with('.') || s == "__pycache__" || s == "node_modules"
-                })
-                .unwrap_or(false);
+                .is_some_and(|n| is_skipped_dir(&n.to_string_lossy()));
             if !skip {
                 out.extend(collect_py_files(&path));
             }
@@ -162,11 +173,7 @@ pub fn collect_py_files(root: &Path) -> Vec<PathBuf> {
 /// CPU-bound work runs in a blocking thread via `spawn_blocking`.
 pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, client: &Client) {
     let src = source;
-    let alias_snapshot: AliasMap = state
-        .annotated_alias_index
-        .iter()
-        .map(|e| (e.key().clone(), e.value().clone()))
-        .collect();
+    let state_for_task = Arc::clone(state);
 
     let stem = uri_file_stem(&uri);
     let result = task::spawn_blocking(move || -> Pass1Result {
@@ -182,17 +189,10 @@ pub async fn run_pass1(uri: Uri, source: String, state: &Arc<WorkspaceState>, cl
             AliasMap::new()
         };
 
-        // Merge local aliases into the snapshot so this file's own definitions
-        // are available during extraction (relevant when both defined and used in same file).
-        let mut merged = alias_snapshot;
-        for (k, v) in &local_aliases {
-            merged.entry(k.clone()).or_insert_with(|| v.clone());
-        }
-
-        let global_map: dashmap::DashMap<String, ColumnArgs> = merged.into_iter().collect();
-
+        // `extract_classes` reads the global alias index in place and collects this file's own
+        // aliases itself, so nothing is copied here.
         let classes = if has_sqlalchemy_indicators(&src) {
-            extract_classes(&src, &tree, &global_map)
+            extract_classes(&src, &tree, &state_for_task.annotated_alias_index)
         } else {
             (vec![], vec![])
         };
@@ -341,7 +341,7 @@ fn compute_pass2(
     roots: &[PathBuf],
     cancelled: &dyn Fn() -> bool,
 ) -> Option<HashMap<Uri, Vec<Diagnostic>>> {
-    let mut all = compute_raw_diagnostics(state, cancelled)?;
+    let mut all = compute_raw_diagnostics(state, config.target_dialect.as_deref(), cancelled)?;
     for (uri, diags) in all.iter_mut() {
         if cancelled() {
             return None;
@@ -361,9 +361,11 @@ fn compute_pass2(
 /// `cancelled` turned true midway.
 fn compute_raw_diagnostics(
     state: &WorkspaceState,
+    target_dialect: Option<&str>,
     cancelled: &dyn Fn() -> bool,
 ) -> Option<HashMap<Uri, Vec<Diagnostic>>> {
     state.link_inheritance();
+    let f01_index = f01::Pass2Index::build(state);
     let mut all: HashMap<Uri, Vec<Diagnostic>> = HashMap::new();
     let model_uris: Vec<Uri> = state.file_models.iter().map(|e| e.key().clone()).collect();
     for uri in model_uris {
@@ -376,8 +378,8 @@ fn compute_raw_diagnostics(
         // RwLock). Mirrors the safe clone pattern in hover.rs.
         let diags = match state.file_models.get(&uri).map(|m| m.clone()) {
             Some(models) => {
-                let mut d = f01::check_file(&models, state);
-                d.extend(f02::check_file(&models, state));
+                let mut d = f01::check_file(&models, &f01_index);
+                d.extend(f02::check_file(&uri, &models, state, target_dialect));
                 d
             }
             None => vec![],

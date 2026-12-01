@@ -76,7 +76,7 @@ src/
 │   ├── completion.rs       hover.rs            definition.rs
 │   ├── references.rs       rename.rs           symbols.rs
 │   ├── signature_help.rs   inlay_hints.rs      code_action.rs
-│   ├── diagnostics.rs # the shared diagnostics engine: SQLA-* findings (F01/F02/F13)
+│   ├── f01.rs / f02.rs / f02_modern.rs / alembic_diag.rs  # rule families: SQLA-* findings (F01/F02/F13)
 │   └── schema.rs      # ER-diagram rendering for the schema command (F12)
 │
 ├── cli/               # headless subcommands (F14)
@@ -87,7 +87,7 @@ src/
 └── util/              # the dependency floor: offset/encoding math, URI, # noqa parsing
 ```
 
-Two notes on the regrouping from legacy. The legacy `analysis/`, `sql/`, and `visualization/` modules fold into their natural homes — analysis logic lives in `features/diagnostics.rs`, schema rendering in `features/schema.rs`. And `cli/` is entirely new, because the legacy server had no headless mode; it reuses the same indexing pipeline rather than duplicating it ([F14](../features/F14-cli-linter.md)).
+Two notes on the regrouping from legacy. The legacy `analysis/`, `sql/`, and `visualization/` modules fold into their natural homes — the rule-family modules (`features/f01.rs`, `features/f02.rs`, `features/alembic_diag.rs`) hold the diagnostic logic, and schema rendering lives in `features/schema.rs`. And `cli/` is entirely new, because the legacy server had no headless mode; it reuses the same indexing pipeline rather than duplicating it ([F14](../features/F14-cli-linter.md)).
 
 ### 5.2 What each module owns
 
@@ -123,7 +123,7 @@ Tests live in two homes, matching how they run.
 
 **REQ-FOLD-04 — Unit tests inline, integration and e2e tests out of tree.**
 
-Rust unit tests live in `#[cfg(test)]` modules beside the code they test — an extractor test sits at the bottom of `parsing/extractor.rs`, a diagnostics-engine test at the bottom of `features/diagnostics.rs`. Integration tests that exercise the crate as a library (for example, "build an index from a fixture directory, assert the findings") live in the top-level `tests/` directory. The end-to-end suite — a real LSP client driving the *built binary* over stdio against fixture workspaces — lives in `tests/e2e/` and is driven by `pytest-lsp` ([E29](E29-e2e-testing.md)).
+Rust unit tests live in `#[cfg(test)]` modules beside the code they test — an extractor test sits at the bottom of `parsing/extractor.rs`, a rule test at the bottom of `features/f01.rs`. Integration tests that exercise the crate as a library (for example, "build an index from a fixture directory, assert the findings") live in the top-level `tests/` directory. The end-to-end suite — a real LSP client driving the *built binary* over stdio against fixture workspaces — lives in `tests/e2e/` and is driven by `pytest-lsp` ([E29](E29-e2e-testing.md)).
 
 The directory shape:
 

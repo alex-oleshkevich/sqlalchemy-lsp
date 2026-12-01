@@ -1050,6 +1050,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         };
         model.relationships.insert("author".to_string(), rel);
         state.update_file(&u, vec![model]);
@@ -1119,6 +1120,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         };
         user_model.relationships.insert("posts".to_string(), rel);
         state.update_file(&user_u, vec![user_model]);
@@ -1151,6 +1153,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         };
         post_model.relationships.insert("author".to_string(), rel2);
         state.update_file(&u, vec![post_model]);
@@ -1201,6 +1204,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         };
         post_model.relationships.insert("author".to_string(), rel);
         state.update_file(&u, vec![post_model]);
@@ -1498,6 +1502,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         }
     }
 

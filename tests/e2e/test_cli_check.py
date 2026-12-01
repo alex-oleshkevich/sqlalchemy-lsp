@@ -16,12 +16,16 @@ _PROJECT_ROOT = pathlib.Path(__file__).parent.parent.parent
 _SERVER_BIN = _PROJECT_ROOT / "target" / "debug" / "sqlalchemy-lsp"
 _DIAG_DIR = pathlib.Path(__file__).parent / "fixtures" / "diag"
 
+# Project-wide style lints that fire on every minimal per-code fixture (no
+# naming_convention, no __repr__); each fixture isolates a different code.
+_STYLE_IGNORE = ("--ignore", "SQLA-H107,SQLA-I506")
+
 
 def check(fixture_dir: str, *extra_args: str) -> list[dict]:
     """Run `sqlalchemy-lsp check <dir> --reporter json` and return findings."""
     path = _DIAG_DIR / fixture_dir
     result = subprocess.run(
-        [str(_SERVER_BIN), "check", str(path), "--reporter", "json", *extra_args],
+        [str(_SERVER_BIN), "check", str(path), "--reporter", "json", *_STYLE_IGNORE, *extra_args],
         capture_output=True,
         text=True,
     )

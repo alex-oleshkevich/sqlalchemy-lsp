@@ -116,6 +116,28 @@ The "FixKind" column is the contract `check --fix` reads (REQ-CA-1A). The table 
 
 > **Note:** Many diagnostics deliberately have no fix because the right repair is a judgment call — `SQLA-W104` missing-primary-key (which column?), `SQLA-H206` unbounded-string (what length?), `SQLA-W408` unknown-cascade (which token did you mean?). Those rules guide with their message; this feature stays out of the user's way.
 
+**Implementation status (2026-12-01).** Every row of the catalog is implemented in `src/features/code_action.rs`. Fixes are offered only when their edit can be computed (REQ-CA-01): the handler builds the edit at list time to decide, but still returns it empty (REQ-CA-1B). Choices the catalog leaves open:
+
+| Req | Status | Resolved details |
+|---|---|---|
+| REQ-CA-03, 04, 06, 09 | Implemented | As in §5.3 / §5.4. |
+| REQ-CA-05 | Implemented | Target needs exactly one primary-key column and a table name; no fix when the `<target>_id` attribute already exists. |
+| REQ-CA-07 | Implemented | Wraps the trimmed inner range of `Mapped[...]`; no fix when it is already `Optional[...]` / `X \| None`. |
+| REQ-CA-08 | Implemented | Appends `unique=True`, or flips a literal `unique=False`. |
+| REQ-CA-10 | Implemented | Needs a plain string `backref="x"` and no existing `x` on the target; the counterpart is appended to the target's class body (`Mapped["Model"]` for a list side, `Mapped[list["Model"]]` for a scalar side). |
+| REQ-CA-11 | Implemented | Only for a module-level `Base = declarative_base()` with no arguments; adds `DeclarativeBase` to an existing `from sqlalchemy.orm import …` or a new import line after the last import. |
+| REQ-CA-12 | Implemented | Needs an explicit `DateTime` / `DateTime(...)` argument; `timezone=False` becomes `timezone=True`. |
+| REQ-CA-13 | Implemented | Exactly `[]`, `{}`, `set()` (whitespace-insensitive). |
+| REQ-CA-14 | Implemented | `String`/`Text`/`Unicode`/`UnicodeText`→`str`, `Integer`/`BigInteger`/`SmallInteger`→`int`, `Boolean`→`bool`, `DateTime`→`datetime.datetime`, `Float`→`float`, `Numeric`→`decimal.Decimal`; `Optional[…]` when nullable and not a primary key; no fix for other types. |
+| REQ-CA-15 | Implemented | Removes `nullable=False` with its comma; declines when a comment sits in the removed span. |
+| REQ-CA-16 | Implemented | `UniqueConstraint` → `uq_<table>_<cols>`, `ForeignKeyConstraint` → `fk_<table>_<cols>`; other kinds get no fix. |
+| REQ-CA-17 | Implemented | The scaffold follows the F02 REQ-LINT-04 example; it replaces a lone `pass` body or is appended to the body, and `MetaData` is imported when missing. |
+| REQ-CA-18 | Implemented | Candidates: the composite `ForeignKeyConstraint` columns aimed at the target, else the model's FK columns to it. Bare `foreign_keys=[a, b]` when every column is declared above the relationship, else `foreign_keys="[Model.a, Model.b]"`. |
+| REQ-CA-19 | Implemented | Declines when `sa` is already a name in the file or the alias is rebound (parameter, assignment target, …). |
+| REQ-CA-20 | Implemented | Actions sort by catalog position; the proactive refactor follows the quick fixes. |
+| REQ-CA-1A | Implemented | `isPreferred: true` on Safe actions only; the `FixKind` is also carried in the action's `data` (`safe`). |
+| REQ-CA-21..24 | Implemented | `context.only` matches hierarchically; the action is built from the stored diagnostics of the document and merged by `merge_fixes` (start offset, then catalog rank; a fix is skipped whole on overlap). |
+
 ### 5.3 The legacy ported fixes
 
 These four are carried over from the legacy server, refined to the `SQLA-` codes and the parity contract. Their behavior is the baseline every new fix matches.
@@ -530,6 +552,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 ## 16. Changelog
 
 - **2026-12-01** — v0.4: added the `source.fixAll.sqlalchemy` code-action kind (REQ-CA-21..24): document-wide, Safe fixes only, merged non-overlapping, lazily resolved, byte-identical to a `check --fix` pass; resolved OQ-CA-1. Bead `sqlalchemy-lsp-njq.2`.
+- **2026-12-01** — v0.4: implemented the remaining catalog fixes (REQ-CA-05, 07, 08, 10..19), attached the FixKind to every action (REQ-CA-1A: `isPreferred` for Safe, `safe` in `data`), return actions in catalog order (REQ-CA-20), and recorded implementation status per row (§5.2). Beads `sqlalchemy-lsp-d7o.5`, `d7o.6`, `d7o.7`.
+- **2026-12-01** — REQ-CA-21: `initialize` lists `source.fixAll.sqlalchemy` in `codeActionProvider.codeActionKinds`; `textDocument/codeAction` requests, including those with `only: ["source.fixAll"]`, are routed to the single provider function. Bead `sqlalchemy-lsp-njq.2`.
 - **2026-12-01** — REQ-CA-03 inserts using the class body block (header comments, docstrings, body indentation); REQ-CA-04 for W402 edits the counterpart relationship (possibly another file) and W403 picks a sorted, unpaired-or-pointing-back candidate; REQ-CA-06 builds its insertion from the call's argument nodes (empty call, trailing comma, multi-line layout) and only offers an unpaired or pointing-back counterpart.
 - **2026-06-18** — Approved.
 - **2026-06-18** — v0.3: adapted two Biome patterns. Tagged every action with a `FixKind` (the Safe / Unsafe enum owned by [E16](../foundations/E16-conventions.md)) and added the FixKind column to the catalog plus a dedicated Safe / Unsafe mapping table with rationale (REQ-CA-1A); `check --fix` now applies Safe only, `check --fix --unsafe` opts into the rest, and parity (REQ-CA-02) holds per FixKind. Added lazy code-action resolution (REQ-CA-1B): `textDocument/codeAction` returns metadata only and the `WorkspaceEdit` is built on `codeAction/resolve` (`resolveProvider = true`, [E01 REQ-ARCH-15](../foundations/E01-architecture.md#5-detailed-specification)), with the preview rendered from the E16 `Diff` advice. Reworked the Data Shapes to show the metadata→resolve two-stage response. Extended the test plan, E2E scenarios (E2E-12…E2E-15), acceptance criteria (AC-06, AC-07), and requirement coverage to cover Safe auto-apply, Unsafe skip without `--unsafe`, and resolve-produces-the-edit. Added E01 and E16 to Depends-on.

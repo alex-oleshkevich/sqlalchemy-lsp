@@ -67,7 +67,7 @@ When you don't point the server at your models, it finds them by scanning the wo
 
 **REQ-CFG-02 — Find model packages automatically when unconfigured.**
 
-When `model_paths` is empty, the server discovers your models so a typical project needs zero config. It scans for two signals: directories named `models/` (a common convention), and Python files that define a declarative base or a mapped class — a `class Base(DeclarativeBase)`, a `declarative_base()` call, or a class with `__tablename__`. The resolved-base rule that turns a project's own `class Base(...)` into the base every model inherits is owned by [E30](E30-extraction-and-indexing.md); discovery only locates the files to feed it. Any explicit `model_paths` merges with what discovery finds.
+When `model_paths` is empty, the server discovers your models so a typical project needs zero config. It scans for two signals: directories named `models/` (a common convention), and Python files that define a declarative base or a mapped class — a `class Base(DeclarativeBase)`, a `declarative_base()` call, or a class with `__tablename__`. The resolved-base rule that turns a project's own `class Base(...)` into the base every model inherits is owned by [E30](E30-extraction-and-indexing.md); discovery only locates the files to feed it. A non-empty `model_paths` (directories or globs, relative to the workspace folder) restricts model scanning: a SQLAlchemy file is indexed only when it lies under, or matches, one of the entries. Alembic files found by migration discovery (REQ-CFG-03) are unaffected.
 
 ### 5.3 Alembic-root discovery
 
@@ -75,7 +75,7 @@ The server finds your migration history the same way you would — by looking fo
 
 **REQ-CFG-03 — Find the Alembic root automatically when unconfigured.**
 
-When `alembic_path` is unset, the server locates the migration root by looking for an `alembic.ini` at the workspace root, and for a `migrations/versions/` (or `alembic/versions/`) directory holding revision files. The discovered root feeds the migration index that [F13](../features/F13-alembic-support.md) reads. A project with no Alembic landmarks simply has no migration intelligence; the server stays silent rather than guessing.
+When `alembic_path` is unset, the server locates the migration root by looking for an `alembic.ini` at the workspace root, and for a `migrations/versions/` (or `alembic/versions/`) directory holding revision files. When `alembic_path` is set it replaces discovery: files under that path are always indexed (even when `model_paths` would exclude them), and Alembic-only files elsewhere are not treated as migrations. The discovered root feeds the migration index that [F13](../features/F13-alembic-support.md) reads. A project with no Alembic landmarks simply has no migration intelligence; the server stays silent rather than guessing.
 
 ### 5.4 The key reference
 
@@ -95,7 +95,7 @@ These are every setting the server reads, with its type, default, and what it do
 | `log_level` | `string` | `null` | `error` … `trace`; controls `tracing` verbosity. |
 | `log_file` | `string` | `null` (stderr) | Optional log-file path; logs never go to stdout ([E16](E16-conventions.md)). |
 
-`log_level` and `log_file` are honored by the CLI subcommands (`check`, `stats`, `schema`): at startup the config is read from the workspace root, `RUST_LOG` wins over `log_level` (default `warn`), and a relative `log_file` is resolved against the root. The `lsp` subcommand sets up logging before any workspace is known and does not yet re-read these keys at runtime.
+`log_level` and `log_file` are honored by the CLI subcommands (`check`, `stats`, `schema`): at startup the config is read from the workspace root, `RUST_LOG` wins over `log_level` (default `warn`), and a relative `log_file` is resolved against the root. The `lsp` subcommand starts on stderr at `info` (or `RUST_LOG`), then applies the keys every time the config of the first workspace folder is (re)loaded: `log_level` swaps the filter (unless `RUST_LOG` is set), `log_file` redirects output to that file (relative to the root; unset restores stderr). Stdout is never used. `target_dialect` is loaded with the rest of the config and read by the dialect-gated rules.
 
 ### 5.5 The diagnostic-code scheme
 
@@ -362,6 +362,7 @@ Target: **100% of this spec's behavior is covered.** Every `REQ-CFG-NN` maps to 
 ## 12. Changelog
 
 - **2026-12-01** — Per [ADR-011](../decisions/ADR-011-default-off-migration-history-consistency.md), `SQLA-I705` (model-table-never-migrated) and `SQLA-I706` (model-column-never-migrated) ship **off by default** ([F20](../features/F20-model-migration-consistency.md)): the off-by-default set is now seven rules (REQ-CFG-07, REQ-CFG-14 registry, presets).
+- **2026-12-01** — v0.8: `model_paths` restricts and `alembic_path` replaces discovery in the LSP scan and watchers (REQ-CFG-02/03); the `lsp` subcommand applies `log_level`/`log_file` after each config load (§5.4). Bead `sqlalchemy-lsp-ild.10`.
 - **2026-12-01** — v0.7: documented and implemented behavior the code lacked — explicit `select` replaces across config layers (§5.1); the `# noqa` grammar and `SQLA-W901` details (§5.6); select/ignore/severity resolution by specificity applied in `filter_diagnostics` (§5.5); `overrides` semantics and the LSP path-less limitation (§5.9); the registry in `src/codes.rs` (§5.10). The CLI now loads this config, including `log_level`/`log_file`.
 - **2026-09-30** — v0.6: per [ADR-010](../decisions/ADR-010-default-off-lazy-select-scalar.md), `SQLA-H414` (lazy-select-scalar) joins the off-by-default set, now five rules (§5.5 REQ-CFG-07, §5.8, §5.10).
 - **2026-09-21** — v0.5: per [ADR-009](../decisions/ADR-009-default-off-default-and-server-default.md) (amending [ADR-003](../decisions/ADR-003-comprehensive-lints-defaults.md)), the off-by-default set is now four rules; `SQLA-W204` (default-and-server-default) joins `SQLA-H416`/`SQLA-H602`/`SQLA-I207` (§5.5 REQ-CFG-07, §5.8, §5.10) — off as an opt-in style rule (deliberate dual-default idiom), not a heuristic. The `recommended` preset now excludes all four; `all` still includes them.

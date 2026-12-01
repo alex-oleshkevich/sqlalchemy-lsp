@@ -9,7 +9,7 @@ use tree_sitter::{Node, Tree};
 use super::python::{node_text, ts_range};
 use crate::model::types::{
     AssociationProxy, Attributes, Column, ColumnArgs, DecoratedMethod, ForeignKeyRef, MappedType,
-    Mixin, Model, Range, Relationship, StringFkRef, TableArg,
+    Mention, Mixin, Model, Range, Relationship, StringFkRef, StringKwarg, TableArg,
 };
 
 // ── Symbol table ─────────────────────────────────────────────────────────────
@@ -19,10 +19,37 @@ use crate::model::types::{
 pub struct Binding {
     pub module: String,
     pub name: String,
+    /// `module.name`, kept so `SymbolTable::resolve` borrows instead of formatting.
+    pub canonical: String,
+}
+
+impl Binding {
+    fn new(module: &str, name: String) -> Self {
+        Binding {
+            canonical: format!("{module}.{name}"),
+            module: module.to_string(),
+            name,
+        }
+    }
+}
+
+/// What an `X = Annotated[T, mapped_column(...)]` type alias contributes to a column typed
+/// with it: the `mapped_column` arguments, its `ForeignKey`, and the base type `T`.
+#[derive(Clone, Debug)]
+pub struct AliasDef {
+    pub args: ColumnArgs,
+    pub foreign_key: Option<ForeignKeyRef>,
+    pub mapped_type: MappedType,
 }
 
 /// Per-file import/alias table built before the class walk.
 /// REQ-EXTRACT-07: resolves every alias to its canonical (module, name).
+///
+/// Names are classified by binding, never by spelling (REQ-EXTRACT-07g): a name is
+/// SQLAlchemy's only when it resolves to a `sqlalchemy…` symbol. A name that resolves to
+/// anything else (`from mypkg import Thing as String`) is not. A name with no binding at all
+/// (`is_unbound`: not imported and not defined in this file — it may come from a star or
+/// dynamic import) falls back to its literal spelling; a local `class String` shadows that.
 #[derive(Default, Debug)]
 pub struct SymbolTable {
     /// local_name → canonical binding (from `import X as Y` or `from M import X as Y`)
@@ -31,74 +58,70 @@ pub struct SymbolTable {
     pub module_aliases: HashMap<String, String>,
     /// modules from `from M import *`
     pub star_imports: Vec<String>,
-    /// Type alias name → column args extracted from `X = Annotated[T, mapped_column(...)]`
-    pub annotated_column_args: HashMap<String, ColumnArgs>,
+    /// Type alias name → what `X = Annotated[T, mapped_column(...)]` contributes
+    pub aliases: HashMap<String, AliasDef>,
     /// `type_annotation_map` entries of this file's declarative bases (or a module-level
     /// `registry(type_annotation_map=...)`): annotation type text → SQL type.
     pub type_annotation_map: HashMap<String, MappedType>,
     /// Module-level `NAME = "literal"` constants, so `__tablename__ = NAME` resolves.
     pub string_constants: HashMap<String, String>,
+    /// Names this file defines at module level (classes, functions, assignments).
+    pub local_defs: HashSet<String>,
 }
 
 impl SymbolTable {
     /// Resolve a local name or dotted path to `"module.name"`, or `None` if unknown.
-    pub fn resolve(&self, name: &str) -> Option<String> {
+    pub fn resolve<'a>(&'a self, name: &str) -> Option<Cow<'a, str>> {
         if let Some(b) = self.bindings.get(name) {
-            return Some(format!("{}.{}", b.module, b.name));
+            return Some(Cow::Borrowed(b.canonical.as_str()));
         }
         if let Some(dot) = name.find('.') {
             let prefix = &name[..dot];
             let rest = &name[dot + 1..];
             if let Some(module_path) = self.module_aliases.get(prefix) {
-                return Some(format!("{}.{}", module_path, rest));
+                return Some(Cow::Owned(format!("{}.{}", module_path, rest)));
             }
             // `from sqlalchemy import orm` binds a submodule: `orm.mapped_column`
             if let Some(b) = self.bindings.get(prefix) {
-                return Some(format!("{}.{}.{}", b.module, b.name, rest));
+                return Some(Cow::Owned(format!("{}.{}", b.canonical, rest)));
             }
         }
         for m in &self.star_imports {
             if is_known_sa_export(m, name) {
-                return Some(format!("{}.{}", m, name));
+                return Some(Cow::Owned(format!("{}.{}", m, name)));
             }
         }
         None
     }
 
+    /// True when `name` is neither imported nor defined in this file, so it may still come
+    /// from a star or dynamic import and may be read by its spelling.
+    pub fn is_unbound(&self, name: &str) -> bool {
+        let head = name.split('.').next().unwrap_or(name);
+        !self.local_defs.contains(head) && self.resolve(name).is_none()
+    }
+
+    /// `name` resolves to a `sqlalchemy…` symbol whose last segment is `last`.
+    pub fn is_sa(&self, name: &str, last: &str) -> bool {
+        self.resolve(name)
+            .is_some_and(|c| c.starts_with("sqlalchemy") && c.rsplit('.').next() == Some(last))
+    }
+
+    /// `is_sa`, or an unbound name spelled `last` (optionally qualified).
+    pub fn is_sa_or_unbound(&self, name: &str, last: &str) -> bool {
+        self.is_sa(name, last) || (self.is_unbound(name) && name.rsplit('.').next() == Some(last))
+    }
+
     pub fn is_relationship(&self, local: &str) -> bool {
-        matches!(
-            self.resolve(local).as_deref(),
-            Some(
-                "sqlalchemy.orm.relationship"
-                    | "sqlalchemy.orm.relation"
-                    | "sqlalchemy.relationship"
-            )
-        )
+        self.is_sa(local, "relationship") || self.is_sa(local, "relation")
     }
 
     pub fn is_mapped_column(&self, local: &str) -> bool {
-        matches!(
-            self.resolve(local).as_deref(),
-            Some("sqlalchemy.orm.mapped_column" | "sqlalchemy.mapped_column")
-        )
+        self.is_sa(local, "mapped_column")
     }
 
     pub fn is_column(&self, local: &str) -> bool {
-        matches!(
-            self.resolve(local).as_deref(),
-            Some("sqlalchemy.Column" | "sqlalchemy.schema.Column")
-        )
-    }
-
-    pub fn is_foreign_key(&self, local: &str) -> bool {
-        matches!(
-            self.resolve(local).as_deref(),
-            Some(
-                "sqlalchemy.ForeignKey"
-                    | "sqlalchemy.orm.ForeignKey"
-                    | "sqlalchemy.sql.schema.ForeignKey"
-            )
-        )
+        self.is_sa(local, "Column")
     }
 
     pub fn is_sa_abstract_base(&self, local: &str) -> bool {
@@ -106,10 +129,20 @@ impl SymbolTable {
             self.resolve(local).as_deref(),
             Some(
                 "sqlalchemy.orm.DeclarativeBase"
+                    | "sqlalchemy.orm.decl_api.DeclarativeBase"
                     | "sqlalchemy.orm.DeclarativeBaseNoMeta"
+                    | "sqlalchemy.orm.decl_api.DeclarativeBaseNoMeta"
                     | "sqlalchemy.orm.MappedAsDataclass"
-                    | "sqlalchemy.ext.declarative.DeclarativeBase"
+                    | "sqlalchemy.orm.decl_api.MappedAsDataclass"
             )
+        )
+    }
+
+    /// `MappedAsDataclass`, which is a mixin rather than a base.
+    pub fn is_dataclass_mixin(&self, local: &str) -> bool {
+        matches!(
+            self.resolve(local).as_deref(),
+            Some("sqlalchemy.orm.MappedAsDataclass" | "sqlalchemy.orm.decl_api.MappedAsDataclass")
         )
     }
 
@@ -152,15 +185,21 @@ fn is_known_sa_export(module: &str, name: &str) -> bool {
         "sqlalchemy.orm" => matches!(
             name,
             "relationship"
+                | "relation"
                 | "mapped_column"
                 | "Mapped"
+                | "WriteOnlyMapped"
+                | "DynamicMapped"
                 | "DeclarativeBase"
                 | "DeclarativeBaseNoMeta"
                 | "MappedAsDataclass"
+                | "declared_attr"
                 | "registry"
                 | "Session"
         ),
-        "typing" => matches!(name, "Optional" | "List" | "Union" | "Annotated" | "Any"),
+        "typing" | "typing_extensions" => {
+            matches!(name, "Optional" | "List" | "Union" | "Annotated" | "Any")
+        }
         _ => false,
     }
 }
@@ -173,12 +212,44 @@ pub fn build_symbol_table(root: Node, source: &[u8]) -> SymbolTable {
     st
 }
 
+/// Collects imports and module-level definitions from the module and every nested block that
+/// is not a function or class body (`if TYPE_CHECKING:`, `try`/`except`/`else`/`finally`, ...).
 fn walk_for_imports(node: Node, source: &[u8], st: &mut SymbolTable) {
     match node.kind() {
         "import_statement" => handle_import(node, source, st),
         "import_from_statement" => handle_from_import(node, source, st),
-        // Recurse into containers (covers TYPE_CHECKING blocks)
-        "if_statement" | "block" | "module" => {
+        "class_definition" | "function_definition" => {
+            if let Some(n) = node.child_by_field_name("name") {
+                st.local_defs.insert(node_text(n, source).to_string());
+            }
+        }
+        "decorated_definition" => {
+            if let Some(def) = node.child_by_field_name("definition") {
+                walk_for_imports(def, source, st);
+            }
+        }
+        "expression_statement" => {
+            let target = node
+                .named_child(0)
+                .filter(|a| a.kind() == "assignment")
+                .and_then(|a| a.child_by_field_name("left"))
+                .filter(|l| l.kind() == "identifier");
+            if let Some(t) = target {
+                st.local_defs.insert(node_text(t, source).to_string());
+            }
+        }
+        "module"
+        | "block"
+        | "if_statement"
+        | "elif_clause"
+        | "else_clause"
+        | "try_statement"
+        | "except_clause"
+        | "except_group_clause"
+        | "finally_clause"
+        | "with_statement"
+        | "for_statement"
+        | "while_statement" => {
             let mut c = node.walk();
             for child in node.named_children(&mut c) {
                 walk_for_imports(child, source, st);
@@ -249,24 +320,13 @@ fn handle_from_import(node: Node, source: &[u8], st: &mut SymbolTable) {
                 ) {
                     let orig = node_text(n, source).to_string();
                     let local = node_text(a, source).to_string();
-                    st.bindings.insert(
-                        local,
-                        Binding {
-                            module: module.clone(),
-                            name: orig,
-                        },
-                    );
+                    st.bindings.insert(local, Binding::new(&module, orig));
                 }
             }
             "dotted_name" => {
                 let name = node_text(child, source).to_string();
-                st.bindings.insert(
-                    name.clone(),
-                    Binding {
-                        module: module.clone(),
-                        name,
-                    },
-                );
+                st.bindings
+                    .insert(name.clone(), Binding::new(&module, name));
             }
             _ => {}
         }
@@ -277,24 +337,24 @@ fn handle_from_import(node: Node, source: &[u8], st: &mut SymbolTable) {
 
 #[derive(Default)]
 pub struct BaseRegistry {
-    pub base_names: Vec<String>,
+    base_names: HashSet<String>,
 }
 
 impl BaseRegistry {
     pub fn register(&mut self, name: &str) {
-        if !self.base_names.contains(&name.to_string()) {
-            self.base_names.push(name.to_string());
+        if !self.base_names.contains(name) {
+            self.base_names.insert(name.to_string());
         }
     }
 
     pub fn is_base(&self, class_name: &str) -> bool {
-        self.base_names.iter().any(|b| b == class_name)
+        self.base_names.contains(class_name)
     }
 }
 
 /// Scan module-level assignments for `X = Annotated[T, mapped_column(...)]` and populate
-/// `sym.annotated_column_args` so columns declared as `id: Mapped[X]` (no RHS) resolve
-/// their column metadata (primary_key, nullable, etc.) from the alias definition.
+/// `sym.aliases` so columns declared as `id: Mapped[X]` (no RHS) resolve their column
+/// metadata (primary_key, nullable, foreign key, ...) from the alias definition.
 fn collect_annotated_aliases(root: Node, source: &[u8], st: &mut SymbolTable) {
     let mut c = root.walk();
     for node in root.named_children(&mut c) {
@@ -325,18 +385,39 @@ fn collect_annotated_aliases(root: Node, source: &[u8], st: &mut SymbolTable) {
         if !rhs_is_annotated_subscript(right, source, st) {
             continue;
         }
-        let args = if let Some(mc_args) = find_mapped_column_call_in_subtree(right, source, st) {
-            Some(parse_column_call(&mc_args, source, st).args)
-        } else {
-            // `Annotated[OtherAlias, ...]` inherits the inner alias's column args
-            right.child_by_field_name("subscript").and_then(|inner| {
-                st.annotated_column_args
-                    .get(node_text(inner, source))
-                    .cloned()
-            })
+        // `Annotated[OtherAlias, ...]` builds on the inner alias
+        let base_text = right
+            .child_by_field_name("subscript")
+            .map(|n| node_text(n, source).trim());
+        let inner_alias = base_text
+            .and_then(|t| st.aliases.get(annotation_type_key(t, st)))
+            .cloned();
+        let mut mapped_type = base_text.map_or(MappedType::Unknown(String::new()), |t| {
+            parse_inner_type(t, st)
+        });
+        if let (MappedType::Unknown(_), Some(inner)) = (&mapped_type, &inner_alias) {
+            mapped_type = inner.mapped_type.clone();
+        }
+        let def = match find_mapped_column_call_in_subtree(right, source, st) {
+            Some(mc_args) => {
+                let call = parse_column_call(&mc_args, source, st);
+                let (args, foreign_key) = match &inner_alias {
+                    Some(inner) => (
+                        call.args.over(&inner.args),
+                        call.foreign_key.or_else(|| inner.foreign_key.clone()),
+                    ),
+                    None => (call.args, call.foreign_key),
+                };
+                Some(AliasDef {
+                    args,
+                    foreign_key,
+                    mapped_type,
+                })
+            }
+            None => inner_alias,
         };
-        if let Some(col_args) = args {
-            st.annotated_column_args.insert(name, col_args);
+        if let Some(def) = def {
+            st.aliases.insert(name, def);
         }
     }
 }
@@ -354,9 +435,13 @@ fn rhs_is_annotated_subscript(node: Node, source: &[u8], sym: &SymbolTable) -> b
     is_annotated_name(name, sym)
 }
 
-/// Returns true if `name` is a bare or qualified reference to `typing.Annotated`.
+/// Returns true if `name` is a bare or qualified reference to `typing.Annotated` (or its
+/// `typing_extensions` twin).
 fn is_annotated_name(name: &str, sym: &SymbolTable) -> bool {
-    matches!(sym.resolve(name).as_deref(), Some("typing.Annotated"))
+    matches!(
+        sym.resolve(name).as_deref(),
+        Some("typing.Annotated" | "typing_extensions.Annotated")
+    )
 }
 
 /// Depth-first search for a `mapped_column(...)` call anywhere in `node`'s subtree.
@@ -371,7 +456,7 @@ fn find_mapped_column_call_in_subtree<'tree>(
             .child_by_field_name("function")
             .map(|n| node_text(n, source))
             .unwrap_or("");
-        if func_name == "mapped_column" || sym.is_mapped_column(func_name) {
+        if call_kind(func_name, sym, false) == Some(CallKind::MappedColumn) {
             return node.child_by_field_name("arguments");
         }
     }
@@ -388,12 +473,12 @@ fn find_mapped_column_call_in_subtree<'tree>(
 
 /// Extract only the annotated type aliases from `source` (e.g. `UUIDPk = Annotated[...]`).
 /// Used to populate the global alias index before extracting models.
-pub fn extract_annotated_aliases(source: &str, tree: &Tree) -> HashMap<String, ColumnArgs> {
+pub fn extract_annotated_aliases(source: &str, tree: &Tree) -> HashMap<String, AliasDef> {
     let bytes = source.as_bytes();
     let root = tree.root_node();
     let mut sym = build_symbol_table(root, bytes);
     collect_annotated_aliases(root, bytes, &mut sym);
-    sym.annotated_column_args
+    sym.aliases
 }
 
 /// Extract the file's mapped models and the table-less classes (mixins, abstract bases) whose
@@ -401,38 +486,43 @@ pub fn extract_annotated_aliases(source: &str, tree: &Tree) -> HashMap<String, C
 pub fn extract_classes(
     source: &str,
     tree: &Tree,
-    global_aliases: &DashMap<String, ColumnArgs>,
+    global_aliases: &DashMap<String, AliasDef>,
 ) -> (Vec<Model>, Vec<Mixin>) {
     let bytes = source.as_bytes();
     let root = tree.root_node();
 
     let mut sym = build_symbol_table(root, bytes);
-    collect_annotated_aliases(root, bytes, &mut sym);
 
-    // For imported names not resolved locally, fall back to the global alias index.
-    // This handles `from common import UUIDPk` where UUIDPk is defined in another file.
-    for name in sym.bindings.keys().cloned().collect::<Vec<_>>() {
-        if let Some(args) = global_aliases.get(&name) {
-            sym.annotated_column_args
-                .entry(name)
-                .or_insert_with(|| args.clone());
+    // Imported names resolve through the global alias index, under the name they were
+    // defined with: `from common import IntPk as Pk` finds `IntPk`. This runs before the
+    // file's own aliases so a local `Annotated[Imported, ...]` can build on one, and a local
+    // definition then overrides an imported one.
+    for (local, binding) in &sym.bindings {
+        if let Some(def) = global_aliases.get(binding.name.as_str()) {
+            sym.aliases.insert(local.clone(), def.clone());
         }
     }
+    collect_annotated_aliases(root, bytes, &mut sym);
 
     let mut classes = Vec::new();
     collect_class_nodes(root, &mut classes);
+    // Whether each class directly extends an SA abstract base, computed once per class
+    let declarative: Vec<bool> = classes
+        .iter()
+        .map(|node| class_is_declarative_base(node, bytes, &sym))
+        .collect();
 
     // First pass: collect declarative bases defined in this file, plus the
     // `type_annotation_map` their bodies (or a module-level `registry(...)`) declare
     let mut bases = BaseRegistry::default();
     let mut type_map = HashMap::new();
     collect_type_annotation_map(&root, bytes, &sym, &mut type_map);
-    for node in &classes {
+    for (node, &is_base) in classes.iter().zip(&declarative) {
         let name = node
             .child_by_field_name("name")
             .map(|n| node_text(n, bytes))
             .unwrap_or("");
-        if class_is_declarative_base(node, bytes, &sym) {
+        if is_base {
             bases.register(name);
             if let Some(body) = node.child_by_field_name("body") {
                 collect_type_annotation_map(&body, bytes, &sym, &mut type_map);
@@ -453,13 +543,23 @@ pub fn extract_classes(
     let mut models = Vec::new();
     let mut mixins = Vec::new();
     let mut model_names: HashSet<String> = HashSet::new();
-    for node in &classes {
-        if let Some(model) = try_extract_model(node, bytes, &sym, &bases, &local, &model_names) {
+    let mut cache = InheritCache::new();
+    for (node, &is_base) in classes.iter().zip(&declarative) {
+        if let Some(model) = try_extract_model(
+            node,
+            bytes,
+            &sym,
+            &bases,
+            &local,
+            &model_names,
+            is_base,
+            &mut cache,
+        ) {
             // A class defined twice (`if`/`else` branches) keeps its first definition.
             if model_names.insert(model.name.clone()) {
                 models.push(model);
             }
-        } else if let Some(mixin) = try_extract_mixin(node, bytes, &sym, &local) {
+        } else if let Some(mixin) = try_extract_mixin(node, bytes, &sym, &local, &mut cache) {
             mixins.push(mixin);
         }
     }
@@ -480,8 +580,7 @@ fn class_is_declarative_base(class_node: &Node, source: &[u8], sym: &SymbolTable
     for base in args.named_children(&mut c) {
         let text = node_text(base, source);
         // `MappedAsDataclass` is a mixin: `class M(MappedAsDataclass, Base)` is a model.
-        let dataclass_mixin =
-            sym.resolve(text).as_deref() == Some("sqlalchemy.orm.MappedAsDataclass");
+        let dataclass_mixin = sym.is_dataclass_mixin(text);
         if sym.is_sa_abstract_base(text) && (sole_base || !dataclass_mixin) {
             return true;
         }
@@ -666,6 +765,7 @@ fn collect_module_constants(root: Node, source: &[u8], sym: &mut SymbolTable) {
 /// Class names defined at module level, for resolving same-file bases.
 type LocalClasses<'tree> = HashMap<String, Node<'tree>>;
 
+#[allow(clippy::too_many_arguments)]
 fn try_extract_model(
     class_node: &Node,
     source: &[u8],
@@ -673,11 +773,13 @@ fn try_extract_model(
     bases: &BaseRegistry,
     local: &LocalClasses,
     models: &HashSet<String>,
+    is_declarative_base: bool,
+    cache: &mut InheritCache,
 ) -> Option<Model> {
     let name_node = class_node.child_by_field_name("name")?;
     let name = node_text(name_node, source).to_string();
 
-    if class_is_declarative_base(class_node, source, sym) {
+    if is_declarative_base {
         return None;
     }
     if !class_is_model(class_node, source, bases, models) {
@@ -699,6 +801,7 @@ fn try_extract_model(
         sym,
         &mut members,
         &mut vec![name.clone()],
+        cache,
     );
 
     Some(Model {
@@ -812,6 +915,7 @@ fn try_extract_mixin(
     source: &[u8],
     sym: &SymbolTable,
     local: &LocalClasses,
+    cache: &mut InheritCache,
 ) -> Option<Mixin> {
     let name_node = class_node.child_by_field_name("name")?;
     let name = node_text(name_node, source).to_string();
@@ -827,6 +931,7 @@ fn try_extract_mixin(
         sym,
         &mut members,
         &mut vec![name.clone()],
+        cache,
     );
     let attribute_free = members.columns.is_empty() && members.relationships.is_empty();
     if attribute_free && !members.is_abstract && !has_external_base(&bases, local, sym) {
@@ -840,6 +945,7 @@ fn try_extract_mixin(
             relationships: members.relationships,
         },
         is_abstract: members.is_abstract,
+        has_repr: members.has_repr,
         name_range: ts_range(name_node),
         full_range: ts_range(*class_node),
     })
@@ -972,7 +1078,7 @@ fn try_extract_association_proxy(
     let func = node_text(rhs.child_by_field_name("function")?, source);
     let is_proxy = match sym.resolve(func) {
         Some(canonical) => canonical == "sqlalchemy.ext.associationproxy.association_proxy",
-        None => func.rsplit('.').next() == Some("association_proxy"),
+        None => sym.is_unbound(func) && func.rsplit('.').next() == Some("association_proxy"),
     };
     if !is_proxy {
         return None;
@@ -1061,10 +1167,10 @@ fn extract_decorated(outer: &Node, source: &[u8], sym: &SymbolTable, m: &mut Mem
 
 fn is_declared_attr(decorator: &str, sym: &SymbolTable) -> bool {
     let head = decorator.split('(').next().unwrap_or(decorator).trim();
-    head.split('.').any(|s| s == "declared_attr")
-        || sym
-            .resolve(head)
-            .is_some_and(|c| c.split('.').any(|s| s == "declared_attr"))
+    match sym.resolve(head) {
+        Some(c) => c.starts_with("sqlalchemy") && c.split('.').any(|s| s == "declared_attr"),
+        None => sym.is_unbound(head) && head.split('.').any(|s| s == "declared_attr"),
+    }
 }
 
 /// `ClassVar[int]`, `typing.ClassVar[...]`, bare `ClassVar`.
@@ -1172,10 +1278,23 @@ fn mark_mapper_primary_keys(dict: &Node, source: &[u8], m: &mut Members) {
     }
 }
 
+/// What a same-file base class contributes to its subclasses, extracted once per
+/// `extract_classes` call however many classes inherit from it.
+struct BaseMembers {
+    owns_table: bool,
+    columns: HashMap<String, Column>,
+    relationships: HashMap<String, Relationship>,
+    bases: Vec<String>,
+}
+
+/// Base class name → its memoized members (`None` for a class without a body).
+type InheritCache = HashMap<String, Option<std::rc::Rc<BaseMembers>>>;
+
 /// Merges columns and relationships declared on same-file bases that do not own a table
 /// (mixins, `__abstract__` classes, a shared `Base`), walking up their ancestors. A base with its
 /// own `__tablename__` is joined-table inheritance: the child declares its own key.
 /// Bases imported from other files are linked in pass 2 (`WorkspaceState::link_inheritance`).
+/// Each base's body is walked once (`cache`), not once per subclass.
 fn inherit_members(
     base_names: &[String],
     local: &LocalClasses,
@@ -1183,6 +1302,7 @@ fn inherit_members(
     sym: &SymbolTable,
     into: &mut Members,
     seen: &mut Vec<String>,
+    cache: &mut InheritCache,
 ) {
     for base in base_names {
         if seen.contains(base) {
@@ -1192,27 +1312,33 @@ fn inherit_members(
             continue;
         };
         seen.push(base.clone());
-        let Some(body) = base_node.child_by_field_name("body") else {
+        let entry = cache.entry(base.clone()).or_insert_with(|| {
+            let body = base_node.child_by_field_name("body")?;
+            let m = extract_members(&body, source, sym);
+            Some(std::rc::Rc::new(BaseMembers {
+                owns_table: m.table_name.is_some(),
+                columns: m.columns,
+                relationships: m.relationships,
+                bases: extract_base_names(base_node, source),
+            }))
+        });
+        let Some(inherited) = entry.clone() else {
             continue;
         };
-        let inherited = extract_members(&body, source, sym);
-        if inherited.table_name.is_some() {
+        if inherited.owns_table {
             continue;
         }
-        for (k, v) in inherited.columns {
-            into.columns.entry(k).or_insert(v);
+        for (k, v) in &inherited.columns {
+            if !into.columns.contains_key(k) {
+                into.columns.insert(k.clone(), v.clone());
+            }
         }
-        for (k, v) in inherited.relationships {
-            into.relationships.entry(k).or_insert(v);
+        for (k, v) in &inherited.relationships {
+            if !into.relationships.contains_key(k) {
+                into.relationships.insert(k.clone(), v.clone());
+            }
         }
-        inherit_members(
-            &extract_base_names(base_node, source),
-            local,
-            source,
-            sym,
-            into,
-            seen,
-        );
+        inherit_members(&inherited.bases, local, source, sym, into, seen, cache);
     }
 }
 
@@ -1360,7 +1486,8 @@ fn constraint_kind(callee: &str, sym: &SymbolTable) -> Option<&'static str> {
             }
             canonical.rsplit('.').next().unwrap_or("").to_string()
         }
-        None => callee.rsplit('.').next().unwrap_or(callee).to_string(),
+        None if sym.is_unbound(callee) => callee.rsplit('.').next().unwrap_or(callee).to_string(),
+        None => return None,
     };
     CONSTRAINT_KINDS.iter().copied().find(|k| *k == name)
 }
@@ -1474,23 +1601,16 @@ fn build_relationship(
     source: &[u8],
     sym: &SymbolTable,
 ) -> Option<Relationship> {
-    let mapped_type = match annotation {
-        Some(text) => match parse_mapped_type(text, sym) {
-            MappedType::Unknown(t) => keyed_collection_value(&t)
-                .map(|v| MappedType::List(v.to_string()))
-                .unwrap_or(MappedType::Unknown(t)),
-            other => other,
-        },
-        None => MappedType::Unknown(String::new()),
-    };
     let args_node = call.child_by_field_name("arguments")?;
-    let rel = parse_relationship_args(&args_node, source);
+    let rel = parse_relationship_args(&args_node, source, sym);
+    let ann = annotation.map(|text| parse_relationship_annotation(text, sym));
     // Without an annotation (`x = relationship(...)`, `@declared_attr`) only an explicit
     // `uselist=True` says it is a collection.
-    let is_list = matches!(&mapped_type, MappedType::List(_))
-        || (annotation.is_none() && rel.uselist == Some(true));
-
-    let annotation_target = annotation.and_then(|_| extract_model_from_mapped_type(&mapped_type));
+    let is_list = match &ann {
+        Some(a) => a.is_list,
+        None => rel.uselist == Some(true),
+    };
+    let annotation_target = ann.and_then(|a| a.target);
     let target_model = rel
         .target
         .or_else(|| annotation_target.clone())
@@ -1520,26 +1640,133 @@ fn build_relationship(
         primaryjoin: rel.primaryjoin,
         secondaryjoin: rel.secondaryjoin,
         order_by: rel.order_by,
+        string_kwargs: rel.string_kwargs,
         origin: None,
     })
 }
 
-fn extract_model_from_mapped_type(mt: &MappedType) -> Option<String> {
-    match mt {
-        MappedType::List(name) | MappedType::ForwardRef(name) | MappedType::Unknown(name) => {
-            Some(name.clone())
-        }
-        MappedType::Optional(inner) => extract_model_from_mapped_type(inner),
-        _ => None,
+/// What a relationship's annotation says: whether it is a collection, and the bare class
+/// name of the related model (never annotation text such as `set["Post"]`).
+struct RelAnnotation {
+    is_list: bool,
+    target: Option<String>,
+}
+
+/// Collection annotations whose element is the related model.
+const COLLECTION_NAMES: &[&str] = &[
+    "List",
+    "list",
+    "Set",
+    "set",
+    "FrozenSet",
+    "frozenset",
+    "Sequence",
+    "MutableSequence",
+    "Collection",
+    "MutableSet",
+    "AbstractSet",
+    "Deque",
+    "deque",
+];
+/// Keyed collection annotations (`collection_class=attribute_keyed_dict(...)`): the value is the model.
+const KEYED_NAMES: &[&str] = &["dict", "Dict", "Mapping", "MutableMapping"];
+/// Annotation names that are never a model.
+const NON_MODEL_NAMES: &[&str] = &[
+    "int", "str", "float", "bool", "bytes", "datetime", "Any", "None", "object", "Self",
+];
+
+fn parse_relationship_annotation(annotation: &str, sym: &SymbolTable) -> RelAnnotation {
+    match mapped_family(annotation, sym) {
+        // `WriteOnlyMapped[X]` / `DynamicMapped[X]` are collections of their element
+        Some((true, inner)) => RelAnnotation {
+            is_list: true,
+            target: relationship_inner(inner, sym, 0).target,
+        },
+        Some((false, inner)) => relationship_inner(inner, sym, 0),
+        None => relationship_inner(annotation, sym, 0),
     }
 }
 
-/// The model in a keyed collection annotation — `dict[str, "Item"]`, `typing.Mapping[...]` —
-/// used with `collection_class=attribute_keyed_dict(...)`.
-fn keyed_collection_value(annotation: &str) -> Option<&str> {
-    let inner = strip_generic_wrapper(annotation, &["dict", "Dict", "Mapping", "MutableMapping"])?;
-    let value = &inner[find_top_level_comma(inner)? + 1..];
-    Some(strip_quotes(value.trim()))
+/// `"User"`, `User | None`, `Optional["User"]`, `Union["User", None]`, `list["Post"]`,
+/// `Set[Post]`, `Sequence[Post]`, `dict[str, "Item"]`, `Annotated[...]`, whole-annotation quotes.
+fn relationship_inner(s: &str, sym: &SymbolTable, depth: u8) -> RelAnnotation {
+    let none = RelAnnotation {
+        is_list: false,
+        target: None,
+    };
+    if depth > 8 {
+        return none;
+    }
+    let s = s.trim();
+    let unquoted = strip_quotes(s);
+    let single_quoted = unquoted.len() + 2 == s.len() && !unquoted.contains(['"', '\'']);
+    if single_quoted {
+        // A whole quoted annotation: `Mapped["User | None"]`, `Mapped["list[User]"]`.
+        if unquoted.contains(['[', '|']) {
+            return relationship_inner(unquoted, sym, depth + 1);
+        }
+        return RelAnnotation {
+            is_list: false,
+            target: class_name(unquoted, sym, true),
+        };
+    }
+    if let Some(inner) = strip_generic_wrapper(s, &["Optional"], sym) {
+        return relationship_inner(inner, sym, depth + 1);
+    }
+    if let Some(rest) = split_optional(s, sym) {
+        return relationship_inner(&rest, sym, depth + 1);
+    }
+    if let Some(inner) = strip_generic_wrapper(s, COLLECTION_NAMES, sym) {
+        return RelAnnotation {
+            is_list: true,
+            target: relationship_inner(inner, sym, depth + 1).target,
+        };
+    }
+    if let Some(inner) = strip_generic_wrapper(s, KEYED_NAMES, sym) {
+        let target = find_top_level_comma(inner)
+            .and_then(|i| relationship_inner(&inner[i + 1..], sym, depth + 1).target);
+        return RelAnnotation {
+            is_list: true,
+            target,
+        };
+    }
+    if let Some(inner) = strip_annotated(s, sym) {
+        return relationship_inner(inner, sym, depth + 1);
+    }
+    RelAnnotation {
+        is_list: false,
+        target: class_name(s, sym, true),
+    }
+}
+
+/// The bare class name a type expression or forward-reference string names: the last
+/// segment of a dotted path (`pkg.users.User` → `User`) and, with `via_bindings`, the
+/// imported name behind a local alias (`User as SomeUser` → `User`). `None` for anything that
+/// is not a plain name, and for builtin or `typing` names.
+fn class_name(s: &str, sym: &SymbolTable, via_bindings: bool) -> Option<String> {
+    let s = strip_quotes(s.trim());
+    let plain = !s.is_empty()
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    if !plain {
+        return None;
+    }
+    let bound = sym
+        .bindings
+        .get(s)
+        .filter(|_| via_bindings && !s.contains('.'));
+    let last = match bound {
+        Some(b) => {
+            if TYPING_MODULES.contains(&b.module.as_str()) {
+                return None;
+            }
+            b.name.as_str()
+        }
+        None => s.rsplit('.').next().unwrap_or(s),
+    };
+    (!NON_MODEL_NAMES.contains(&last)).then(|| last.to_string())
 }
 
 struct RelArgs {
@@ -1561,9 +1788,20 @@ struct RelArgs {
     primaryjoin: Option<String>,
     secondaryjoin: Option<String>,
     order_by: Option<String>,
+    string_kwargs: Vec<StringKwarg>,
 }
 
-fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
+/// Relationship kwargs whose string values SQLAlchemy evaluates as Python expressions or table names.
+const STRING_KWARGS: &[&str] = &[
+    "secondary",
+    "foreign_keys",
+    "order_by",
+    "remote_side",
+    "primaryjoin",
+    "secondaryjoin",
+];
+
+fn parse_relationship_args(args: &Node, source: &[u8], sym: &SymbolTable) -> RelArgs {
     let mut target: Option<String> = None;
     let mut target_range: Option<Range> = None;
     let mut back_populates: Option<String> = None;
@@ -1581,6 +1819,7 @@ fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
     let mut primaryjoin: Option<String> = None;
     let mut secondaryjoin: Option<String> = None;
     let mut order_by: Option<String> = None;
+    let mut string_kwargs: Vec<StringKwarg> = vec![];
     let mut positional = 0usize;
 
     let mut c = args.walk();
@@ -1593,6 +1832,11 @@ fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
                     .unwrap_or("");
                 let val_node = arg.child_by_field_name("value");
                 let val = val_node.map(|n| node_text(n, source)).unwrap_or("");
+                if STRING_KWARGS.contains(&key) {
+                    if let Some(sk) = val_node.and_then(|n| string_kwarg(key, &n, source)) {
+                        string_kwargs.push(sk);
+                    }
+                }
                 match key {
                     "back_populates" => {
                         back_populates = Some(strip_string_quotes(val).to_string());
@@ -1621,14 +1865,34 @@ fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
                 }
             }
             "string" if positional == 0 => {
-                let t = strip_string_quotes(node_text(arg, source)).to_string();
+                let t = strip_string_quotes(node_text(arg, source));
                 target_range = Some(ts_range(arg));
-                target = Some(t);
+                // A string names a class in the registry, not a Python binding
+                target = Some(class_name(t, sym, false).unwrap_or_else(|| t.to_string()));
                 positional += 1;
             }
-            "identifier" if positional == 0 => {
-                target = Some(node_text(arg, source).to_string());
-                target_range = Some(ts_range(arg));
+            "identifier" | "attribute" | "lambda" if positional == 0 => {
+                // `relationship(SomeUser)`, `relationship(models.User)`, `relationship(lambda: User)`
+                let named = if arg.kind() == "lambda" {
+                    arg.child_by_field_name("body")
+                } else {
+                    Some(arg)
+                };
+                let resolved = named.and_then(|n| match n.kind() {
+                    "string" => {
+                        let t = strip_string_quotes(node_text(n, source));
+                        Some(class_name(t, sym, false).unwrap_or_else(|| t.to_string()))
+                    }
+                    "identifier" | "attribute" => {
+                        let t = node_text(n, source);
+                        Some(class_name(t, sym, true).unwrap_or_else(|| t.to_string()))
+                    }
+                    _ => None,
+                });
+                if resolved.is_some() {
+                    target_range = Some(ts_range(arg));
+                }
+                target = resolved;
                 positional += 1;
             }
             _ => {
@@ -1665,7 +1929,127 @@ fn parse_relationship_args(args: &Node, source: &[u8]) -> RelArgs {
         primaryjoin,
         secondaryjoin,
         order_by,
+        string_kwargs,
     }
+}
+
+/// A kwarg value that is one plain string literal: its content (no quotes), the content's
+/// range, and — for the expression kwargs, not `secondary` (a table name) — its mentions.
+/// f-strings, concatenations and non-strings give `None`.
+fn string_kwarg(kwarg: &str, node: &Node, source: &[u8]) -> Option<StringKwarg> {
+    plain_string(node, source)?;
+    let mut c = node.walk();
+    let start = node.children(&mut c).find(|n| n.kind() == "string_start")?;
+    let mut c2 = node.walk();
+    let end = node.children(&mut c2).find(|n| n.kind() == "string_end")?;
+    let (from, to) = (start.end_byte(), end.start_byte());
+    if to < from {
+        return None;
+    }
+    let text = std::str::from_utf8(&source[from..to]).ok()?;
+    let (sp, ep) = (start.end_position(), end.start_position());
+    let mentions = if kwarg == "secondary" {
+        Vec::new()
+    } else {
+        tokenize_mentions(text, (sp.row as u32, sp.column as u32))
+    };
+    Some(StringKwarg {
+        kwarg: kwarg.to_string(),
+        text: text.to_string(),
+        content_range: Range {
+            start_line: sp.row as u32,
+            start_col: sp.column as u32,
+            end_line: ep.row as u32,
+            end_col: ep.column as u32,
+        },
+        mentions,
+    })
+}
+
+/// Identifier chains of a string-evaluated expression, `origin` being the (line, byte column)
+/// of `text`'s first byte. Never evaluates and never fails: quoted substrings and numbers are
+/// skipped, operators, brackets and commas separate chains, and only a chain's first two
+/// segments are kept (`Post.created_at.desc()` → `Post.created_at`). A chain that follows a
+/// `.` (`func().attr`) has no head and is skipped. Which heads are models is decided later.
+fn tokenize_mentions(text: &str, origin: (u32, u32)) -> Vec<Mention> {
+    let b = text.as_bytes();
+    let newlines: Vec<usize> = b
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == b'\n')
+        .map(|(i, _)| i)
+        .collect();
+    let pos = |i: usize| -> (u32, u32) {
+        let line = newlines.partition_point(|&n| n < i);
+        if line == 0 {
+            (origin.0, origin.1 + i as u32)
+        } else {
+            (origin.0 + line as u32, (i - newlines[line - 1] - 1) as u32)
+        }
+    };
+    let range = |s: usize, e: usize| -> Range {
+        let (start_line, start_col) = pos(s);
+        let (end_line, end_col) = pos(e);
+        Range {
+            start_line,
+            start_col,
+            end_line,
+            end_col,
+        }
+    };
+    let is_start = |c: u8| c.is_ascii_alphabetic() || c == b'_';
+    let is_cont = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            i += 1;
+            while i < b.len() && b[i] != c {
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() {
+            while i < b.len() && (is_cont(b[i]) || b[i] == b'.') {
+                i += 1;
+            }
+            continue;
+        }
+        if !is_start(c) {
+            i += 1;
+            continue;
+        }
+        let head = i;
+        let after_dot = head > 0 && b[head - 1] == b'.';
+        while i < b.len() && is_cont(b[i]) {
+            i += 1;
+        }
+        let head_end = i;
+        let mut attr: Option<(usize, usize)> = None;
+        while i + 1 < b.len() && b[i] == b'.' && is_start(b[i + 1]) {
+            let s = i + 1;
+            i = s;
+            while i < b.len() && is_cont(b[i]) {
+                i += 1;
+            }
+            if attr.is_none() {
+                attr = Some((s, i));
+            }
+        }
+        if after_dot {
+            continue;
+        }
+        out.push(Mention {
+            model: text[head..head_end].to_string(),
+            model_range: range(head, head_end),
+            attr: attr.map(|(s, e)| text[s..e].to_string()),
+            attr_range: attr.map(|(s, e)| range(s, e)),
+        });
+    }
+    out
 }
 
 /// Parse `Model.column` refs from a string-form `foreign_keys` value like `"[CreditCheck.id]"`.
@@ -1740,24 +2124,25 @@ enum CallKind {
     Relationship,
 }
 
-/// Classifies a callee by what it is bound to. An unresolved bare `mapped_column` /
-/// `relationship` is accepted as written; an unresolved bare `Column` only when `lenient`
-/// (the attribute is already known to be a column by its `Mapped[...]` annotation).
+/// Classifies a callee by what it is bound to: any `sqlalchemy…` path counts by its last
+/// segment, since SQLAlchemy re-exports these from several modules (`sqlalchemy.orm`,
+/// `sqlalchemy.schema`, `sqlalchemy.testing.schema`, ...). An unresolved bare
+/// `mapped_column` / `relationship` is accepted as written; an unresolved bare `Column` only
+/// when `lenient` (the attribute is already known to be a column by its `Mapped[...]`
+/// annotation).
 fn call_kind(func: &str, sym: &SymbolTable, lenient: bool) -> Option<CallKind> {
     match sym.resolve(func).as_deref() {
-        Some("sqlalchemy.orm.mapped_column" | "sqlalchemy.mapped_column") => {
-            Some(CallKind::MappedColumn)
+        Some(path) if path.starts_with("sqlalchemy") => {
+            match path.rsplit('.').next().unwrap_or(path) {
+                "mapped_column" => Some(CallKind::MappedColumn),
+                "Column" => Some(CallKind::Column),
+                "column_property" => Some(CallKind::ColumnProperty),
+                "relationship" | "relation" => Some(CallKind::Relationship),
+                _ => None,
+            }
         }
-        Some("sqlalchemy.Column" | "sqlalchemy.schema.Column" | "sqlalchemy.sql.schema.Column") => {
-            Some(CallKind::Column)
-        }
-        Some("sqlalchemy.orm.column_property" | "sqlalchemy.column_property") => {
-            Some(CallKind::ColumnProperty)
-        }
-        Some(
-            "sqlalchemy.orm.relationship" | "sqlalchemy.orm.relation" | "sqlalchemy.relationship",
-        ) => Some(CallKind::Relationship),
         Some(_) => None,
+        None if sym.local_defs.contains(func) => None,
         None => match func {
             "mapped_column" => Some(CallKind::MappedColumn),
             "relationship" => Some(CallKind::Relationship),
@@ -1829,12 +2214,16 @@ fn build_column(
     if !annotated && !column_call {
         return None;
     }
-    let mapped_type = match ann_text {
+    // The `Annotated[...]` alias the annotation names, through `Optional[...]` / `| None`
+    let alias_key = ann_text.map(|t| annotation_type_key(mapped_inner.unwrap_or(t), sym));
+    let alias = alias_key.and_then(|k| sym.aliases.get(k));
+    let mut mapped_type = match ann_text {
         Some(t) => parse_mapped_type(t, sym),
         None => MappedType::Unknown("Column".to_string()),
     };
-    // The text an `Annotated[...]` alias would be registered under
-    let alias_key = ann_text.map(|t| mapped_inner.unwrap_or(t).trim());
+    if let Some(a) = alias.filter(|a| !matches!(a.mapped_type, MappedType::Unknown(_))) {
+        mapped_type = with_alias_type(mapped_type, &a.mapped_type);
+    }
 
     let mut parsed = match (call, kind) {
         (Some(c), Some(CallKind::MappedColumn | CallKind::Column)) => {
@@ -1844,8 +2233,11 @@ fn build_column(
                 .unwrap_or_default();
             // SQLAlchemy merges `Mapped[Alias] = mapped_column(...)` with the alias's own
             // `mapped_column(...)`; the RHS wins where it sets a value.
-            if let Some(alias_args) = alias_key.and_then(|k| sym.annotated_column_args.get(k)) {
-                p.args = p.args.over(alias_args);
+            if let Some(a) = alias {
+                p.args = p.args.over(&a.args);
+                if p.foreign_key.is_none() {
+                    p.foreign_key = a.foreign_key.clone();
+                }
             }
             p
         }
@@ -1857,16 +2249,12 @@ fn build_column(
             match annotation.and_then(|a| find_mapped_column_call_in_subtree(a, source, sym)) {
                 Some(mc_args) => parse_column_call(&mc_args, source, sym),
                 None => {
-                    let inner = alias_key.unwrap_or("");
-                    let mut args = sym
-                        .annotated_column_args
-                        .get(inner)
-                        .cloned()
-                        .unwrap_or_default();
-                    args.unresolved_alias = !sym.annotated_column_args.contains_key(inner)
-                        && is_imported_alias_candidate(inner, sym);
+                    let mut args = alias.map(|a| a.args.clone()).unwrap_or_default();
+                    args.unresolved_alias = alias.is_none()
+                        && is_imported_alias_candidate(alias_key.unwrap_or(""), sym);
                     ColumnCall {
                         args,
+                        foreign_key: alias.and_then(|a| a.foreign_key.clone()),
                         ..ColumnCall::default()
                     }
                 }
@@ -1925,7 +2313,7 @@ fn resolve_nullable(args: &mut ColumnArgs, annotation_optional: Option<bool>) {
 fn annotation_type_key<'a>(annotation: &'a str, sym: &SymbolTable) -> &'a str {
     let mut s = annotation.trim();
     loop {
-        if let Some(inner) = strip_generic_wrapper(s, &["Optional", "Opt"]) {
+        if let Some(inner) = strip_generic_wrapper(s, &["Optional"], sym) {
             s = inner.trim();
             continue;
         }
@@ -1940,14 +2328,37 @@ fn annotation_type_key<'a>(annotation: &'a str, sym: &SymbolTable) -> &'a str {
                 continue;
             }
         }
+        if let Some(inner) = strip_generic_wrapper(s, &["Union"], sym) {
+            let parts = split_top_level(inner, ',');
+            if parts.len() == 2 && parts.iter().any(|p| p.trim() == "None") {
+                if let Some(&other) = parts.iter().find(|p| p.trim() != "None") {
+                    s = other.trim();
+                    continue;
+                }
+            }
+        }
         break;
     }
     strip_quotes(s)
 }
 
+/// Replaces the unresolved alias name in an annotation's type (`Unknown("IntPk")`, possibly
+/// under `Optional`) with the alias's own base type.
+fn with_alias_type(annotated: MappedType, alias: &MappedType) -> MappedType {
+    match annotated {
+        MappedType::Unknown(_) => alias.clone(),
+        MappedType::Optional(inner) => match with_alias_type(*inner, alias) {
+            optional @ MappedType::Optional(_) => optional,
+            other => MappedType::Optional(Box::new(other)),
+        },
+        other => other,
+    }
+}
+
 /// Stdlib modules whose imported names are plain column types, never `Annotated` aliases.
 const STDLIB_TYPE_MODULES: &[&str] = &[
     "typing",
+    "typing_extensions",
     "datetime",
     "decimal",
     "uuid",
@@ -2023,7 +2434,7 @@ fn parse_column_call(args: &Node, source: &[u8], sym: &SymbolTable) -> ColumnCal
                     .child_by_field_name("function")
                     .map(|n| node_text(n, source))
                     .unwrap_or("");
-                if sym.is_foreign_key(func_name) || func_name == "ForeignKey" {
+                if sym.is_sa_or_unbound(func_name, "ForeignKey") {
                     if let Some(fkr) = parse_foreign_key(&arg, source) {
                         cc.foreign_key = Some(fkr);
                     }
@@ -2141,7 +2552,6 @@ fn parse_foreign_key(fk_call: &Node, source: &[u8]) -> Option<ForeignKeyRef> {
 
 // ── Type annotation parsing ───────────────────────────────────────────────────
 
-/// Parse a `Mapped[...]` annotation text into a `MappedType`.
 pub fn parse_mapped_type(annotation: &str, sym: &SymbolTable) -> MappedType {
     match mapped_family(annotation, sym) {
         // `WriteOnlyMapped[...]` / `DynamicMapped[...]` are collections of their element
@@ -2152,16 +2562,33 @@ pub fn parse_mapped_type(annotation: &str, sym: &SymbolTable) -> MappedType {
 }
 
 /// `Mapped[X]` / `WriteOnlyMapped[X]` / `DynamicMapped[X]` (also qualified or aliased) →
-/// (is_collection, `X`). A missing closing bracket (mid-keystroke) is tolerated.
+/// (is_collection, `X`), decided by what the head is bound to. An unbound head (star import,
+/// no import in this file) is read by its spelling. A missing closing bracket (mid-keystroke)
+/// is tolerated.
 fn mapped_family<'a>(annotation: &'a str, sym: &SymbolTable) -> Option<(bool, &'a str)> {
     let s = annotation.trim();
     let open = s.find('[')?;
     let head = s[..open].trim();
-    let last = head.rsplit('.').next().unwrap_or(head);
-    let collection = matches!(last, "WriteOnlyMapped" | "DynamicMapped");
-    if !(collection || last == "Mapped" || sym.is_mapped(head)) {
-        return None;
-    }
+    let collection = match sym.resolve(head) {
+        Some(canonical) => match &*canonical {
+            "sqlalchemy.orm.Mapped" | "sqlalchemy.Mapped" | "sqlalchemy.orm.base.Mapped" => false,
+            "sqlalchemy.orm.WriteOnlyMapped"
+            | "sqlalchemy.orm.DynamicMapped"
+            | "sqlalchemy.orm.writeonly.WriteOnlyMapped"
+            | "sqlalchemy.orm.dynamic.DynamicMapped" => true,
+            _ => return None,
+        },
+        None => {
+            if !sym.is_unbound(head) {
+                return None;
+            }
+            match head.rsplit('.').next().unwrap_or(head) {
+                "Mapped" => false,
+                "WriteOnlyMapped" | "DynamicMapped" => true,
+                _ => return None,
+            }
+        }
+    };
     let rest = &s[open + 1..];
     Some((collection, rest.strip_suffix(']').unwrap_or(rest)))
 }
@@ -2169,13 +2596,13 @@ fn mapped_family<'a>(annotation: &'a str, sym: &SymbolTable) -> Option<(bool, &'
 pub fn parse_inner_type(type_str: &str, sym: &SymbolTable) -> MappedType {
     let s = type_str.trim();
 
-    if let Some(inner) = strip_generic_wrapper(s, &["Optional", "Opt"]) {
+    if let Some(inner) = strip_generic_wrapper(s, &["Optional"], sym) {
         return MappedType::Optional(Box::new(parse_inner_type(inner, sym)));
     }
-    if let Some(inner) = split_optional(s) {
+    if let Some(inner) = split_optional(s, sym) {
         return MappedType::Optional(Box::new(parse_inner_type(&inner, sym)));
     }
-    if let Some(inner) = strip_generic_wrapper(s, &["List", "list"]) {
+    if let Some(inner) = strip_generic_wrapper(s, &["List", "list"], sym) {
         let model = strip_quotes(inner.trim());
         return MappedType::List(model.to_string());
     }
@@ -2198,35 +2625,49 @@ pub fn parse_inner_type(type_str: &str, sym: &SymbolTable) -> MappedType {
         "datetime" | "datetime.datetime" => MappedType::DateTime,
         _ => {
             if let Some((type_name, args_text)) = split_call(s) {
-                let type_args: Vec<String> = split_top_level(args_text, ',')
-                    .into_iter()
-                    .map(str::trim)
-                    .filter(|a| !a.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                MappedType::SqlType {
-                    name: type_name.to_string(),
-                    args: type_args,
+                match sa_callable_name(type_name, sym) {
+                    Some(name) => MappedType::SqlType {
+                        name,
+                        args: split_top_level(args_text, ',')
+                            .into_iter()
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                    },
+                    None => MappedType::Unknown(s.to_string()),
                 }
-            } else if SA_TYPE_NAMES.contains(&s) {
-                MappedType::SqlType {
-                    name: s.to_string(),
-                    args: vec![],
-                }
-            } else if let Some(canonical) = sym.resolve(s) {
-                let base = canonical.rsplit('.').next().unwrap_or(s);
-                if SA_TYPE_NAMES.contains(&base) {
-                    MappedType::SqlType {
-                        name: base.to_string(),
-                        args: vec![],
-                    }
-                } else {
-                    MappedType::Unknown(s.to_string())
-                }
+            } else if let Some(name) = sa_type_name(s, sym) {
+                MappedType::SqlType { name, args: vec![] }
             } else {
                 MappedType::Unknown(s.to_string())
             }
         }
+    }
+}
+
+/// A SQLAlchemy column type class (`String`, `sa.Integer`) by binding. A name bound to
+/// anything else (`from mypkg import Thing as String`, `uuid.UUID`) is not one; an unbound
+/// bare name is read by its spelling.
+fn sa_type_name(name: &str, sym: &SymbolTable) -> Option<String> {
+    match sym.resolve(name) {
+        Some(canonical) => {
+            let base = canonical.rsplit('.').next()?;
+            (canonical.starts_with("sqlalchemy") && SA_TYPE_NAMES.contains(&base))
+                .then(|| base.to_string())
+        }
+        None => (sym.is_unbound(name) && SA_TYPE_NAMES.contains(&name)).then(|| name.to_string()),
+    }
+}
+
+/// The type name of a `Name(args)` annotation: the class name when bound to SQLAlchemy, the
+/// written name when unbound, `None` when bound elsewhere.
+fn sa_callable_name(name: &str, sym: &SymbolTable) -> Option<String> {
+    match sym.resolve(name) {
+        Some(canonical) => canonical
+            .starts_with("sqlalchemy")
+            .then(|| canonical.rsplit('.').next().unwrap_or(name).to_string()),
+        None => sym.is_unbound(name).then(|| name.to_string()),
     }
 }
 
@@ -2250,11 +2691,30 @@ const SA_TYPE_NAMES: &[&str] = &[
 ];
 
 /// `Name[inner]` → `inner` when `Name` (or a qualified `typing.Name`) is one of `names`.
-fn strip_generic_wrapper<'a>(s: &'a str, names: &[&str]) -> Option<&'a str> {
+/// Modules whose generic names (`Optional`, `List`, `Sequence`, `list`, ...) annotations use.
+const TYPING_MODULES: &[&str] = &[
+    "typing",
+    "typing_extensions",
+    "collections",
+    "collections.abc",
+    "builtins",
+];
+
+/// True when `head` names one of `names`: bound to a typing/collections module, or — when it
+/// has no binding in this file — spelled so (`list`, `typing.List` without an import).
+fn generic_name_matches(head: &str, names: &[&str], sym: &SymbolTable) -> bool {
+    match sym.resolve(head) {
+        Some(canonical) => canonical.rsplit_once('.').is_some_and(|(module, last)| {
+            TYPING_MODULES.contains(&module) && names.contains(&last)
+        }),
+        None => sym.is_unbound(head) && names.contains(&head.rsplit('.').next().unwrap_or(head)),
+    }
+}
+
+/// `Name[inner]` → `inner` when `Name` (bare, aliased or qualified) is one of `names`.
+fn strip_generic_wrapper<'a>(s: &'a str, names: &[&str], sym: &SymbolTable) -> Option<&'a str> {
     let open = s.find('[')?;
-    let head = s[..open].trim();
-    let head = head.rsplit('.').next().unwrap_or(head);
-    if !names.contains(&head) {
+    if !generic_name_matches(s[..open].trim(), names, sym) {
         return None;
     }
     // `List[A] | List[B]` is a union, not one list: the brackets must close at the end
@@ -2337,8 +2797,8 @@ fn split_call(s: &str) -> Option<(&str, &str)> {
 }
 
 /// The non-`None` part of a top-level `X | None`, `None | X`, `X|None` or `Union[X, None]`.
-fn split_optional(s: &str) -> Option<Cow<'_, str>> {
-    let parts = match strip_generic_wrapper(s, &["Union"]) {
+fn split_optional<'a>(s: &'a str, sym: &SymbolTable) -> Option<Cow<'a, str>> {
+    let parts = match strip_generic_wrapper(s, &["Union"], sym) {
         Some(inner) => split_top_level(inner, ','),
         None => split_top_level(s, '|'),
     };
@@ -2813,12 +3273,16 @@ class Order(Base):
     fn pk_from_imported_annotated_alias() {
         // UUIDPk defined in another file (common/columns.py) and imported here.
         // Simulates: from app.common.db.columns import UUIDPk
-        let global: DashMap<String, ColumnArgs> = DashMap::new();
+        let global: DashMap<String, AliasDef> = DashMap::new();
         global.insert(
             "UUIDPk".to_string(),
-            ColumnArgs {
-                primary_key: true,
-                ..ColumnArgs::default()
+            AliasDef {
+                args: ColumnArgs {
+                    primary_key: true,
+                    ..ColumnArgs::default()
+                },
+                foreign_key: None,
+                mapped_type: MappedType::Unknown("uuid.UUID".to_string()),
             },
         );
 
@@ -3504,5 +3968,582 @@ class T(Base):
         );
         assert!(m.columns.contains_key("n"));
         assert!(!m.columns.contains_key("junk"));
+    }
+
+    // ── Binding-based extraction, relationship annotations, aliases ───────────
+
+    fn rel_of<'m>(m: &'m Model, name: &str) -> &'m Relationship {
+        m.relationships
+            .get(name)
+            .unwrap_or_else(|| panic!("relationship {name}"))
+    }
+
+    #[test]
+    fn relationship_annotation_shapes() {
+        // ReviewParsing/rel_annotations + ReviewDiagnostics/t4
+        let models = models_of(
+            r#"
+import typing
+from typing import Union, List, Sequence, Collection
+from sqlalchemy.orm import WriteOnlyMapped, DynamicMapped
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user: Mapped["User"] = relationship(back_populates="posts")
+    a_user: Mapped[Union["User", None]] = relationship()
+    b_user: Mapped[User|None] = relationship()
+    c_user: Mapped[None | User] = relationship()
+    d_user: Mapped[Optional["User"]] = relationship()
+    e_user: Mapped["User" | None] = relationship()
+    kids: Mapped[set["Post"]] = relationship()
+    kids2: Mapped[typing.List["Post"]] = relationship()
+    kids3: WriteOnlyMapped["Post"] = relationship()
+    kids4: DynamicMapped["Post"] = relationship()
+    seq: Mapped[Sequence["Post"]] = relationship()
+    coll: Mapped[Collection["Post"]] = relationship()
+    fz: Mapped[frozenset["Post"]] = relationship()
+    opt_list: Mapped[Optional[List["Post"]]] = relationship()
+"#,
+        );
+        let post = &models[0];
+        for name in ["user", "a_user", "b_user", "c_user", "d_user", "e_user"] {
+            let r = rel_of(post, name);
+            assert_eq!(r.target_model, "User", "{name}");
+            assert_eq!(r.annotation_target.as_deref(), Some("User"), "{name}");
+            assert!(!r.is_list, "{name} is a scalar");
+        }
+        for name in [
+            "kids", "kids2", "kids3", "kids4", "seq", "coll", "fz", "opt_list",
+        ] {
+            let r = rel_of(post, name);
+            assert_eq!(r.target_model, "Post", "{name}: never annotation text");
+            assert!(r.is_list, "{name} is a collection");
+        }
+    }
+
+    #[test]
+    fn unparseable_annotation_is_never_a_target() {
+        let m = one_model(
+            r#"
+class T(Base):
+    __tablename__ = "t"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    a: Mapped[Weird["Post"]] = relationship()
+    b: Mapped[int] = relationship("Post")
+"#,
+        );
+        assert_eq!(rel_of(&m, "a").target_model, "");
+        assert!(!rel_of(&m, "a").is_list);
+        assert_eq!(rel_of(&m, "b").target_model, "Post");
+        assert_eq!(rel_of(&m, "b").annotation_target, None);
+    }
+
+    #[test]
+    fn unannotated_relationship_is_a_counterpart() {
+        // ReviewDiagnostics/t4: the legacy side must be present for W403
+        let models = models_of(
+            r#"
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True)
+    posts = relationship("Post", back_populates="author")
+"#,
+        );
+        let rel = rel_of(&models[0], "posts");
+        assert_eq!(rel.target_model, "Post");
+        assert_eq!(rel.back_populates.as_deref(), Some("author"));
+    }
+
+    #[test]
+    fn relationship_targets_resolve_imports_dots_and_lambdas() {
+        // ReviewParsing/crossfile
+        let models = models_of(
+            r#"
+from pkg.users import User as SomeUser
+import typing
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author: Mapped[SomeUser] = relationship(SomeUser)
+    editor: Mapped["pkg.users.User"] = relationship("pkg.users.User")
+    reviewer: Mapped[SomeUser] = relationship()
+    lam: Mapped["User"] = relationship(lambda: SomeUser)
+    lam2 = relationship(lambda: "User")
+    dotted = relationship(pkg.users.User)
+    quoted: Mapped["SomeUser"] = relationship()
+    many: Mapped[list[SomeUser]] = relationship()
+"#,
+        );
+        let post = &models[0];
+        for name in [
+            "author", "editor", "reviewer", "lam", "lam2", "dotted", "quoted", "many",
+        ] {
+            assert_eq!(rel_of(post, name).target_model, "User", "{name}");
+        }
+        assert_eq!(
+            rel_of(post, "author").explicit_target.as_deref(),
+            Some("User")
+        );
+        assert_eq!(
+            rel_of(post, "reviewer").annotation_target.as_deref(),
+            Some("User")
+        );
+        assert!(rel_of(post, "many").is_list);
+        // a string target names a registry class, not a Python binding
+        let m = one_model(
+            r#"
+from pkg.users import User as SomeUser
+class P(Base):
+    __tablename__ = "p"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    u = relationship("SomeUser")
+"#,
+        );
+        assert_eq!(rel_of(&m, "u").target_model, "SomeUser");
+    }
+
+    const ALIAS_HDR: &str = r#"
+from typing import Annotated, Optional
+from sqlalchemy import ForeignKey
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+class Base(DeclarativeBase):
+    pass
+"#;
+
+    fn extract_with(src: &str, aliases: &DashMap<String, AliasDef>) -> Vec<Model> {
+        let tree = parse(src);
+        extract_classes(src, &tree, aliases).0
+    }
+
+    #[test]
+    fn alias_foreign_key_and_wrapped_lookups() {
+        // ReviewParsing/alias_fk, alias_fk2
+        let src = format!(
+            r#"{ALIAS_HDR}
+LocalFk = Annotated[int, mapped_column(ForeignKey("users.id"))]
+LocalPk = Annotated[int, mapped_column(primary_key=True)]
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[LocalPk]
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[LocalPk | None]
+    owner_ref: Mapped[LocalFk]
+    opt_ref: Mapped[Optional[LocalFk]]
+    inline: Mapped[Annotated[int, mapped_column(ForeignKey("users.id"))]]
+    merged: Mapped[LocalFk] = mapped_column(nullable=True)
+    pk2: Mapped[Optional[LocalPk]]
+"#
+        );
+        let models = extract_with(&src, &DashMap::new());
+        let post = &models[1];
+        for name in ["owner_ref", "opt_ref", "inline", "merged"] {
+            let fk = post.columns[name]
+                .foreign_key
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} fk"));
+            assert_eq!(
+                (fk.table.as_str(), fk.column.as_str()),
+                ("users", "id"),
+                "{name}"
+            );
+        }
+        assert!(post.columns["id"].args.primary_key, "LocalPk | None");
+        assert!(post.columns["pk2"].args.primary_key, "Optional[LocalPk]");
+        assert!(matches!(
+            post.columns["owner_ref"].mapped_type,
+            MappedType::Int
+        ));
+        assert!(
+            matches!(&post.columns["pk2"].mapped_type, MappedType::Optional(i) if matches!(**i, MappedType::Int))
+        );
+        assert!(!models[0].columns["id"].args.unresolved_alias);
+    }
+
+    #[test]
+    fn imported_alias_resolves_under_its_original_name_with_fk() {
+        // alias defined in another file, imported `as`
+        let types_src = r#"
+from typing import Annotated
+from sqlalchemy import ForeignKey
+from sqlalchemy.orm import mapped_column
+IntPk = Annotated[int, mapped_column(primary_key=True)]
+AuthorFk = Annotated[int, mapped_column(ForeignKey("users.id"))]
+"#;
+        let global: DashMap<String, AliasDef> = DashMap::new();
+        for (k, v) in extract_annotated_aliases(types_src, &parse(types_src)) {
+            global.insert(k, v);
+        }
+        assert!(
+            global
+                .get("AuthorFk")
+                .is_some_and(|d| d.foreign_key.is_some())
+        );
+        let src = format!(
+            r#"{ALIAS_HDR}
+from pkg.types import IntPk as Pk, AuthorFk
+class Comment(Base):
+    __tablename__ = "comments"
+    id: Mapped[Pk]
+    id2: Mapped[Optional[Pk]]
+    writer_id: Mapped[AuthorFk]
+    cls: Mapped[Annotated[Pk, "doc"]]
+"#
+        );
+        let models = extract_with(&src, &global);
+        let c = &models[0];
+        assert!(c.columns["id"].args.primary_key);
+        assert!(c.columns["id2"].args.primary_key);
+        assert!(!c.columns["id"].args.unresolved_alias);
+        assert_eq!(
+            c.columns["writer_id"]
+                .foreign_key
+                .as_ref()
+                .map(|f| f.table.as_str()),
+            Some("users")
+        );
+        assert!(
+            c.columns["cls"].args.primary_key,
+            "Annotated[Alias, ..] inherits"
+        );
+    }
+
+    #[test]
+    fn local_alias_overrides_global_and_builds_on_imported() {
+        let types_src = "from typing import Annotated\nfrom sqlalchemy import ForeignKey\nfrom sqlalchemy.orm import mapped_column\nUserFk = Annotated[int, mapped_column(ForeignKey(\"users.id\"))]\n";
+        let global: DashMap<String, AliasDef> = DashMap::new();
+        for (k, v) in extract_annotated_aliases(types_src, &parse(types_src)) {
+            global.insert(k, v);
+        }
+        let src = format!(
+            r#"{ALIAS_HDR}
+from pkg.types import UserFk
+NullableFk = Annotated[UserFk, mapped_column(nullable=True)]
+class C(Base):
+    __tablename__ = "c"
+    u: Mapped[NullableFk]
+"#
+        );
+        let c = &extract_with(&src, &global)[0];
+        assert!(
+            c.columns["u"].foreign_key.is_some(),
+            "FK inherited from the imported alias"
+        );
+        assert!(c.columns["u"].args.explicit_nullable_true);
+    }
+
+    #[test]
+    fn nullable_layers_do_not_mix_explicit_flags() {
+        // 9vk.4: `nullable=True` over an alias's `nullable=False`
+        let src = format!(
+            r#"{ALIAS_HDR}
+NotNull = Annotated[int, mapped_column(nullable=False)]
+class C(Base):
+    __tablename__ = "c"
+    a: Mapped[NotNull] = mapped_column(nullable=True)
+    b: Mapped[NotNull]
+    c: Mapped[NotNull] = mapped_column()
+"#
+        );
+        let c = &extract_with(&src, &DashMap::new())[0];
+        let a = &c.columns["a"].args;
+        assert!(a.explicit_nullable_true && !a.explicit_nullable_false && a.nullable);
+        for n in ["b", "c"] {
+            let a = &c.columns[n].args;
+            assert!(
+                a.explicit_nullable_false && !a.explicit_nullable_true && !a.nullable,
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn typing_extensions_annotated_is_recognized() {
+        // ReviewParsing/typing_ext, typing_ext2
+        let src = r#"
+from typing_extensions import Annotated
+import typing_extensions as te
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+class Base(DeclarativeBase):
+    pass
+IntPk = Annotated[int, mapped_column(primary_key=True)]
+Pk2 = te.Annotated[int, mapped_column(primary_key=True)]
+class A(Base):
+    __tablename__ = "a"
+    id: Mapped[IntPk]
+class B(Base):
+    __tablename__ = "b"
+    id: Mapped[Annotated[int, mapped_column(primary_key=True)]]
+class C(Base):
+    __tablename__ = "c"
+    id: Mapped[Pk2]
+"#;
+        let models = extract_with(src, &DashMap::new());
+        for m in &models {
+            assert!(m.columns["id"].args.primary_key, "{}", m.name);
+            assert!(
+                matches!(m.columns["id"].mapped_type, MappedType::Int),
+                "{}",
+                m.name
+            );
+        }
+    }
+
+    #[test]
+    fn names_are_classified_by_binding_not_spelling() {
+        let src = r#"
+import uuid
+from uuid import UUID
+from mypkg import Thing as String, mapped_column as mc2, ForeignKey as FK
+from typing import Optional as O
+from sqlalchemy import Integer, ForeignKey
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+class Base(DeclarativeBase):
+    pass
+class T(Base):
+    __tablename__ = "t"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    a: Mapped[String]
+    b: Mapped[uuid.UUID]
+    c: Mapped[UUID]
+    d: Mapped[O[int]]
+    e: Mapped[int] = mapped_column(FK("x.id"))
+    f: Mapped[int] = mapped_column(ForeignKey("x.id"))
+"#;
+        let t = &extract_with(src, &DashMap::new())[0];
+        for n in ["a", "b", "c"] {
+            assert!(
+                matches!(t.columns[n].mapped_type, MappedType::Unknown(_)),
+                "{n}: {:?}",
+                t.columns[n].mapped_type
+            );
+        }
+        assert!(
+            matches!(&t.columns["d"].mapped_type, MappedType::Optional(i) if matches!(**i, MappedType::Int))
+        );
+        assert!(t.columns["d"].args.nullable);
+        assert!(t.columns["e"].foreign_key.is_none(), "FK bound to mypkg");
+        assert!(t.columns["f"].foreign_key.is_some());
+
+        // unbound names (no import, e.g. a star import) keep their spelling; a local class shadows
+        let src = r#"
+from sqlalchemy.orm import *
+from other import *
+class Base(DeclarativeBase):
+    pass
+class String: pass
+class T(Base):
+    __tablename__ = "t"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    a: Mapped[Text]
+    b: Mapped[String]
+    c = relationship("X")
+"#;
+        let t = &extract_with(src, &DashMap::new())[0];
+        assert!(
+            matches!(&t.columns["a"].mapped_type, MappedType::SqlType { name, .. } if name == "Text")
+        );
+        assert!(matches!(t.columns["b"].mapped_type, MappedType::Unknown(_)));
+        assert!(t.relationships.contains_key("c"));
+    }
+
+    #[test]
+    fn mapped_column_spelling_is_ignored_when_bound_elsewhere() {
+        let src = r#"
+from mylib import mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped
+class Base(DeclarativeBase):
+    pass
+class T(Base):
+    __tablename__ = "t"
+    a: int = mapped_column()
+    b = relationship("X")
+"#;
+        let t = &extract_with(src, &DashMap::new())[0];
+        assert!(t.columns.is_empty() && t.relationships.is_empty());
+    }
+
+    #[test]
+    fn sqlalchemy_reexports_from_any_submodule_are_recognised() {
+        // octo imports `mapped_column` from `sqlalchemy.testing.schema`; the alias PK must
+        // still apply through the RHS call.
+        let src = r#"
+import typing
+import sqlalchemy as sa
+from sqlalchemy.orm import DeclarativeBase, Mapped
+from sqlalchemy.testing.schema import mapped_column
+BigIntPk = typing.Annotated[int, mapped_column(sa.BigInteger, primary_key=True)]
+class Base(DeclarativeBase):
+    pass
+class T(Base):
+    __tablename__ = "t"
+    id: Mapped[BigIntPk] = mapped_column()
+"#;
+        let t = &extract_with(src, &DashMap::new())[0];
+        assert!(t.columns["id"].args.primary_key);
+    }
+
+    #[test]
+    fn imports_in_else_try_except_finally_blocks_are_bound() {
+        let src = r#"
+try:
+    from sqlalchemy.orm import mapped_column as a
+except ImportError:
+    from sqlalchemy.orm import relationship as b
+else:
+    from sqlalchemy.orm import Mapped as c
+finally:
+    import sqlalchemy as d
+if True:
+    pass
+else:
+    from sqlalchemy import Integer as e
+with open("x"):
+    from sqlalchemy import String as f
+"#;
+        let tree = parse(src);
+        let st = build_symbol_table(tree.root_node(), src.as_bytes());
+        for (local, canonical) in [
+            ("a", "sqlalchemy.orm.mapped_column"),
+            ("b", "sqlalchemy.orm.relationship"),
+            ("c", "sqlalchemy.orm.Mapped"),
+            ("d.String", "sqlalchemy.String"),
+            ("e", "sqlalchemy.Integer"),
+            ("f", "sqlalchemy.String"),
+        ] {
+            assert_eq!(st.resolve(local).as_deref(), Some(canonical), "{local}");
+        }
+    }
+
+    #[test]
+    fn declarative_base_paths_are_real_sqlalchemy_modules() {
+        for (src, expected) in [
+            ("from sqlalchemy.orm import DeclarativeBase as B\n", true),
+            (
+                "from sqlalchemy.orm.decl_api import DeclarativeBase as B\n",
+                true,
+            ),
+            (
+                "from sqlalchemy.orm import DeclarativeBaseNoMeta as B\n",
+                true,
+            ),
+            (
+                "from sqlalchemy.orm.decl_api import DeclarativeBaseNoMeta as B\n",
+                true,
+            ),
+            (
+                "from sqlalchemy.ext.declarative import DeclarativeBase as B\n",
+                false,
+            ),
+        ] {
+            let tree = parse(src);
+            let st = build_symbol_table(tree.root_node(), src.as_bytes());
+            assert_eq!(st.is_sa_abstract_base("B"), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn mapped_type_list_displays_lowercase() {
+        assert_eq!(MappedType::List("Post".into()).to_string(), "list[Post]");
+    }
+
+    #[test]
+    fn many_subclasses_all_inherit_the_mixin_once_extracted() {
+        let mut body = String::from(
+            "class Mixin:\n    created: Mapped[int]\n    owner_id: Mapped[int] = mapped_column(ForeignKey(\"o.id\"))\n    rel = relationship(\"O\")\n    def __repr__(self): return ''\n",
+        );
+        for i in 0..50 {
+            body.push_str(&format!(
+                "class M{i}(Base, Mixin):\n    __tablename__ = \"m{i}\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+            ));
+        }
+        let (models, mixins) = extract_all(&body);
+        assert_eq!(models.len(), 50);
+        for m in &models {
+            assert!(
+                m.columns.contains_key("created") && m.columns.contains_key("owner_id"),
+                "{}",
+                m.name
+            );
+            assert!(m.relationships.contains_key("rel"), "{}", m.name);
+        }
+        assert!(mixins.iter().any(|x| x.name == "Mixin" && x.has_repr));
+    }
+
+    #[test]
+    fn string_kwargs_record_text_ranges_and_mentions() {
+        let body = r#"
+class A(Base):
+    __tablename__ = "a"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    b = relationship("B", primaryjoin="and_(A.id == B.a_id, B.kind == 'x.y')", order_by="B.created_at.desc()", secondary="a_b", foreign_keys=f"[{X}]", remote_side="B.id" "+", secondaryjoin=some_expr)
+    c = relationship("C", foreign_keys="[C.a_id]")
+"#;
+        let src = format!("{HDR}{body}");
+        let tree = parse(&src);
+        let models = extract_classes(&src, &tree, &DashMap::new()).0;
+        let b = rel_of(&models[0], "b");
+        let kinds: Vec<&str> = b.string_kwargs.iter().map(|k| k.kwarg.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["primaryjoin", "order_by", "secondary"],
+            "f-strings, concatenations, non-strings skipped"
+        );
+        let pj = &b.string_kwargs[0];
+        assert_eq!(pj.text, "and_(A.id == B.a_id, B.kind == 'x.y')");
+        let heads: Vec<(&str, Option<&str>)> = pj
+            .mentions
+            .iter()
+            .map(|m| (m.model.as_str(), m.attr.as_deref()))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                ("and_", None),
+                ("A", Some("id")),
+                ("B", Some("a_id")),
+                ("B", Some("kind"))
+            ],
+            "quoted text is skipped"
+        );
+        // ranges point at the text in the source line
+        let line_no = src
+            .lines()
+            .position(|l| l.contains("primaryjoin="))
+            .expect("line");
+        let line = src.lines().nth(line_no).expect("line");
+        let a_id = pj.mentions[1].attr_range.expect("attr range");
+        assert_eq!(a_id.start_line as usize, line_no);
+        assert_eq!(&line[a_id.start_col as usize..a_id.end_col as usize], "id");
+        let a = pj.mentions[1].model_range;
+        assert_eq!(&line[a.start_col as usize..a.end_col as usize], "A");
+        let cr = pj.content_range;
+        assert_eq!(&line[cr.start_col as usize..cr.end_col as usize], pj.text);
+        let ob = &b.string_kwargs[1];
+        assert_eq!(ob.mentions.len(), 1);
+        assert_eq!(
+            (
+                ob.mentions[0].model.as_str(),
+                ob.mentions[0].attr.as_deref()
+            ),
+            ("B", Some("created_at"))
+        );
+        let sec = &b.string_kwargs[2];
+        assert_eq!(sec.text, "a_b");
+        assert!(sec.mentions.is_empty(), "secondary is a table name");
+        assert_eq!(rel_of(&models[0], "c").string_kwargs[0].mentions.len(), 1);
+    }
+
+    #[test]
+    fn string_kwarg_mentions_track_lines_in_triple_quoted_strings() {
+        let body = "\nclass A(Base):\n    __tablename__ = \"a\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    b = relationship(\"B\", primaryjoin=\"\"\"\n        A.id == B.a_id\"\"\")\n";
+        let src = format!("{HDR}{body}");
+        let tree = parse(&src);
+        let models = extract_classes(&src, &tree, &DashMap::new()).0;
+        let sk = &rel_of(&models[0], "b").string_kwargs[0];
+        let m = &sk.mentions[1];
+        let r = m.model_range;
+        let line = src.lines().nth(r.start_line as usize).expect("line");
+        assert_eq!(&line[r.start_col as usize..r.end_col as usize], "B");
     }
 }

@@ -22,7 +22,7 @@ This spec covers:
 - The two-pass pipeline — per-file extraction, then a debounced workspace relink.
 - File detection — indicator-gated scanning, with force-parse on open.
 - Pure-function feature dispatch and the no-stale-data guarantee.
-- The single-traversal diagnostics engine — one tree walk, a rule registry, span-ordered signals, suppression at flush.
+- Diagnostic rule modules — per-family rule functions (F01, F02, F13) run from pass 2, filtered by config and `# noqa`.
 - Protocol conduct — ordering, encoding, diagnostics, progress, refresh, file watching, and lazy code-action resolution.
 - Measurable performance budgets, tested against the `large-workspace` fixture.
 
@@ -92,6 +92,8 @@ The debounce window is a fixed ~300 ms — the conventional LSP debounce. A burs
 
 This is the guarantee that ties Pass 1 and Pass 2 together. Every edit, save, or watcher event re-extracts the file and atomically replaces its facts, then rebuilds the model, table, and revision indexes. A delete purges the file's facts and clears its diagnostics (REQ-ARCH-11).
 
+Memory follows from this rule: only files open in the editor keep a parse tree; every other file's facts are extracted in pass 1 and the tree is dropped (`WorkspaceState::tree_for` reparses the stored source on demand for the rare closed-file consumer). Per-URI pass-1 locks are removed when their file is purged or closed and no task holds the lock.
+
 Cross-file references re-resolve against the rebuilt index, never against cached results. A `ForeignKey("users.id")` in `Post` re-resolves to `User.id`; a `back_populates="posts"` on `Post.author` re-resolves to `User.posts`; a migration's `down_revision` re-resolves to its parent. So renaming or removing `User` never leaves a dangling target in hover, completion, or a diagnostic. An [E29](E29-e2e-testing.md) journey pins this: edit a model in file A, and a diagnostic in file B updates without reopening file B.
 
 ### 5.3 File detection
@@ -140,7 +142,7 @@ Two edges are easy to get wrong, so they are spelled out. A file whose findings 
 
 **REQ-ARCH-12 — The workspace scan never blocks `initialize`.**
 
-`initialize` returns immediately; the workspace scan and first index build run in the background after `initialized`. When the client advertises `window.workDoneProgress`, the server reports scan progress on a created token; otherwise it scans silently. Requests arriving mid-scan answer from whatever is indexed so far.
+`initialize` returns immediately; the workspace scan and first index build run in the background after `initialized`. When the client advertises `window.workDoneProgress`, the server creates a token (`window/workDoneProgress/create`) and reports the scan with `$/progress` `begin` (0 %), `report` (whole-percent steps with a `done/total files` message) and `end`; otherwise it scans silently. Requests arriving mid-scan answer from whatever is indexed so far.
 
 **REQ-ARCH-13 — Derived UI is refreshed after each relink.**
 
@@ -148,7 +150,7 @@ When a relink changes the index, any editor UI derived from it can be stale unti
 
 **REQ-ARCH-14 — The index follows the disk: file watching is mandatory.**
 
-Migrations and models are edited outside the editor — by `alembic revision`, by a teammate's commit, by a search-and-replace — so the index must track disk. The server registers `workspace/didChangeWatchedFiles` dynamically when the client supports it, and falls back to native watching (the `notify` crate) over the same glob set otherwise. The watched set: the Python source globs, the migration directory, and the config files (`pyproject.toml`, `sqlalchemy-lsp.toml`, `alembic.ini`). Config-file events only reload config and relink; they are never parsed as Python. A `.py` event is admitted by the same rules as the startup scan (inside a workspace folder, not under a hidden or cache directory, SQLAlchemy/Alembic indicators present) unless the file is open; a file that stops matching is dropped from the index. A deletion event removes the file — or, for a directory, every indexed file beneath it. `didClose` re-syncs the file from disk (or drops it when it no longer exists or lies outside every workspace folder) so unsaved text does not linger. Every workspace folder given to `initialize` is indexed, `workspace/didChangeWorkspaceFolders` adds and removes folders (removal purges the files beneath them), and workspace config is read from the first folder. The server advertises `save` in text-document sync (without text); a `didSave` whose text matches the stored source does no work.
+Migrations and models are edited outside the editor — by `alembic revision`, by a teammate's commit, by a search-and-replace — so the index must track disk. The server registers `workspace/didChangeWatchedFiles` dynamically when the client supports it, and otherwise falls back to native watching (the `notify` crate) over every workspace folder for the same set. The native watcher watches each folder's non-hidden top-level directories recursively (a `.venv` must not exhaust inotify watches) and picks up directories created later; events are debounced (200 ms bursts coalesce), existence at flush time decides *changed* vs *deleted* (so renames need no special case), and the result goes through the identical handler as `didChangeWatchedFiles`. The watched set: the Python source globs, the migration directory, and the config files (`pyproject.toml`, `sqlalchemy-lsp.toml`, `alembic.ini`). Config-file events only reload config and relink; they are never parsed as Python. A `.py` event is admitted by the same rules as the startup scan (inside a workspace folder, not under a hidden or cache directory, SQLAlchemy/Alembic indicators present) unless the file is open; a file that stops matching is dropped from the index. A deletion event removes the file — or, for a directory, every indexed file beneath it. `didClose` re-syncs the file from disk (or drops it when it no longer exists or lies outside every workspace folder) so unsaved text does not linger. Every workspace folder given to `initialize` is indexed, `workspace/didChangeWorkspaceFolders` adds and removes folders (removal purges the files beneath them), and workspace config is read from the first folder. The server advertises `save` in text-document sync (without text); a `didSave` whose text matches the stored source does no work.
 
 The handler keeps the index honest, with **open-buffer-overlay precedence** as the key rule:
 
@@ -167,19 +169,23 @@ The server advertises `codeActionProvider.resolveProvider = true`. A `textDocume
 
 The effect is that listing the fixes on a line is cheap, and we compute exactly one edit per accepted fix instead of one per offered fix. The fixes themselves — what each one rewrites — are owned by [F11](../features/F11-code-actions.md); the Diff preview that shows a fix before it is applied is described in [E16](E16-conventions.md).
 
-### 5.7 The diagnostics engine
+### 5.7 Diagnostic rule modules
 
-Features are pure functions (REQ-ARCH-07), but diagnostics are special: many rules need to look at the same file, and the naive shape — every rule walking the whole tree itself — re-traverses the source once per rule. With dozens of rules that work balloons fast. We borrow Biome's analyzer shape instead and walk the tree once, fanning each node out to the rules that asked for it.
+Features are pure functions (REQ-ARCH-07), but diagnostics are special: many rules need to see the same file, and each rule family is a plain module that scans what it needs from the parsed facts and the workspace index. There is no shared tree walk and no signal queue; each family returns its findings directly as a list of diagnostics.
 
-**REQ-ARCH-16 — The diagnostics engine walks the tree once and dispatches to a rule registry.**
+**REQ-ARCH-16 — Diagnostics are produced by rule-family modules, invoked per file from pass 2, then filtered by config.**
 
-A single traversal visits every node of a file's tree-sitter tree exactly once. At each node, the engine consults a **rule registry** keyed by node kind and dispatches the node to every rule registered for that kind — a query-matcher fan-out, not a per-rule re-walk. A rule that only cares about `call` nodes is never woken for anything else.
+The diagnostic rules live in three modules, each owning one family of codes:
 
-Rules don't return diagnostics directly; they emit **signals** into a queue. Each signal is a finding plus its source span. The queue is ordered by that span, so findings come out in source order no matter which rule or which node produced them. As the queue is flushed, suppression is applied: a signal covered by a `# noqa` comment is dropped at flush time, in one place, rather than each rule checking for its own suppression. The flushed, suppression-filtered signals become the file's published diagnostics.
+- `src/features/f01.rs` — F01 ORM correctness rules (`check_file`), per [F01](../features/F01-orm-correctness-diagnostics.md).
+- `src/features/f02.rs` and `src/features/f02_modern.rs` — F02 best-practice lints (`check_file`), per [F02](../features/F02-best-practice-lints.md).
+- `src/features/alembic_diag.rs` — F13 Alembic migration diagnostics (`compute_head_set`, `check_migration`).
 
-This is the engine behind both halves of the pipeline. Pass 1's per-file diagnostics and the relink's cross-file checks (REQ-ARCH-03, REQ-ARCH-04) both run through this one traversal, which is what keeps a relink inside the §8 performance budget — the alternative, N rules each re-walking the tree, would not fit. It composes cleanly with the two passes: the per-file rules run during Pass 1's single-file parse, and the cross-file rules run during Pass 2 against the rebuilt index.
+`pipeline::compute_pass2` drives them. For every file that defines models, it runs the F01 and F02 rules over the models and the rebuilt index; for every migration file, it runs the Alembic rules against the computed head set. The LSP server calls this on a blocking thread, and the `check` CLI (`src/cli/check.rs`) calls the same rule functions through `pipeline::build_workspace_index`, so both surfaces produce the same findings. Rules are read-only over `WorkspaceState`; the relink's cross-file checks (REQ-ARCH-03, REQ-ARCH-04) are these same calls run against the rebuilt index.
 
-The engine owns *how* rules run; it does not own the rules. Each rule's definition, its metadata, and its stable code live in the diagnostic catalogs ([F01](../features/F01-orm-correctness-diagnostics.md), [F02](../features/F02-best-practice-lints.md)) and the central code registry ([E15](E15-app-config.md)). The engine reads that registry to know which rules exist and which node kinds each one wants; the diagnostic model those signals conform to is owned by [E16](E16-conventions.md).
+After a file's rule output is collected, it is filtered in one place: `config::Config::diagnostics_for` selects the per-path settings, `filter_diagnostics` applies enable/disable and default-off codes, and `apply_noqa_with_config` drops findings covered by a `# noqa` comment. The filtered result is the file's published diagnostics.
+
+Each rule's definition, its metadata, and its stable code live in the diagnostic catalogs ([F01](../features/F01-orm-correctness-diagnostics.md), [F02](../features/F02-best-practice-lints.md)) and the central code registry ([E15](E15-app-config.md)); the diagnostic model those findings conform to is owned by [E16](E16-conventions.md).
 
 ### 5.8 Workspace pull diagnostics
 
@@ -288,6 +294,8 @@ flowchart LR
 
 ## 12. Changelog
 
+- **2026-12-01** — REQ-ARCH-16 rewritten to match the code: `features/diagnostics.rs` (an unused, unwired single-pass engine) is deleted; §5.7 now describes the rule-family modules (`f01.rs`, `f02.rs` + `f02_modern.rs`, `alembic_diag.rs`) invoked per file from `pipeline::compute_pass2` and the `check` CLI, with findings filtered by `config` and `# noqa`. The rule-registry, signal-queue and single-traversal design is withdrawn.
+- **2026-12-01** — REQ-ARCH-12: the startup scan reports `window/workDoneProgress` (create + begin/report/end) when the client supports it. REQ-ARCH-14: native `notify` fallback when the client lacks dynamic watcher registration (debounced, same handler as `didChangeWatchedFiles`); config-file events re-index. REQ-ARCH-05: parse trees are kept for open files only (`tree_for` reparses on demand); pass-1 URI locks are evicted with their file. Beads `sqlalchemy-lsp-ild.7`, `ild.11`, `ild.5`.
 - **2026-12-01** — REQ-ARCH-04: pass 2 computes on a blocking thread, is cancelled by a newer generation, merges model and Alembic diagnostics into one map so migration files are published (previously dropped), and republishes only changed URIs; pass 1 no longer republishes stale diagnostics.
 - **2026-12-01** — v0.3: added §5.8 / REQ-ARCH-17 — workspace pull diagnostics (`workspace/diagnostic`) with content-hash `resultId`s, `previousResultIds` → unchanged reports, deleted-file clearing, partial results, and coexistence with push; REQ-ARCH-13 now also fires `inlayHint/refresh` for the new hint kinds and `workspace/codeLens/refresh`. Bead `sqlalchemy-lsp-njq.10`.
 - **2026-12-01** — REQ-ARCH-09: the text edit is applied synchronously in the notification handler, Pass 1 reads the latest text (fixes out-of-order burst edits); handler panics are caught and answered null. REQ-ARCH-10: positions are converted to/from the negotiated encoding at the protocol boundary (incoming and outgoing, per owning file); incremental-edit end columns clamp to the line. REQ-ARCH-13: `workspace/diagnostic/refresh` after relink. REQ-ARCH-14: config events never run Pass 1, watcher admission matches the startup scan, directory deletes purge, `didClose` re-syncs from disk, multi-root workspaces, `save` advertised.

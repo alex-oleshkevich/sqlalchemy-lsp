@@ -1,14 +1,14 @@
 /// F01 — ORM correctness diagnostics (SQLA-1xx..4xx).
 ///
 /// Pure function of the workspace index — takes the models for one file plus
-/// the global state and returns LSP diagnostics.  Runs in Pass 2 so that
+/// a per-pass [`Pass2Index`] and returns LSP diagnostics.  Runs in Pass 2 so that
 /// cross-file lookups (FK/relationship resolution) see the full index.
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 
 use crate::{
-    model::types::{MappedType, Model},
+    model::types::{Column, ForeignKeyRef, MappedType, Model},
     state::WorkspaceState,
 };
 
@@ -28,6 +28,7 @@ const VALID_CASCADE: &[&str] = &[
     "delete",
     "delete-orphan",
     "refresh-expire",
+    "none",
 ];
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -73,14 +74,148 @@ fn base_type(t: &MappedType) -> &MappedType {
     }
 }
 
-/// Compare two MappedType values by their outer discriminant (ignoring Optional).
-/// Returns `None` when either side is Unknown (per P4: silence on the unresolvable).
-fn types_match(a: &MappedType, b: &MappedType) -> Option<bool> {
-    let a = base_type(a);
-    let b = base_type(b);
-    match (a, b) {
-        (MappedType::Unknown(_), _) | (_, MappedType::Unknown(_)) => None,
-        _ => Some(std::mem::discriminant(a) == std::mem::discriminant(b)),
+/// Last dotted segment: `public.posts` → `posts`.
+fn short_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+/// Type family of a SQL/Python type name, or `None` when it is not one we classify.
+fn family_of_name(name: &str) -> Option<&'static str> {
+    let lower = short_name(name).to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "int" | "integer" | "biginteger" | "bigint" | "smallinteger" | "smallint" => "int",
+        "str" | "string" | "text" | "unicode" | "unicodetext" | "varchar" | "nvarchar" | "char"
+        | "nchar" => "str",
+        "uuid" => "uuid",
+        "float" | "numeric" | "decimal" | "double" | "real" => "float",
+        "bool" | "boolean" => "bool",
+        "datetime" | "date" | "timestamp" => "datetime",
+        _ => return None,
+    })
+}
+
+fn family_of_type(t: &MappedType) -> Option<&'static str> {
+    match base_type(t) {
+        MappedType::Int => Some("int"),
+        MappedType::Str => Some("str"),
+        MappedType::Float => Some("float"),
+        MappedType::Bool => Some("bool"),
+        MappedType::DateTime => Some("datetime"),
+        MappedType::SqlType { name, .. } | MappedType::Unknown(name) => family_of_name(name),
+        MappedType::Optional(_) | MappedType::List(_) | MappedType::ForwardRef(_) => None,
+    }
+}
+
+/// The type a column is compared by: the explicit SQL type when present, else the annotation.
+fn effective_type(col: &Column) -> &MappedType {
+    col.sql_type.as_ref().unwrap_or(&col.mapped_type)
+}
+
+/// True when the FK names `model` by table name (optionally schema-qualified) or class name.
+fn fk_points_at(fk: &ForeignKeyRef, model: &Model) -> bool {
+    let short = short_name(&fk.table);
+    short == model.name
+        || model
+            .table_name
+            .as_deref()
+            .is_some_and(|t| t == short || t == fk.table)
+}
+
+// ── Per-pass index ────────────────────────────────────────────────────────────
+
+/// (declarative root, schema, table)
+type TableKey = (Option<String>, Option<String>, String);
+
+/// Lookups F01 needs, built once per pass from the workspace state so each rule resolves a
+/// target in O(1) instead of re-walking model_index → file_models per relationship/FK.
+pub struct Pass2Index {
+    /// Indexed models by class name (the one `model_index` points at).
+    models: HashMap<String, Model>,
+    /// ORM table name → owning class name (snapshot of `table_index`).
+    tables: HashMap<String, String>,
+    /// Names of Core `Table(...)` declarations.
+    core_tables: HashSet<String>,
+    /// Table identity → every class claiming it (E102).
+    owners: HashMap<TableKey, Vec<String>>,
+}
+
+impl Pass2Index {
+    pub fn build(state: &WorkspaceState) -> Self {
+        let mut models = HashMap::new();
+        let mut owners: HashMap<TableKey, Vec<String>> = HashMap::new();
+        for entry in state.file_models.iter() {
+            for m in entry.value().iter() {
+                if let Some(ref t) = m.table_name {
+                    owners
+                        .entry((m.declarative_root.clone(), m.schema.clone(), t.clone()))
+                        .or_default()
+                        .push(m.name.clone());
+                }
+                let canonical = state
+                    .model_index
+                    .get(&m.name)
+                    .is_some_and(|loc| loc.uri == *entry.key());
+                if canonical {
+                    models.insert(m.name.clone(), m.clone());
+                }
+            }
+        }
+        for names in owners.values_mut() {
+            names.sort_unstable();
+        }
+        let tables = state
+            .table_index
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        let core_tables = state
+            .file_facts
+            .iter()
+            .flat_map(|e| {
+                e.value()
+                    .core_tables
+                    .iter()
+                    .map(|t| t.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        Self {
+            models,
+            tables,
+            core_tables,
+            owners,
+        }
+    }
+
+    fn model(&self, name: &str) -> Option<&Model> {
+        self.models.get(name)
+    }
+
+    fn model_for_table(&self, table: &str) -> Option<&Model> {
+        self.tables.get(table).and_then(|n| self.models.get(n))
+    }
+
+    /// ORM or Core table (schema prefix tolerated).
+    fn table_exists(&self, table: &str) -> bool {
+        let short = short_name(table);
+        self.tables.contains_key(table)
+            || self.tables.contains_key(short)
+            || self.core_tables.contains(table)
+            || self.core_tables.contains(short)
+    }
+
+    /// Target model and column of a FK, matched by database column name (a class-name target
+    /// also matches by attribute name). `None` when the target model is unknown.
+    fn resolve_fk(&self, fk: &ForeignKeyRef) -> Option<(&Model, Option<&Column>)> {
+        let table = short_name(&fk.table);
+        let (model, by_class) = match self.model_for_table(table) {
+            Some(m) => (m, false),
+            None => (self.model(table)?, true),
+        };
+        let column = model
+            .column_by_db_name(&fk.column)
+            .or_else(|| by_class.then(|| model.column(&fk.column)).flatten());
+        Some((model, column))
     }
 }
 
@@ -88,44 +223,29 @@ fn types_match(a: &MappedType, b: &MappedType) -> Option<bool> {
 
 /// Run all F01 rules on the models for one file and return LSP diagnostics.
 ///
-/// Call from `run_pass2` after the full workspace is indexed.
-pub fn check_file(models: &[Model], state: &WorkspaceState) -> Vec<Diagnostic> {
-    // Build a workspace-wide table → owners map for E102 (last-writer-wins
-    // table_index is not enough — we need to detect when two models claim the
-    // same table, regardless of index order).
-    let mut table_owners: HashMap<String, Vec<String>> = HashMap::new();
-    for entry in state.file_models.iter() {
-        for m in entry.value().iter() {
-            if let Some(ref t) = m.table_name {
-                table_owners
-                    .entry(t.clone())
-                    .or_default()
-                    .push(m.name.clone());
-            }
-        }
-    }
-
+/// Call from pass 2 after the full workspace is indexed and linked.
+pub fn check_file(models: &[Model], index: &Pass2Index) -> Vec<Diagnostic> {
     let mut out: Vec<Diagnostic> = Vec::new();
 
     for model in models {
         // 1xx — structure & constraints
         w101_missing_tablename(model, &mut out);
-        e102_duplicate_tablename(model, &table_owners, &mut out);
+        e102_duplicate_tablename(model, index, &mut out);
         e103_duplicate_column(model, &mut out);
         e105_table_arg_column_not_found(model, &mut out);
         // 2xx — columns & types
         w201_nullable_not_optional(model, &mut out);
         // 3xx — foreign keys
-        e301_unknown_fk_table(model, state, &mut out);
-        e302_fk_column_not_found(model, state, &mut out);
-        w303_fk_type_mismatch(model, state, &mut out);
+        e301_unknown_fk_table(model, index, &mut out);
+        e302_fk_column_not_found(model, index, &mut out);
+        w303_fk_type_mismatch(model, index, &mut out);
         // 4xx — relationships
-        e401_rel_target_not_found(model, state, &mut out);
-        w402_w403_back_populates(model, state, &mut out);
+        e401_rel_target_not_found(model, index, &mut out);
+        w402_w403_back_populates(model, index, &mut out);
         w404_uselist_mismatch(model, &mut out);
         w405_target_mismatch(model, &mut out);
-        h406_missing_fk_for_relationship(model, state, &mut out);
-        h407_unique_missing_one_to_one(model, state, &mut out);
+        h406_missing_fk_for_relationship(model, index, &mut out);
+        h407_unique_missing_one_to_one(model, index, &mut out);
         w408_unknown_cascade(model, &mut out);
         w409_orphan_without_delete(model, &mut out);
     }
@@ -156,21 +276,20 @@ fn w101_missing_tablename(model: &Model, out: &mut Vec<Diagnostic>) {
     }
 }
 
-fn e102_duplicate_tablename(
-    model: &Model,
-    table_owners: &HashMap<String, Vec<String>>,
-    out: &mut Vec<Diagnostic>,
-) {
+/// Two models claim the same table only when declarative root, schema and name all agree.
+fn e102_duplicate_tablename(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     let Some(ref table) = model.table_name else {
         return;
     };
-    let Some(owners) = table_owners.get(table) else {
+    let key = (
+        model.declarative_root.clone(),
+        model.schema.clone(),
+        table.clone(),
+    );
+    let Some(owners) = index.owners.get(&key) else {
         return;
     };
-    if owners.len() <= 1 {
-        return;
-    }
-    if let Some(other) = owners.iter().find(|n| *n != &model.name) {
+    if let Some(other) = owners.iter().find(|n| **n != model.name) {
         out.push(d(
             "SQLA-E102",
             DiagnosticSeverity::ERROR,
@@ -194,10 +313,11 @@ fn e103_duplicate_column(model: &Model, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// `__table_args__` constructs name database columns, so match on `Column::db_name`.
 fn e105_table_arg_column_not_found(model: &Model, out: &mut Vec<Diagnostic>) {
     for table_arg in &model.table_args {
         for (col_name, range) in table_arg.columns.iter().zip(table_arg.column_ranges.iter()) {
-            if model.column(col_name).is_none() {
+            if model.column_by_db_name(col_name).is_none() {
                 out.push(d(
                     "SQLA-E105",
                     DiagnosticSeverity::ERROR,
@@ -217,7 +337,7 @@ fn e105_table_arg_column_not_found(model: &Model, out: &mut Vec<Diagnostic>) {
 fn w201_nullable_not_optional(model: &Model, out: &mut Vec<Diagnostic>) {
     for col in model.columns.values() {
         if col.foreign_key.is_some()
-            && (col.args.nullable || col.args.explicit_nullable_true)
+            && col.args.nullable
             && !col.args.primary_key
             && !is_optional(&col.mapped_type)
             && !matches!(col.mapped_type, MappedType::Unknown(_))
@@ -234,12 +354,12 @@ fn w201_nullable_not_optional(model: &Model, out: &mut Vec<Diagnostic>) {
 
 // ── 3xx — Foreign keys ────────────────────────────────────────────────────────
 
-fn e301_unknown_fk_table(model: &Model, state: &WorkspaceState, out: &mut Vec<Diagnostic>) {
+fn e301_unknown_fk_table(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for col in model.columns.values() {
         let Some(ref fk) = col.foreign_key else {
             continue;
         };
-        if !state.table_exists(&fk.table) && !state.model_index.contains_key(&fk.table) {
+        if !index.table_exists(&fk.table) && index.model(short_name(&fk.table)).is_none() {
             out.push(d(
                 "SQLA-E301",
                 DiagnosticSeverity::ERROR,
@@ -250,45 +370,19 @@ fn e301_unknown_fk_table(model: &Model, state: &WorkspaceState, out: &mut Vec<Di
     }
 }
 
-fn e302_fk_column_not_found(model: &Model, state: &WorkspaceState, out: &mut Vec<Diagnostic>) {
+fn e302_fk_column_not_found(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for col in model.columns.values() {
         let Some(ref fk) = col.foreign_key else {
             continue;
         };
-        // Resolve the target model name
-        let target_name = state
-            .table_index
-            .get(&fk.table)
-            .map(|v| v.value().clone())
-            .or_else(|| {
-                if state.model_index.contains_key(&fk.table) {
-                    Some(fk.table.clone())
-                } else {
-                    None
-                }
-            });
-        let Some(target_name) = target_name else {
-            continue;
-        };
-        // Find the target model and check its columns
-        let Some(target_loc) = state.model_index.get(&target_name) else {
-            continue;
-        };
-        let uri = target_loc.uri.clone();
-        drop(target_loc);
-        let Some(file_models) = state.file_models.get(&uri) else {
-            continue;
-        };
-        let Some(target_model) = file_models.iter().find(|m| m.name == target_name) else {
-            continue;
-        };
-        if target_model.column(&fk.column).is_none() {
+        if let Some((_, None)) = index.resolve_fk(fk) {
             out.push(d(
                 "SQLA-E302",
                 DiagnosticSeverity::ERROR,
                 format!(
-                    "Foreign key column `{}` not found on `{}`",
-                    fk.column, target_name
+                    "Column `{}` not found on table `{}`",
+                    fk.column,
+                    short_name(&fk.table)
                 ),
                 fk.range,
             ));
@@ -296,46 +390,29 @@ fn e302_fk_column_not_found(model: &Model, state: &WorkspaceState, out: &mut Vec
     }
 }
 
-fn w303_fk_type_mismatch(model: &Model, state: &WorkspaceState, out: &mut Vec<Diagnostic>) {
+fn w303_fk_type_mismatch(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for col in model.columns.values() {
         let Some(ref fk) = col.foreign_key else {
             continue;
         };
-        let target_name = state
-            .table_index
-            .get(&fk.table)
-            .map(|v| v.value().clone())
-            .or_else(|| {
-                if state.model_index.contains_key(&fk.table) {
-                    Some(fk.table.clone())
-                } else {
-                    None
-                }
-            });
-        let Some(target_name) = target_name else {
+        let Some((_, Some(target_col))) = index.resolve_fk(fk) else {
             continue;
         };
-        let Some(target_loc) = state.model_index.get(&target_name) else {
-            continue;
+        let (own, target) = (effective_type(col), effective_type(target_col));
+        let (Some(a), Some(b)) = (family_of_type(own), family_of_type(target)) else {
+            continue; // unknown on either side: silence (P4)
         };
-        let uri = target_loc.uri.clone();
-        drop(target_loc);
-        let Some(file_models) = state.file_models.get(&uri) else {
-            continue;
-        };
-        let Some(target_model) = file_models.iter().find(|m| m.name == target_name) else {
-            continue;
-        };
-        let Some(target_col) = target_model.column(&fk.column) else {
-            continue;
-        };
-        if let Some(false) = types_match(&col.mapped_type, &target_col.mapped_type) {
+        if a != b {
             out.push(d(
                 "SQLA-W303",
                 DiagnosticSeverity::WARNING,
                 format!(
-                    "FK type mismatch: `{}` is `{}` but `{}.{}` is `{}`",
-                    col.name, col.mapped_type, target_name, fk.column, target_col.mapped_type,
+                    "Type mismatch: `{}` is {} but `{}.{}` is {}",
+                    col.name,
+                    base_type(own),
+                    short_name(&fk.table),
+                    fk.column,
+                    base_type(target),
                 ),
                 fk.range,
             ));
@@ -345,73 +422,61 @@ fn w303_fk_type_mismatch(model: &Model, state: &WorkspaceState, out: &mut Vec<Di
 
 // ── 4xx — Relationships ───────────────────────────────────────────────────────
 
-fn e401_rel_target_not_found(model: &Model, state: &WorkspaceState, out: &mut Vec<Diagnostic>) {
+fn e401_rel_target_not_found(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for rel in model.relationships.values() {
         if rel.target_model.is_empty() {
             continue;
         }
-        if !state.model_index.contains_key(&rel.target_model)
-            && !state.table_index.contains_key(&rel.target_model)
-        {
-            let range = rel.target_range.unwrap_or(rel.full_range);
+        if index.model(&rel.target_model).is_none() {
             out.push(d(
                 "SQLA-E401",
                 DiagnosticSeverity::ERROR,
-                format!("Relationship target `{}` not found", rel.target_model),
-                range,
+                format!("Relationship target model `{}` not found", rel.target_model),
+                rel.target_range.unwrap_or(rel.name_range),
             ));
         }
     }
 }
 
 /// W402 and W403 share a single lookup path — both check the counterpart's back_populates.
-fn w402_w403_back_populates(model: &Model, state: &WorkspaceState, out: &mut Vec<Diagnostic>) {
+fn w402_w403_back_populates(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for rel in model.relationships.values() {
         let Some(ref bp) = rel.back_populates else {
             continue;
         };
         // Skip if target doesn't exist (E401 already fired there).
-        let Some(target_loc) = state.model_index.get(&rel.target_model) else {
-            continue;
-        };
-        let uri = target_loc.uri.clone();
-        drop(target_loc);
-        let Some(file_models) = state.file_models.get(&uri) else {
-            continue;
-        };
-        let Some(target_model) = file_models.iter().find(|m| m.name == rel.target_model) else {
+        let Some(target_model) = index.model(&rel.target_model) else {
             continue;
         };
 
-        let range = rel.back_populates_range.unwrap_or(rel.full_range);
+        let range = rel.back_populates_range.unwrap_or(rel.name_range);
 
         match target_model.relationship(bp) {
             None => {
                 out.push(d(
                     "SQLA-W403",
                     DiagnosticSeverity::WARNING,
-                    format!("Attribute `{}` not found on `{}`", bp, rel.target_model),
+                    format!(
+                        "back_populates `{}` not found on model `{}`",
+                        bp, rel.target_model
+                    ),
                     range,
                 ));
             }
             Some(target_rel) => {
-                if target_rel.back_populates.as_deref() != Some(&rel.name) {
-                    out.push(d(
-                        "SQLA-W402",
-                        DiagnosticSeverity::WARNING,
-                        format!(
-                            "`{}.{}.back_populates` should be \"{}\" but is {}",
-                            rel.target_model,
-                            bp,
-                            rel.name,
-                            target_rel
-                                .back_populates
-                                .as_deref()
-                                .map(|s| format!("\"{s}\""))
-                                .unwrap_or_else(|| "absent".to_string()),
-                        ),
-                        range,
-                    ));
+                // A counterpart that omits back_populates is not a mismatch.
+                if let Some(ref counter) = target_rel.back_populates {
+                    if *counter != rel.name {
+                        out.push(d(
+                            "SQLA-W402",
+                            DiagnosticSeverity::WARNING,
+                            format!(
+                                "back_populates mismatch: `{}.{}` points to `{}`, not `{}`",
+                                rel.target_model, bp, counter, rel.name
+                            ),
+                            range,
+                        ));
+                    }
                 }
             }
         }
@@ -426,10 +491,10 @@ fn w404_uselist_mismatch(model: &Model, out: &mut Vec<Diagnostic>) {
                     "SQLA-W404",
                     DiagnosticSeverity::WARNING,
                     format!(
-                        "`{}` has uselist={} but annotation is {}",
-                        rel.name,
+                        "`uselist={}` but type annotation for `{}` is {}",
                         uselist,
-                        if rel.is_list { "List" } else { "scalar" },
+                        rel.name,
+                        if rel.is_list { "a list" } else { "not a list" },
                     ),
                     rel.full_range,
                 ));
@@ -447,25 +512,20 @@ fn w405_target_mismatch(model: &Model, out: &mut Vec<Diagnostic>) {
             continue;
         };
         if explicit != annotation {
-            let range = rel.target_range.unwrap_or(rel.full_range);
             out.push(d(
                 "SQLA-W405",
                 DiagnosticSeverity::WARNING,
                 format!(
-                    "Annotation says `{}` but relationship() argument says `{}`",
+                    "Type annotation says `{}` but relationship() argument says `{}`",
                     annotation, explicit
                 ),
-                range,
+                rel.target_range.unwrap_or(rel.name_range),
             ));
         }
     }
 }
 
-fn h406_missing_fk_for_relationship(
-    model: &Model,
-    state: &WorkspaceState,
-    out: &mut Vec<Diagnostic>,
-) {
+fn h406_missing_fk_for_relationship(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for rel in model.relationships.values() {
         if rel.is_list {
             continue; // Only scalar relationships
@@ -473,31 +533,22 @@ fn h406_missing_fk_for_relationship(
         if rel.secondary.is_some() {
             continue; // Many-to-many via association table — FK lives in the secondary, not on the model
         }
+        if rel.primaryjoin.is_some() {
+            continue; // Explicit join condition: the FK is not inferred from columns
+        }
         if rel.target_model.is_empty() {
             continue;
         }
         // Skip if target doesn't exist (E401)
-        if !state.model_index.contains_key(&rel.target_model) {
+        let Some(target) = index.model(&rel.target_model) else {
             continue;
-        }
-
-        // Find the target's table name
-        let target_table: Option<String> =
-            state.model_index.get(&rel.target_model).and_then(|loc| {
-                let uri = &loc.uri;
-                let models = state.file_models.get(uri)?;
-                models
-                    .iter()
-                    .find(|m| m.name == rel.target_model)
-                    .and_then(|m| m.table_name.clone())
-            });
+        };
 
         // Check if any FK column links to the target model/table
         let has_fk = model.all_columns().any(|col| {
-            let Some(ref fk) = col.foreign_key else {
-                return false;
-            };
-            fk.table == rel.target_model || target_table.as_deref().is_some_and(|t| t == fk.table)
+            col.foreign_key
+                .as_ref()
+                .is_some_and(|fk| fk_points_at(fk, target))
         });
         if has_fk {
             continue;
@@ -513,68 +564,44 @@ fn h406_missing_fk_for_relationship(
         }
 
         // The FK may legitimately live on the other side (e.g. one-to-one "back side").
-        // Check whether the target model has a FK pointing back to this model's table.
-        if target_has_fk_to(state, &rel.target_model, model) {
+        let target_has_fk_back = target.all_columns().any(|col| {
+            col.foreign_key
+                .as_ref()
+                .is_some_and(|fk| fk_points_at(fk, model))
+        });
+        if target_has_fk_back {
             continue;
         }
 
         out.push(d(
             "SQLA-H406",
             DiagnosticSeverity::HINT,
-            format!("No foreign key found for relationship `{}`", rel.name),
+            format!(
+                "No foreign key column found linking `{}` to `{}` — consider adding one or using `secondary`",
+                model.name, rel.target_model
+            ),
             rel.name_range,
         ));
     }
 }
 
-/// Return true when `target_model_name` has a column whose FK points at `current`'s table.
-fn target_has_fk_to(state: &WorkspaceState, target_model_name: &str, current: &Model) -> bool {
-    let Some(loc) = state.model_index.get(target_model_name) else {
-        return false;
-    };
-    let uri = loc.uri.clone();
-    drop(loc);
-    let Some(file_models) = state.file_models.get(&uri) else {
-        return false;
-    };
-    let Some(target) = file_models.iter().find(|m| m.name == target_model_name) else {
-        return false;
-    };
-    let current_table = current.table_name.as_deref().unwrap_or(&current.name);
-    target.all_columns().any(|col| {
-        col.foreign_key
-            .as_ref()
-            .is_some_and(|fk| fk.table == current.name || fk.table == current_table)
-    })
-}
-
-fn h407_unique_missing_one_to_one(
-    model: &Model,
-    state: &WorkspaceState,
-    out: &mut Vec<Diagnostic>,
-) {
+fn h407_unique_missing_one_to_one(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for rel in model.relationships.values() {
         // Explicit one-to-one: uselist=false and scalar annotation
         if rel.uselist != Some(false) || rel.is_list {
             continue;
         }
 
-        let target_table: Option<String> =
-            state.model_index.get(&rel.target_model).and_then(|loc| {
-                let uri = &loc.uri;
-                let models = state.file_models.get(uri)?;
-                models
-                    .iter()
-                    .find(|m| m.name == rel.target_model)
-                    .and_then(|m| m.table_name.clone())
-            });
+        let target = index.model(&rel.target_model);
 
         for col in model.columns.values() {
             let Some(ref fk) = col.foreign_key else {
                 continue;
             };
-            let links_to_target = fk.table == rel.target_model
-                || target_table.as_deref().is_some_and(|t| t == fk.table);
+            let links_to_target = match target {
+                Some(t) => fk_points_at(fk, t),
+                None => short_name(&fk.table) == rel.target_model,
+            };
             if !links_to_target {
                 continue;
             }
@@ -583,7 +610,7 @@ fn h407_unique_missing_one_to_one(
                     "SQLA-H407",
                     DiagnosticSeverity::HINT,
                     format!(
-                        "One-to-one relationship `{}` but FK column `{}` is not unique",
+                        "One-to-one relationship `{}` — consider adding `unique=True` to column `{}`",
                         rel.name, col.name
                     ),
                     col.name_range,
@@ -639,102 +666,185 @@ fn w409_orphan_without_delete(model: &Model, out: &mut Vec<Diagnostic>) {
 
 // ── H410 — Circular relationships ─────────────────────────────────────────────
 
-fn h410_circular_relationship(models: &[Model], out: &mut Vec<Diagnostic>) {
-    // Build graph: model_name → Vec<(target_model_name, rel_name_range)>
-    // Edges with back_populates are intentional bidirectional pairs — skip them.
-    let mut adj: HashMap<String, Vec<(String, crate::model::types::Range)>> = HashMap::new();
-    let model_names: HashSet<String> = models.iter().map(|m| m.name.clone()).collect();
+/// A relationship edge between two models of the file (index into the sorted name list).
+struct Edge<'a> {
+    from: usize,
+    to: usize,
+    rel: &'a str,
+    range: crate::model::types::Range,
+}
 
-    for model in models {
-        for rel in model.relationships.values() {
-            if rel.back_populates.is_some() {
-                continue;
+/// Tarjan's strongly-connected components over a dense adjacency list.
+struct Tarjan<'a> {
+    adj: &'a [Vec<usize>],
+    order: Vec<Option<usize>>,
+    low: Vec<usize>,
+    on_stack: Vec<bool>,
+    stack: Vec<usize>,
+    next: usize,
+    comp: Vec<usize>,
+    sizes: Vec<usize>,
+}
+
+impl<'a> Tarjan<'a> {
+    fn run(adj: &'a [Vec<usize>]) -> (Vec<usize>, Vec<usize>) {
+        let n = adj.len();
+        let mut t = Tarjan {
+            adj,
+            order: vec![None; n],
+            low: vec![0; n],
+            on_stack: vec![false; n],
+            stack: Vec::new(),
+            next: 0,
+            comp: vec![usize::MAX; n],
+            sizes: Vec::new(),
+        };
+        for v in 0..n {
+            if t.order[v].is_none() {
+                t.visit(v);
             }
-            if rel.target_model.is_empty() || !model_names.contains(&rel.target_model) {
-                continue; // only within-file edges
-            }
-            adj.entry(model.name.clone())
-                .or_default()
-                .push((rel.target_model.clone(), rel.name_range));
         }
+        (t.comp, t.sizes)
     }
 
-    // DFS with white(0)/gray(1)/black(2) coloring
-    let mut color: HashMap<String, u8> = model_names.iter().map(|n| (n.clone(), 0)).collect();
-    let mut path: Vec<String> = Vec::new();
-    let mut cycle_ranges: Vec<crate::model::types::Range> = Vec::new();
-
-    for start in &model_names {
-        if color.get(start).copied().unwrap_or(0) == 0 {
-            dfs_cycles(start, &adj, &mut color, &mut path, &mut cycle_ranges);
+    fn visit(&mut self, v: usize) {
+        self.order[v] = Some(self.next);
+        self.low[v] = self.next;
+        self.next += 1;
+        self.stack.push(v);
+        self.on_stack[v] = true;
+        for i in 0..self.adj[v].len() {
+            let w = self.adj[v][i];
+            match self.order[w] {
+                None => {
+                    self.visit(w);
+                    self.low[v] = self.low[v].min(self.low[w]);
+                }
+                Some(ow) if self.on_stack[w] => {
+                    self.low[v] = self.low[v].min(ow);
+                }
+                Some(_) => {}
+            }
         }
-    }
-
-    // Deduplicate ranges (a node may appear in multiple found cycle prefixes)
-    let mut seen: HashSet<(u32, u32, u32, u32)> = HashSet::new();
-    for range in cycle_ranges {
-        let key = (
-            range.start_line,
-            range.start_col,
-            range.end_line,
-            range.end_col,
-        );
-        if seen.insert(key) {
-            out.push(d(
-                "SQLA-H410",
-                DiagnosticSeverity::HINT,
-                "Circular relationship detected".to_string(),
-                range,
-            ));
+        if Some(self.low[v]) == self.order[v] {
+            let id = self.sizes.len();
+            let mut size = 0;
+            while let Some(w) = self.stack.pop() {
+                self.on_stack[w] = false;
+                self.comp[w] = id;
+                size += 1;
+                if w == v {
+                    break;
+                }
+            }
+            self.sizes.push(size);
         }
     }
 }
 
-fn dfs_cycles(
-    node: &str,
-    adj: &HashMap<String, Vec<(String, crate::model::types::Range)>>,
-    color: &mut HashMap<String, u8>,
-    path: &mut Vec<String>,
-    cycles: &mut Vec<crate::model::types::Range>,
-) {
-    *color.get_mut(node).unwrap() = 1; // gray
-    path.push(node.to_string());
-
-    if let Some(edges) = adj.get(node) {
-        for (target, _range) in edges {
-            match color.get(target.as_str()).copied().unwrap_or(2) {
-                1 => {
-                    // Back-edge: found a cycle
-                    if let Some(start_idx) = path.iter().position(|n| n == target) {
-                        let cycle_len = path.len() - start_idx; // number of models in cycle
-                        if cycle_len > 2 {
-                            // Collect the range of each edge in the cycle
-                            for i in start_idx..path.len() {
-                                let from = &path[i];
-                                let to = if i + 1 < path.len() {
-                                    path[i + 1].as_str()
-                                } else {
-                                    target.as_str()
-                                };
-                                if let Some(edges_from) = adj.get(from.as_str()) {
-                                    if let Some((_, r)) = edges_from.iter().find(|(t, _)| t == to) {
-                                        cycles.push(*r);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                0 => {
-                    dfs_cycles(target, adj, color, path, cycles);
-                }
-                _ => {} // black — already fully processed
+/// Shortest path `start ⇝ goal` staying inside component `comp_id`, via sorted adjacency.
+fn shortest_path(
+    adj: &[Vec<usize>],
+    comp: &[usize],
+    comp_id: usize,
+    start: usize,
+    goal: usize,
+) -> Vec<usize> {
+    let mut parent: Vec<Option<usize>> = vec![None; adj.len()];
+    let mut seen = vec![false; adj.len()];
+    let mut queue = VecDeque::from([start]);
+    seen[start] = true;
+    while let Some(v) = queue.pop_front() {
+        if v == goal {
+            break;
+        }
+        for &w in &adj[v] {
+            if !seen[w] && comp[w] == comp_id {
+                seen[w] = true;
+                parent[w] = Some(v);
+                queue.push_back(w);
             }
         }
     }
+    let mut path = vec![goal];
+    let mut cur = goal;
+    while cur != start {
+        match parent[cur] {
+            Some(p) => {
+                path.push(p);
+                cur = p;
+            }
+            None => break,
+        }
+    }
+    path.reverse();
+    path
+}
 
-    path.pop();
-    *color.get_mut(node).unwrap() = 2; // black
+/// Flag every non-`back_populates` relationship edge that lies in a strongly-connected group of
+/// three or more models of the file. Output order is by (model name, relationship name).
+fn h410_circular_relationship(models: &[Model], out: &mut Vec<Diagnostic>) {
+    let mut names: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let pos: HashMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+
+    // Edges with back_populates are intentional bidirectional pairs — skip them.
+    let mut edges: Vec<Edge> = Vec::new();
+    for model in models {
+        let Some(&from) = pos.get(model.name.as_str()) else {
+            continue;
+        };
+        for rel in model.relationships.values() {
+            if rel.back_populates.is_some() {
+                continue;
+            }
+            let Some(&to) = pos.get(rel.target_model.as_str()) else {
+                continue; // only within-file edges
+            };
+            if from == to {
+                continue;
+            }
+            edges.push(Edge {
+                from,
+                to,
+                rel: &rel.name,
+                range: rel.name_range,
+            });
+        }
+    }
+    edges.sort_by(|a, b| (a.from, a.rel).cmp(&(b.from, b.rel)));
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); names.len()];
+    for e in &edges {
+        adj[e.from].push(e.to);
+    }
+    for targets in &mut adj {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+
+    let (comp, sizes) = Tarjan::run(&adj);
+    for e in &edges {
+        let c = comp[e.from];
+        if c != comp[e.to] || sizes[c] < 3 {
+            continue;
+        }
+        // The cycle through this edge: from → to ⇝ from.
+        let mut path = vec![e.from];
+        path.extend(shortest_path(&adj, &comp, c, e.to, e.from));
+        let rendered = path
+            .iter()
+            .map(|&i| names[i])
+            .collect::<Vec<_>>()
+            .join(" → ");
+        out.push(d(
+            "SQLA-H410",
+            DiagnosticSeverity::HINT,
+            format!("Circular relationship detected: {rendered}"),
+            e.range,
+        ));
+    }
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────────────
@@ -750,6 +860,24 @@ mod tests {
         Column, ColumnArgs, ForeignKeyRef, MappedType, Model, Range, Relationship, TableArg,
     };
     use crate::state::WorkspaceState;
+
+    /// Build the per-pass index from `state`, then run F01 on `models`.
+    fn check_file(models: &[Model], state: &WorkspaceState) -> Vec<Diagnostic> {
+        super::check_file(models, &Pass2Index::build(state))
+    }
+
+    fn messages(diags: &[Diagnostic], c: &str) -> Vec<String> {
+        diags
+            .iter()
+            .filter(|d| code(d) == c)
+            .map(|d| d.message.clone())
+            .collect()
+    }
+
+    fn db_named(mut col: Column, db_name: &str) -> Column {
+        col.key = Some(db_name.to_string());
+        col
+    }
 
     fn def_range() -> Range {
         Range {
@@ -870,6 +998,7 @@ mod tests {
             secondaryjoin: None,
             order_by: None,
             origin: None,
+            string_kwargs: Vec::new(),
         }
     }
 
@@ -1214,6 +1343,422 @@ mod tests {
 
         let diags = check_file(&[user, post], &state);
         assert!(!diags.iter().any(|d| code(d) == "SQLA-H410"), "{diags:?}");
+    }
+
+    // ── DB-name matching (E105 / E302) ────────────────────────────────────────
+
+    fn table_arg(kind: &str, cols: &[&str]) -> TableArg {
+        TableArg {
+            kind: kind.to_string(),
+            columns: cols.iter().map(|s| s.to_string()).collect(),
+            column_ranges: cols.iter().map(|_| def_range()).collect(),
+            full_range: def_range(),
+            name: None,
+            name_range: None,
+            referred_columns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn e105_matches_database_column_names_not_attribute_names() {
+        let state = WorkspaceState::new();
+        let mut m = bare_model("Admin", Some("admins"));
+        m.columns.insert(
+            "role_id".to_string(),
+            db_named(int_col("role_id"), "admin_role_id"),
+        );
+        m.table_args
+            .push(table_arg("UniqueConstraint", &["admin_role_id"]));
+        assert!(check_file(&[m.clone()], &state).is_empty());
+
+        // The Python attribute name is not a database column name here.
+        m.table_args.clear();
+        m.table_args.push(table_arg("Index", &["role_id"]));
+        let diags = check_file(&[m], &state);
+        assert_eq!(messages(&diags, "SQLA-E105").len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn e105_sees_inherited_columns_by_db_name() {
+        let state = WorkspaceState::new();
+        let mut m = bare_model("Admin", Some("admins"));
+        m.inherited.columns.insert(
+            "last_active_at".to_string(),
+            db_named(int_col("last_active_at"), "last_active"),
+        );
+        m.table_args.push(table_arg("Index", &["last_active"]));
+        assert!(check_file(&[m], &state).is_empty());
+    }
+
+    #[test]
+    fn e302_matches_target_database_column_name() {
+        let state = WorkspaceState::new();
+        let mut user = bare_model("User", Some("users"));
+        user.columns
+            .insert("pk".to_string(), db_named(int_col("pk"), "user_id"));
+        populate_state(&state, &uri("file:///user.py"), vec![user]);
+
+        let mut ok = bare_model("Post", Some("posts"));
+        ok.columns
+            .insert("a".to_string(), fk_col("a", "users", "user_id", false));
+        assert!(
+            !check_file(&[ok], &state)
+                .iter()
+                .any(|d| code(d) == "SQLA-E302")
+        );
+
+        let mut bad = bare_model("Post", Some("posts"));
+        bad.columns
+            .insert("a".to_string(), fk_col("a", "users", "pk", false));
+        let diags = check_file(&[bad], &state);
+        assert_eq!(
+            messages(&diags, "SQLA-E302"),
+            vec!["Column `pk` not found on table `users`".to_string()]
+        );
+    }
+
+    // ── W402 counterpart without back_populates ───────────────────────────────
+
+    fn user_post_state(counter_bp: Option<&str>) -> (WorkspaceState, Model) {
+        let state = WorkspaceState::new();
+        let mut user = bare_model("User", Some("users"));
+        user.relationships
+            .insert("posts".to_string(), rel("posts", "Post", true, counter_bp));
+        populate_state(&state, &uri("file:///user.py"), vec![user]);
+        let mut post = bare_model("Post", Some("posts"));
+        post.relationships.insert(
+            "author".to_string(),
+            rel("author", "User", false, Some("posts")),
+        );
+        (state, post)
+    }
+
+    #[test]
+    fn w402_silent_when_counterpart_has_no_back_populates() {
+        let (state, post) = user_post_state(None);
+        let diags = check_file(&[post], &state);
+        assert!(!diags.iter().any(|d| code(d) == "SQLA-W402"), "{diags:?}");
+    }
+
+    #[test]
+    fn w402_silent_when_counterpart_points_back() {
+        let (state, post) = user_post_state(Some("author"));
+        let diags = check_file(&[post], &state);
+        assert!(!diags.iter().any(|d| code(d) == "SQLA-W402"), "{diags:?}");
+    }
+
+    #[test]
+    fn w402_and_w403_messages_and_ranges_follow_spec() {
+        let (state, mut post) = user_post_state(Some("wrong"));
+        let bp_range = Range {
+            start_line: 3,
+            start_col: 5,
+            end_line: 3,
+            end_col: 12,
+        };
+        if let Some(r) = post.relationships.get_mut("author") {
+            r.back_populates_range = Some(bp_range);
+        }
+        let diags = check_file(&[post.clone()], &state);
+        assert_eq!(
+            messages(&diags, "SQLA-W402"),
+            vec![
+                "back_populates mismatch: `User.posts` points to `wrong`, not `author`".to_string()
+            ]
+        );
+        let w402 = diags.iter().find(|d| code(d) == "SQLA-W402").unwrap();
+        assert_eq!(w402.range.start.line, 3);
+        assert_eq!(w402.range.start.character, 5);
+
+        // W403: counterpart attribute missing, no back_populates range → name_range.
+        if let Some(r) = post.relationships.get_mut("author") {
+            r.back_populates = Some("articles".to_string());
+            r.back_populates_range = None;
+        }
+        let diags = check_file(&[post], &state);
+        assert_eq!(
+            messages(&diags, "SQLA-W403"),
+            vec!["back_populates `articles` not found on model `User`".to_string()]
+        );
+        let w403 = diags.iter().find(|d| code(d) == "SQLA-W403").unwrap();
+        assert_eq!(w403.range.end.character, def_range().end_col);
+    }
+
+    // ── H406 ──────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn h406_silent_with_primaryjoin_and_message_matches_spec() {
+        let state = WorkspaceState::new();
+        populate_state(
+            &state,
+            &uri("file:///user.py"),
+            vec![bare_model("User", Some("users"))],
+        );
+        let mut profile = bare_model("Profile", Some("profiles"));
+        profile
+            .relationships
+            .insert("owner".to_string(), rel("owner", "User", false, None));
+        let diags = check_file(&[profile.clone()], &state);
+        assert_eq!(
+            messages(&diags, "SQLA-H406"),
+            vec!["No foreign key column found linking `Profile` to `User` — consider adding one or using `secondary`".to_string()]
+        );
+
+        if let Some(r) = profile.relationships.get_mut("owner") {
+            r.primaryjoin = Some("User.id == Profile.uid".to_string());
+        }
+        let diags = check_file(&[profile], &state);
+        assert!(!diags.iter().any(|d| code(d) == "SQLA-H406"), "{diags:?}");
+    }
+
+    // ── E102 ──────────────────────────────────────────────────────────────────
+
+    fn e102_count(root_a: Option<&str>, root_b: Option<&str>, schema_b: Option<&str>) -> usize {
+        let make = |name: &str, root: Option<&str>, schema: Option<&str>| {
+            let mut m = bare_model(name, Some("fingerprints"));
+            m.declarative_root = root.map(String::from);
+            m.schema = schema.map(String::from);
+            m
+        };
+        let a = make("FingerprintRaw", root_a, None);
+        let b = make("Fingerprint", root_b, schema_b);
+        let state = WorkspaceState::new();
+        populate_state(&state, &uri("file:///a.py"), vec![a]);
+        populate_state(&state, &uri("file:///b.py"), vec![b.clone()]);
+        check_file(&[b], &state)
+            .iter()
+            .filter(|d| code(d) == "SQLA-E102")
+            .count()
+    }
+
+    #[test]
+    fn e102_same_root_and_schema_fires() {
+        assert_eq!(e102_count(Some("Base"), Some("Base"), None), 1);
+    }
+
+    #[test]
+    fn e102_silent_across_declarative_roots() {
+        assert_eq!(e102_count(Some("MigrationBase"), Some("Base"), None), 0);
+    }
+
+    #[test]
+    fn e102_silent_across_schemas() {
+        assert_eq!(e102_count(Some("Base"), Some("Base"), Some("other")), 0);
+    }
+
+    // ── W408 ──────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn w408_accepts_none_cascade_token() {
+        let state = WorkspaceState::new();
+        let mut model = bare_model("User", Some("users"));
+        let mut r = rel("posts", "Post", true, None);
+        r.cascade = Some("none".to_string());
+        model.relationships.insert("posts".to_string(), r);
+        let diags = check_file(&[model], &state);
+        assert!(!diags.iter().any(|d| code(d) == "SQLA-W408"), "{diags:?}");
+    }
+
+    // ── H410 determinism ──────────────────────────────────────────────────────
+
+    fn cycle_models() -> Vec<Model> {
+        let mut models = Vec::new();
+        // A→B→C→A plus a D→A tail and an E ↔ F back_populates pair (not part of any cycle).
+        for (name, target, tbl) in [
+            ("A", "B", "a"),
+            ("B", "C", "b"),
+            ("C", "A", "c"),
+            ("D", "A", "d"),
+        ] {
+            let mut m = bare_model(name, Some(tbl));
+            let rel_name = target.to_lowercase();
+            m.relationships
+                .insert(rel_name.clone(), rel(&rel_name, target, false, None));
+            models.push(m);
+        }
+        models
+    }
+
+    #[test]
+    fn h410_is_deterministic_and_reports_cycle_path() {
+        let state = WorkspaceState::new();
+        let first = check_file(&cycle_models(), &state);
+        let first_msgs = messages(&first, "SQLA-H410");
+        assert_eq!(
+            first_msgs,
+            vec![
+                "Circular relationship detected: A → B → C → A".to_string(),
+                "Circular relationship detected: B → C → A → B".to_string(),
+                "Circular relationship detected: C → A → B → C".to_string(),
+            ]
+        );
+        for _ in 0..30 {
+            let again = check_file(&cycle_models(), &state);
+            assert_eq!(messages(&again, "SQLA-H410"), first_msgs);
+        }
+    }
+
+    // ── E301 Core tables / schema-qualified ───────────────────────────────────
+
+    #[test]
+    fn e301_silent_for_core_table_and_schema_qualified_fk() {
+        use crate::model::types::{CoreTable, FileFacts};
+        let state = WorkspaceState::new();
+        state.file_facts.insert(
+            uri("file:///core.py"),
+            FileFacts {
+                core_tables: vec![CoreTable {
+                    name: "audit_log".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let mut posts = bare_model("Post", Some("posts"));
+        posts.columns.insert("id".to_string(), int_col("id"));
+        populate_state(&state, &uri("file:///post.py"), vec![posts]);
+
+        let mut m = bare_model("Comment", Some("comments"));
+        m.columns.insert(
+            "log_id".to_string(),
+            fk_col("log_id", "audit_log", "id", false),
+        );
+        m.columns.insert(
+            "post_id".to_string(),
+            fk_col("post_id", "public.posts", "id", false),
+        );
+        let diags = check_file(&[m], &state);
+        assert!(!diags.iter().any(|d| code(d) == "SQLA-E301"), "{diags:?}");
+        assert!(!diags.iter().any(|d| code(d) == "SQLA-E302"), "{diags:?}");
+
+        let mut bad = bare_model("Comment", Some("comments"));
+        bad.columns
+            .insert("x".to_string(), fk_col("x", "public.nowhere", "id", false));
+        let diags = check_file(&[bad], &state);
+        assert_eq!(messages(&diags, "SQLA-E301").len(), 1, "{diags:?}");
+    }
+
+    // ── W303 type families ────────────────────────────────────────────────────
+
+    fn sql(name: &str) -> MappedType {
+        MappedType::SqlType {
+            name: name.to_string(),
+            args: vec![],
+        }
+    }
+
+    /// W303 findings for FK column typed `(mapped, sql)` against target `(mapped, sql)`.
+    fn w303(
+        own: (MappedType, Option<MappedType>),
+        target: (MappedType, Option<MappedType>),
+    ) -> Vec<String> {
+        let state = WorkspaceState::new();
+        let mut user = bare_model("User", Some("users"));
+        let mut id = int_col("id");
+        id.mapped_type = target.0;
+        id.sql_type = target.1;
+        user.columns.insert("id".to_string(), id);
+        populate_state(&state, &uri("file:///user.py"), vec![user]);
+        let mut post = bare_model("Post", Some("posts"));
+        let mut col = fk_col("author_id", "users", "id", false);
+        col.mapped_type = own.0;
+        col.sql_type = own.1;
+        post.columns.insert("author_id".to_string(), col);
+        messages(&check_file(&[post], &state), "SQLA-W303")
+    }
+
+    #[test]
+    fn w303_normalizes_to_type_families() {
+        // int annotation vs Integer sql type: same family.
+        assert!(
+            w303(
+                (MappedType::Int, None),
+                (MappedType::Int, Some(sql("Integer")))
+            )
+            .is_empty()
+        );
+        assert!(
+            w303(
+                (MappedType::Int, Some(sql("BigInteger"))),
+                (MappedType::Int, Some(sql("SmallInteger")))
+            )
+            .is_empty()
+        );
+        // str family: String / Text / Unicode.
+        assert!(
+            w303(
+                (MappedType::Str, Some(sql("String"))),
+                (MappedType::Str, Some(sql("Text")))
+            )
+            .is_empty()
+        );
+        // Optional is stripped.
+        assert!(
+            w303(
+                (MappedType::Optional(Box::new(MappedType::Int)), None),
+                (MappedType::Int, None)
+            )
+            .is_empty()
+        );
+        // Two different SqlTypes are no longer always "matching".
+        let msgs = w303(
+            (MappedType::Unknown("x".into()), Some(sql("String"))),
+            (MappedType::Int, Some(sql("Integer"))),
+        );
+        assert_eq!(
+            msgs,
+            vec!["Type mismatch: `author_id` is String but `users.id` is Integer".to_string()]
+        );
+        // Annotation str vs Integer column type.
+        assert_eq!(
+            w303(
+                (MappedType::Str, None),
+                (MappedType::Int, Some(sql("Integer")))
+            )
+            .len(),
+            1
+        );
+        // uuid vs int.
+        assert_eq!(
+            w303(
+                (MappedType::Int, None),
+                (MappedType::Unknown("x".into()), Some(sql("Uuid")))
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn w303_silent_when_a_side_is_unclassified() {
+        assert!(
+            w303(
+                (MappedType::Int, None),
+                (MappedType::Int, Some(sql("JSONB")))
+            )
+            .is_empty()
+        );
+        assert!(
+            w303(
+                (MappedType::ForwardRef("X".into()), None),
+                (MappedType::Int, None)
+            )
+            .is_empty()
+        );
+    }
+
+    // ── W201 uses resolved nullability only ───────────────────────────────────
+
+    #[test]
+    fn w201_ignores_stale_explicit_nullable_true_flag() {
+        let state = WorkspaceState::new();
+        let mut model = bare_model("Post", Some("posts"));
+        let mut col = fk_col("author_id", "users", "id", false);
+        col.args.nullable = false;
+        col.args.explicit_nullable_true = true;
+        model.columns.insert("author_id".to_string(), col);
+        let diags = check_file(&[model], &state);
+        assert!(!diags.iter().any(|d| code(d) == "SQLA-W201"), "{diags:?}");
     }
 
     // ── clean-blog baseline ───────────────────────────────────────────────────

@@ -96,7 +96,7 @@ class User(Base):
 
 Two models cannot own the same table — SQLAlchemy raises at mapper-configuration time. This fires when a model's `__tablename__` is already claimed in `table_index` by a *different* model.
 
-- **Triggers when** `model.table_name` is `Some(t)` and `table_index[t]` resolves to a model name other than this one.
+- **Triggers when** `model.table_name` is `Some(t)` and another model has the same identity — the same `(declarative root, schema, table)` triple. Models under different declarative roots (separate `MetaData`), or with different `{"schema": ...}` in `__table_args__`, own different tables and never collide.
 - **Message:** `` Duplicate table name `{table}` (also used by `{other_model}`) ``
 - **Range:** the model's `name_range`.
 - **Example:** the [duplicate-tablename](../foundations/E17-testing.md#duplicate-tablename) fixture — a second model also declaring `__tablename__ = "users"`.
@@ -133,7 +133,7 @@ class Post(Base):
 
 An `Index`, `UniqueConstraint`, or `PrimaryKeyConstraint` in `__table_args__` references columns by name; a name the model doesn't define is a typo that fails at table-creation. This fires per offending column string.
 
-- **Triggers when** a `TableArg` names a column not present in `model.columns`; one finding per unresolved column, using the parallel `column_ranges` ([E07 REQ-DATA-06](../foundations/E07-data-model.md)).
+- **Triggers when** a `TableArg` names a column that no column of the model (declared or inherited) has as its **database name** (`Column::db_name`: the `name=` override when given, else the attribute name); one finding per unresolved column, using the parallel `column_ranges` ([E07 REQ-DATA-06](../foundations/E07-data-model.md)).
 - **Message:** `` Column `{column}` not found on model `{model}` (in {kind}) ``
 - **Range:** the exact column-string range inside the `__table_args__` construct.
 - **Example:** the [table-arg-column-not-found](../foundations/E17-testing.md#table-arg-column-not-found) fixture — `Post.__table_args__` indexing a non-existent column.
@@ -146,7 +146,7 @@ class Post(Base):
     __table_args__ = (Index("ix_post_titel", "titel"),)   # ← SQLA-E105 on "titel"
 ```
 
-- **Detectability:** the column set is the model's own — no cross-file resolution — so an unmatched name is unambiguous. Matching is against the Python attribute name as written in the construct.
+- **Detectability:** the column set is the model's own plus its inherited bases — no cross-model resolution — so an unmatched name is unambiguous. Matching is against database column names: with `role_id = mapped_column(..., name="admin_role_id")`, `UniqueConstraint("admin_role_id")` is valid and `Index("role_id")` is not.
 
 ### 5.2 Columns & types (`SQLA-2xx`)
 
@@ -181,7 +181,7 @@ These rules resolve a `ForeignKey("table.column")` against the workspace index a
 
 A foreign key names a table; if no indexed model owns that table, the FK can never resolve. This fires only when the table is genuinely unknown.
 
-- **Triggers when** a column's `ForeignKeyRef.table` resolves to no model **and** the name is absent from both `table_index` and `model_index` ([E07](../foundations/E07-data-model.md)).
+- **Triggers when** a column's `ForeignKeyRef.table` resolves to no ORM model table, no Core `Table(...)` declaration, and no model class name ([E07](../foundations/E07-data-model.md)). A schema prefix (`"public.posts.id"`) is ignored when resolving: the table is the segment before the column.
 - **Message:** `` Foreign key references unknown table `{table}` ``
 - **Range:** the FK argument's `range` (the `"table.column"` literal).
 - **Example:** the [bad-fk](../foundations/E17-testing.md#bad-fk) fixture — `ForeignKey("user.id")` where the table is `users`.
@@ -198,7 +198,7 @@ author_id: Mapped[int] = mapped_column(ForeignKey("user.id"))
 
 The table resolved, but the column half of `"table.column"` isn't on it — a column-level typo. This fires when the target model exists but lacks the named column.
 
-- **Triggers when** the FK's table resolves to a model, but that model has no column matching `ForeignKeyRef.column`.
+- **Triggers when** the FK's table resolves to a model, but that model (declared or inherited columns) has no column whose **database name** is `ForeignKeyRef.column`. Core `Table(...)` targets are not checked.
 - **Message:** `` Column `{column}` not found on table `{table}` ``
 - **Range:** the FK argument's `range`.
 - **Example:** the [fk-column-not-found](../foundations/E17-testing.md#fk-column-not-found) fixture — `ForeignKey("users.uid")` where `users` has `id`, not `uid`.
@@ -209,13 +209,13 @@ author_id: Mapped[int] = mapped_column(ForeignKey("users.uid"))
 # ↑ SQLA-E302: `users` has no column `uid`
 ```
 
-- **Detectability:** the target model is resolved, so its column set is known and the miss is exact. Matching is against the target model's column keys.
+- **Detectability:** the target model is resolved, so its column set is known and the miss is exact. Matching is against the target model's database column names (`name=` override, else attribute name).
 
 **REQ-DIAG-08 — `SQLA-W303` fk-type-mismatch (warning).**
 
-A foreign-key column should share the type of the column it references; a `Mapped[str]` pointing at an integer primary key is a join waiting to break. This fires when both sides have a known, comparable type and the base types differ.
+A foreign-key column should share the type of the column it references; a `Mapped[str]` pointing at an integer primary key is a join waiting to break. This fires when both sides have a known type family and the families differ.
 
-- **Triggers when** the FK resolves to a target column, and the two columns' base types (the inner type for an `Optional`) are both classifiable and unequal.
+- **Triggers when** the FK resolves to a target column, and both columns map to a type family and the families differ. Each side uses its SQL type (`Integer`, `String(50)`, `Uuid`, …) when given, else its annotation (inner type for an `Optional`). Families: integer (`int`, `Integer`, `BigInteger`, `SmallInteger`), string (`str`, `String`, `Text`, `Unicode`, `UnicodeText`, `VARCHAR`), uuid, float/numeric (`float`, `Float`, `Numeric`, `Decimal`), bool, datetime/date.
 - **Message:** `` Type mismatch: `{column}` is {own_type} but `{table}.{target_col}` is {target_type} ``
 - **Range:** the FK argument's `range`.
 - **Example:** the [fk-type-mismatch](../foundations/E17-testing.md#fk-type-mismatch) fixture — `Post.author_id` declared `Mapped[str]` against integer `users.id`.
@@ -226,7 +226,7 @@ author_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
 # ↑ SQLA-W303: author_id is str but users.id is Integer
 ```
 
-- **Detectability:** we compare *base* types, so `Mapped[Optional[int]]` matches `Mapped[int]`. When either side resolves to `MappedType::Unknown` — an unclassifiable or custom type — the comparison is skipped entirely and no finding is emitted (P4). It is a warning, not an error, because compatible-but-differently-spelled types do exist; the rule only flags clear mismatches.
+- **Detectability:** we compare *families*, so `Mapped[Optional[int]]` matches `Mapped[int]` and `Integer` matches `BigInteger`. When either side is unclassifiable (an unknown or custom type, a forward reference) the comparison is skipped entirely and no finding is emitted (P4). It is a warning, not an error, because compatible-but-differently-spelled types do exist; the rule only flags clear mismatches.
 
 ### 5.4 Relationships (`SQLA-4xx`)
 
@@ -236,7 +236,7 @@ This is the richest class. A `relationship(...)` wires two models together, and 
 
 A relationship must target a model the index knows. This fires when the resolved `target_model` matches no indexed model.
 
-- **Triggers when** `rel.target_model` is absent from `model_index`.
+- **Triggers when** `rel.target_model` is absent from the model index.
 - **Message:** `` Relationship target model `{target}` not found ``
 - **Range:** `rel.target_range` when present, else `rel.name_range`.
 - **Example:** the [rel-target-not-found](../foundations/E17-testing.md#rel-target-not-found) fixture — `relationship("Auther")`.
@@ -323,7 +323,7 @@ author: Mapped["User"] = relationship("Account", back_populates="posts")
 
 A scalar relationship with no `secondary` join table needs a foreign key somewhere linking the two models, or SQLAlchemy can't infer the join. This fires when no such FK can be found on either side and no naming-convention column suggests one.
 
-- **Triggers when** `rel.is_list` is `false`, `rel.secondary` is `None`, the target model is indexed and resolves, both models have known table names, and **none** of the following holds: this model has a column whose FK targets the other's table or model name; the target model has a column whose FK targets this model's table or name; this model has a column literally named `{rel_name}_id` or `{target_model_lowercased}_id`.
+- **Triggers when** `rel.is_list` is `false`, `rel.secondary` is `None`, `rel.primaryjoin` is `None` (an explicit join condition supplies the link), the target model is indexed and resolves, and **none** of the following holds: this model (declared or inherited) has a column whose FK targets the other's table or model name; the target model has a column whose FK targets this model's table or name; this model has a column literally named `{rel_name}_id` or `{target_model_lowercased}_id`.
 - **Message:** `` No foreign key column found linking `{model}` to `{target}` — consider adding one or using `secondary` ``
 - **Range:** `rel.name_range`.
 - **Example:** the [missing-fk-for-relationship](../foundations/E17-testing.md#missing-fk-for-relationship) fixture — a relationship whose two models share no FK.
@@ -360,7 +360,7 @@ user: Mapped["User"] = relationship(uselist=False, back_populates="profile")
 
 The `cascade=` string is a comma-separated set of known tokens; a misspelling silently does nothing. This fires per unrecognized token.
 
-- **Triggers when** `rel.cascade` splits on commas into a token not in the valid set: `save-update`, `merge`, `expunge`, `delete`, `delete-orphan`, `refresh-expire`, `all`. One finding per bad token; empty tokens are ignored.
+- **Triggers when** `rel.cascade` splits on commas into a token not in the valid set: `save-update`, `merge`, `expunge`, `delete`, `delete-orphan`, `refresh-expire`, `all`, `none`. One finding per bad token; empty tokens are ignored.
 - **Message:** `` Unknown cascade option `{token}` ``
 - **Range:** `rel.cascade_range` when present, else `rel.full_range`.
 - **Example:** the [unknown-cascade](../foundations/E17-testing.md#unknown-cascade) fixture — `cascade="all, delete-orphen"`.
@@ -394,8 +394,8 @@ posts: Mapped[list["Post"]] = relationship(cascade="save-update, delete-orphan")
 
 Relationships that loop back on themselves through more than two models can produce surprising cascade and load behavior. This fires when a directed cycle longer than two models is found among the relationships that are *not* declared as `back_populates` pairs (those are intentional bidirectional links and are excluded).
 
-- **Triggers when** a depth-first walk of the relationship graph — nodes are models, edges are relationships whose `back_populates` is `None` — finds a cycle whose length exceeds two models. One finding is emitted on each edge in the cycle, so every participating relationship is flagged.
-- **Message:** `` Circular relationship detected: {A → B → C → A} `` (the cycle path, arrow-joined).
+- **Triggers when** the relationship graph of one file — nodes are models, edges are relationships whose `back_populates` is `None` and whose target is a model of the same file — has a strongly-connected group (Tarjan) of three or more models. One finding is emitted on every edge inside such a group, so every participating relationship is flagged. Output is deterministic: adjacency is sorted by model name and findings are ordered by (model, relationship) name. Two-model loops and self-references are not flagged.
+- **Message:** `` Circular relationship detected: {A → B → C → A} `` (the shortest cycle through that edge, arrow-joined, starting and ending at the edge's source model).
 - **Range:** each cycle edge's relationship `name_range`.
 - **Example:** the [circular-relationship](../foundations/E17-testing.md#circular-relationship) fixture — three models whose non-`back_populates` relationships form a loop.
 
@@ -672,6 +672,8 @@ Performance budgets, observability, accessibility, permissions, and rollout are 
 - **Related:** [F02-best-practice-lints](F02-best-practice-lints.md) — the best-practice rules sharing this engine and the rest of the `1xx`–`4xx` classes; [F11-code-actions](F11-code-actions.md) — the quick-fixes that repair these findings (byte-identical to `check --fix`); [F13-alembic-support](F13-alembic-support.md) — the Alembic diagnostics on the same engine; [F14-cli-linter](F14-cli-linter.md) — the headless `check` that prints these findings; [E17-testing](../foundations/E17-testing.md) — the per-code fixtures and the CLI/server parity rule; [E29-e2e-testing](../foundations/E29-e2e-testing.md) — the harness and the inherited protocol-conformance journeys.
 
 ## 17. Changelog
+
+- **2026-12-01** — v0.3: Aligned the spec with the implementation and fixed false positives. E105/E302 match **database** column names (`name=` override), inherited columns included; E301 accepts Core `Table(...)` targets and schema-qualified FKs; E102 keys on `(declarative root, schema, table)`; W303 compares type *families* (SQL type first, else annotation), silent on unclassified types; W402 stays silent when the counterpart omits `back_populates`; H406 is silent when `primaryjoin` is set; W408 accepts `none`; H410 is deterministic (Tarjan, groups of three or more models) and names the cycle path; message texts and ranges for E302, W303, E401, W402, W403, W404, W405, H406, H407, H410 match §5.
 
 - **2026-06-18** — Approved.
 - **2026-06-18** — v0.2: Noted in §8 that correctness findings carry diagnostic **tags** per the [E16](../foundations/E16-conventions.md) model so the tag plumbing is exercised uniformly with F02 — F01 codes mostly set only `Fixable` when a quick-fix exists, and none are `Deprecated`/`Unnecessary`.
