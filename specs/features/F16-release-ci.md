@@ -277,7 +277,7 @@ The job computes the macOS binary's `sha256`, taps `alex-oleshkevich/homebrew-ta
 ```yaml
   publish-homebrew:
     needs: release
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     env:
       HOMEBREW_GITHUB_TOKEN: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
     steps:
@@ -448,6 +448,7 @@ Release is where `sqlalchemy-lsp`'s supply chain lives, so this is the section t
 
 ## 16. Changelog
 
+- **2026-12-01** — `publish-homebrew` runs on `ubuntu-latest` (Homebrew is preinstalled there): on `macos-latest` the job sat in the runner queue until it was cancelled, failing the v0.3.0 release run even though the step is skipped without `HOMEBREW_GITHUB_TOKEN`.
 - **2026-12-01** — v0.2: spec aligned with the shipped pipeline. (1) PyPI wheels are published (`build-wheels` + `publish-pypi`), reversing OQ-REL-1's "no PyPI"; (2) the coverage floor is the enforced 75% line coverage (REQ-REL-03), with the rationale above; (3) the AUR secret keeps its configured name `AUR_SSH_PRIVATE_KEY` (mapped to `env.AUR_SSH_KEY`), and `publish-aur` skips when it is unset (REQ-REL-08); (4) `publish-homebrew` exists, gated on `HOMEBREW_GITHUB_TOKEN` (REQ-REL-09) and asserted by `release_assets` (REQ-REL-10); (5) the README carries the macOS Gatekeeper `xattr` note (REQ-REL-07); (6) the e2e job keeps the debug binary (see E29) and uploads the JUnit report and tracing log on failure; (7) `qa.yml` runs `scripts/check-feature-imports.sh` (E16 REQ-CONV-09).
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft: the `qa.yml` gate (fmt/clippy/test/`llvm-cov` coverage floor/e2e over MSRV 1.85 + stable, where a failing test *or* an uncovered requirement blocks merge), the `release.yml` tag-triggered build matrix over five targets with per-platform checksums, the tag↔`Cargo.toml` version-parity gate, the GitHub Release packaging binaries + checksums + the Zed extension, the `publish-aur` job (→ `ssh://aur@aur.archlinux.org/sqlalchemy-lsp.git`, gated on `AUR_SSH_KEY`), the `publish-homebrew` job (`brew bump-formula-pr` against `homebrew-tap`, gated on a token), the `release_assets` test, and the §11 Testing + §12 E2E (incl. the dry-run release and version-gate paths) + §13.1 Security (secrets only via the CI secret store, never logged). Records the no-crates.io/no-PyPI, AUR+Homebrew, and unsigned-macOS decisions. No §6 UI Mockups and no §13.2 Accessibility — F16 is CI/packaging with no rendered surface (constitution §4.6).

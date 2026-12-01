@@ -169,7 +169,7 @@ jobs:
 
   publish-homebrew:
     needs: release
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     env:
       HOMEBREW_GITHUB_TOKEN: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
     steps:
