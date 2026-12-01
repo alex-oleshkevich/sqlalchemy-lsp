@@ -447,5 +447,3 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft. Specified curated signatures for `ForeignKey`, `relationship`, `mapped_column`, and the Alembic `op.*` operations, the statically-synthesized model-constructor signature (columns → typed parameters, nullable/default → optional, keyword-aware highlighting), the active-parameter comma count, and the companion-gate negative contract (REQ-SIG-11); ported the signature templates from the legacy signature-help handler; added the §6 popover mockups and the §7 dispatch decision tree.
 - **2026-12-01** — Signature-help review fixes: the active parameter is computed over the whole call across continuation lines, ignoring commas inside brackets, braces, nested calls, strings and comments (REQ-SIG-03); no `Optional[Optional[…]]` in constructor labels (REQ-SIG-08); kwarg-based active parameter is clamped and exact-matched, also for `mapped_column` (REQ-SIG-09); `alter_column` gains `server_default=` (REQ-SIG-10); the constructor includes inherited columns, base columns first (REQ-SIG-07).
-</content>
-</invoke>
