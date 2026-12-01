@@ -86,7 +86,7 @@ All 27 rules are implemented in `src/features/f02.rs` (`SQLA-W502`, `I503`, `W50
 - **`SQLA-I207`** checks the model's own columns only (inherited columns are reported on their declaring class).
 - **`SQLA-W305`** fires on a relationship without `foreign_keys=`/`primaryjoin=` when the model has a multi-column `ForeignKeyConstraint` referring to the target table. Several single-column FKs to the target are `SQLA-W304`'s case.
 - **`SQLA-H412`** matches `secondary=` (identifier or string) against Core `Table("name", ...)` declarations by table name; a column without a `ForeignKey` counts as a data column.
-- **`SQLA-H416`** matches a `viewonly=True` relationship's name against any file's recorded write sites (`attribute_writes`); the receiver is not checked.
+- **`SQLA-H416`** matches a `viewonly=True` relationship's name against recorded write sites (`attribute_writes`) in files whose text names the model class as an identifier (the model's own file, or one that imports or uses it); the receiver expression itself is not typed.
 - **`SQLA-H601`** looks for `<name>.expression` / `<name>.inplace.expression` among the class's decorated methods.
 - **`SQLA-H602`** reports a proxy whose relationship is not on the model (inherited included) or whose attribute is not a column, relationship, method or proxy of the target model; silent when the target model cannot be resolved.
 - **`SQLA-H603`** parses every string argument of `validates(...)` and fires once per name that is a list relationship while `include_removes=True` is absent.
@@ -825,6 +825,7 @@ Accessibility (§13.2) is N/A — F02 is a pure-data diagnostics feature with no
 
 ## 17. Changelog
 
+- **2026-12-01** — v0.10: `SQLA-H416` counts a write only from a file that names the model class, so `self.user = …` in an unrelated class no longer fires (octo: 3 → 1, the remaining one a real write to a viewonly collection).
 - **2026-12-01** — v0.9: Documented the implemented narrowings (W304 both directions + schema prefix, W411 scalar-only, H414 one-to-one skip, H106 on `ForeignKeyConstraint`), fixed `SQLA-H206` to treat `String(length=…)` as a length, and ordered output by range then code (§5.1). Added W413/W404 non-overlap, H206 and W304 tests.
 - **2026-12-01** — v0.8: `SQLA-I506` (missing-repr) now ships off by default ([ADR-012](../decisions/ADR-012-default-off-missing-repr.md)); the F02 off-by-default set is now six rules, 21 of 27 on (§5.1, REQ-LINT-01, REQ-LINT-24, §6 catalog). `SQLA-H107` reviewed and kept on (REQ-LINT-04). A bare `# noqa` is no longer reported as `SQLA-W901` (§10, AC-08; [E15 REQ-CFG-10](../foundations/E15-app-config.md)).
 - **2026-12-01** — Implementation pass: added "Implementation status" (§5.1) documenting every rule's concrete trigger. `SQLA-W304`/`W411` honor `primaryjoin=`; `SQLA-H106` honors a base `naming_convention`; `SQLA-W203` suggests `dict`/`set` for those literals; `SQLA-H205` reads `DateTime(timezone=True)` and legacy `Column(DateTime)`; `SQLA-H107`, `H206`, `I207`, `W305`, `H412`, `H416`, `H601`, `H602`, `H603` are now implemented; `SQLA-H206` is gated on `mysql`/`mariadb`/`oracle`/`mssql`.

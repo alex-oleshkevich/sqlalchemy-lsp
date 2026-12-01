@@ -9,6 +9,7 @@ use tower_lsp_server::ls_types::{
 use super::f02_modern;
 use crate::{
     model::types::{Column, ForeignKeyRef, MappedType, Model, Relationship},
+    parsing::python::mentions_ident,
     state::WorkspaceState,
 };
 
@@ -664,11 +665,17 @@ fn h416_viewonly_write(
     if rel.viewonly != Some(true) {
         return;
     }
+    // A write counts only from a file that names the model class: `self.user = ...` in an
+    // unrelated class elsewhere is not a write to `Survey.user` (P4: stay conservative).
     let written = state.file_facts.iter().any(|e| {
         e.value()
             .attribute_writes
             .iter()
             .any(|(attr, _)| *attr == rel.name)
+            && state
+                .file_sources
+                .get(e.key())
+                .is_some_and(|src| mentions_ident(&src, &model.name))
     });
     if written {
         out.push(diag(
@@ -1618,12 +1625,22 @@ mod tests {
         r.viewonly = Some(true);
         m.relationships.insert("all_posts".into(), r);
         assert!(!has(&run(&[m.clone()], &state, None), "SQLA-H416"));
+        let app = uri("file:///app.py");
         state.update_facts(
-            &uri("file:///app.py"),
+            &app,
             FileFacts {
                 attribute_writes: vec![("all_posts".into(), def_range())],
                 ..Default::default()
             },
+        );
+        // A write from a file that never names `User` is someone else's attribute.
+        state
+            .file_sources
+            .insert(app.clone(), "self.all_posts = []\n".into());
+        assert!(!has(&run(&[m.clone()], &state, None), "SQLA-H416"));
+        state.file_sources.insert(
+            app,
+            "from models import User\nUser().all_posts.append(p)\n".into(),
         );
         assert!(has(&run(&[m.clone()], &state, None), "SQLA-H416"));
         m.relationships.get_mut("all_posts").unwrap().viewonly = None;

@@ -16,6 +16,15 @@ pub fn has_alembic_indicators(source: &str) -> bool {
     source.contains("from alembic") || source.contains("import alembic")
 }
 
+/// `text` contains `name` as a whole identifier (not as part of a longer one).
+pub(crate) fn mentions_ident(text: &str, name: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(name).any(|(i, m)| {
+        !text[..i].chars().next_back().is_some_and(is_ident)
+            && !text[i + m.len()..].chars().next().is_some_and(is_ident)
+    })
+}
+
 /// Extract the UTF-8 text of a tree-sitter node from the original source bytes.
 pub fn node_text<'a>(node: tree_sitter::Node, source: &'a [u8]) -> &'a str {
     std::str::from_utf8(&source[node.start_byte()..node.end_byte()]).unwrap_or("")

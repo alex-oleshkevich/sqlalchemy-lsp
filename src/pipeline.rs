@@ -22,7 +22,7 @@ use crate::{
     parsing::{
         extractor::{AliasDef, extract_annotated_aliases, extract_classes},
         facts::extract_file_facts,
-        python::{has_alembic_indicators, has_sqlalchemy_indicators},
+        python::{self, has_alembic_indicators, has_sqlalchemy_indicators},
     },
     state::WorkspaceState,
 };
@@ -308,15 +308,6 @@ pub fn changed_alias_names(state: &WorkspaceState, uri: &Uri, new: &AliasMap) ->
     out
 }
 
-/// `text` contains `name` as a whole identifier (not as part of a longer one).
-fn mentions_ident(text: &str, name: &str) -> bool {
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    text.match_indices(name).any(|(i, m)| {
-        !text[..i].chars().next_back().is_some_and(is_ident)
-            && !text[i + m.len()..].chars().next().is_some_and(is_ident)
-    })
-}
-
 /// Files other than `uri` whose stored text mentions one of the alias `names` as an
 /// identifier (a cheap text check): their extraction may depend on it. `file_sources` holds
 /// exactly the indexed and open files, and no other map is touched while its shards are locked.
@@ -327,7 +318,7 @@ pub fn alias_dependents(state: &WorkspaceState, uri: &Uri, names: &[String]) -> 
     state
         .file_sources
         .iter()
-        .filter(|e| e.key() != uri && names.iter().any(|n| mentions_ident(e.value(), n)))
+        .filter(|e| e.key() != uri && names.iter().any(|n| python::mentions_ident(e.value(), n)))
         .map(|e| e.key().clone())
         .collect()
 }
