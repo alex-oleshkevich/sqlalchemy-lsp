@@ -66,6 +66,13 @@ impl Model {
         self.columns.values().chain(self.inherited.columns.values())
     }
 
+    /// A column (declared or inherited) by its SQLAlchemy key (`table.c.<key>`): `table_key`
+    /// when written, else the database name.
+    pub fn column_by_key(&self, key: &str) -> Option<&Column> {
+        self.all_columns()
+            .find(|c| c.table_key.as_deref().unwrap_or_else(|| c.db_name()) == key)
+    }
+
     /// A relationship declared on the model or inherited from any base.
     pub fn relationship(&self, name: &str) -> Option<&Relationship> {
         self.relationships
@@ -102,6 +109,9 @@ pub struct Mixin {
 pub struct Column {
     pub name: String,
     pub key: Option<String>,
+    /// SQLAlchemy's `Column.key`: the `key=` keyword of `Column(...)` / `mapped_column(...)`, the
+    /// name the column goes by in `table.c` (and in `ForeignKey("t.key")`). None when not written.
+    pub table_key: Option<String>,
     pub mapped_type: MappedType,
     pub args: ColumnArgs,
     pub foreign_key: Option<ForeignKeyRef>,
@@ -123,6 +133,68 @@ impl Column {
     pub fn db_name(&self) -> &str {
         self.key.as_deref().unwrap_or(&self.name)
     }
+}
+
+/// Python's C3 linearization of the ancestors of a class whose direct bases are `bases`
+/// (the class itself excluded), nearest first. `parents` yields the direct bases of a class,
+/// in written order. `None` when the hierarchy has no consistent linearization (or is cyclic).
+pub fn c3_order<K: Clone + PartialEq>(
+    bases: &[K],
+    parents: &mut dyn FnMut(&K) -> Vec<K>,
+) -> Option<Vec<K>> {
+    fn lin<K: Clone + PartialEq>(
+        k: &K,
+        parents: &mut dyn FnMut(&K) -> Vec<K>,
+        stack: &mut Vec<K>,
+        memo: &mut Vec<(K, Vec<K>)>,
+    ) -> Option<Vec<K>> {
+        if let Some((_, l)) = memo.iter().find(|(m, _)| m == k) {
+            return Some(l.clone());
+        }
+        if stack.contains(k) {
+            return None;
+        }
+        stack.push(k.clone());
+        let ps = parents(k);
+        let mut seqs = Vec::with_capacity(ps.len() + 1);
+        for p in &ps {
+            seqs.push(lin(p, parents, stack, memo)?);
+        }
+        seqs.push(ps);
+        let mut out = vec![k.clone()];
+        out.extend(merge(seqs)?);
+        stack.pop();
+        memo.push((k.clone(), out.clone()));
+        Some(out)
+    }
+    fn merge<K: Clone + PartialEq>(mut seqs: Vec<Vec<K>>) -> Option<Vec<K>> {
+        let mut out = Vec::new();
+        loop {
+            seqs.retain(|s| !s.is_empty());
+            if seqs.is_empty() {
+                return Some(out);
+            }
+            let cand = seqs
+                .iter()
+                .map(|s| &s[0])
+                .find(|c| !seqs.iter().any(|s| s[1..].contains(c)))?
+                .clone();
+            for s in seqs.iter_mut() {
+                if s[0] == cand {
+                    s.remove(0);
+                }
+            }
+            out.push(cand);
+        }
+    }
+    let mut stack = Vec::new();
+    let mut memo = Vec::new();
+    let mut seqs = Vec::with_capacity(bases.len() + 1);
+    for b in bases {
+        seqs.push(lin(b, parents, &mut stack, &mut memo)?);
+    }
+    seqs.push(bases.to_vec());
+    merge(seqs)
 }
 
 /// Boolean flags and the default expression from `mapped_column(...)`.
@@ -206,6 +278,9 @@ pub struct ForeignKeyRef {
     /// last dot); `None` when the reference is not written verbatim at `range` (an alias-supplied
     /// FK, an escaped or multi-line literal).
     pub halves: Option<(Range, Range)>,
+    /// True when written as an attribute/expression (`ForeignKey(User.id)`, `ForeignKey(users.c.id)`),
+    /// false for a string literal.
+    pub attribute: bool,
 }
 
 /// A `Model.column` reference parsed from a `foreign_keys="[Model.col]"` string.

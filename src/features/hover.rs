@@ -1362,6 +1362,7 @@ mod tests {
 
     fn simple_model(name: &str, table: &str, col_name: &str) -> Model {
         let col = Column {
+            table_key: None,
             name: col_name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -1473,8 +1474,10 @@ mod tests {
             raw_text: "users.id".to_string(),
             range: fk_range,
             halves: None,
+            attribute: false,
         };
         let col = Column {
+            table_key: None,
             name: "author_id".to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -1530,8 +1533,10 @@ mod tests {
             raw_text: "missing_table.id".to_string(),
             range: fk_range,
             halves: None,
+            attribute: false,
         };
         let col = Column {
+            table_key: None,
             name: "ref_id".to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -1821,8 +1826,10 @@ mod tests {
             raw_text: "users.id".to_string(),
             range: fk_range,
             halves: None,
+            attribute: false,
         };
         let col = Column {
+            table_key: None,
             name: "author_id".to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -1870,6 +1877,7 @@ mod tests {
 
     fn model_with_name_at(model_name: &str, table: &str, name_line: u32) -> Model {
         let col = Column {
+            table_key: None,
             name: "id".to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -2064,6 +2072,7 @@ mod tests {
 
     fn mk_col(name: &str, line: u32) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -2101,6 +2110,7 @@ mod tests {
             raw_text: "User.id".to_string(),
             range: rng(0, 15, 0, 22),
             halves: None,
+            attribute: true,
         });
         state.update_file(&post_uri, vec![post]);
         state
@@ -2143,6 +2153,7 @@ mod tests {
             raw_text: "User.id".to_string(),
             range: rng(0, 15, 0, 22),
             halves: None,
+            attribute: true,
         });
         let u = uri("file:///post.py");
         let md = column_card(&u, &post, Owner::Model, "author_id", &state);
@@ -2199,6 +2210,7 @@ mod tests {
                 raw_text: "nodes.id".into(),
                 range: rng(line, 20, line, 30),
                 halves: None,
+                attribute: false,
             });
             node.columns.insert(n.into(), c);
         }

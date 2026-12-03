@@ -856,6 +856,7 @@ mod tests {
 
     fn pk_col(name: &str) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -883,6 +884,7 @@ mod tests {
 
     fn plain_col(name: &str) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Str,
@@ -1137,6 +1139,7 @@ mod tests {
                 raw_text: "users.id".to_string(),
                 range: def_range(),
                 halves: None,
+                attribute: false,
             });
             post.columns.insert(col_name.to_string(), col);
         }
@@ -1165,6 +1168,7 @@ mod tests {
                 raw_text: "users.id".to_string(),
                 range: def_range(),
                 halves: None,
+                attribute: false,
             });
             post.columns.insert(col_name.to_string(), col);
         }
@@ -1344,6 +1348,7 @@ mod tests {
             raw_text: format!("{table}.id"),
             range: def_range(),
             halves: None,
+            attribute: false,
         });
         c
     }
@@ -1560,6 +1565,7 @@ mod tests {
                     raw_text: format!("parent.{c}"),
                     range: def_range(),
                     halves: None,
+                    attribute: false,
                 })
                 .into(),
         });
@@ -1586,6 +1592,7 @@ mod tests {
                 raw_text: format!("{t}.id"),
                 range: def_range(),
                 halves: None,
+                attribute: false,
             }),
             range: def_range(),
         };

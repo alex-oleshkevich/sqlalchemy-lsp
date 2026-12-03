@@ -2203,6 +2203,7 @@ mod tests {
 
     fn col(name: &str, key: Option<&str>) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: key.map(str::to_string),
             mapped_type: MappedType::Str,
@@ -2472,6 +2473,7 @@ mod tests {
                 "delete-orphan",
                 "refresh-expire",
                 "all",
+                "none",
                 "all, delete-orphan",
                 "save-update, merge",
             ]

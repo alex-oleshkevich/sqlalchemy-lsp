@@ -454,6 +454,7 @@ mod tests {
 
     fn simple_col(name: &str, name_rng: Range) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -511,6 +512,7 @@ mod tests {
             raw_text: "users.id".into(),
             range: fk_range,
             halves: None,
+            attribute: false,
         };
         let mut col = simple_col("author_id", rng(3, 4, 3, 13));
         col.foreign_key = Some(fk);
@@ -540,6 +542,7 @@ mod tests {
             raw_text: "users.missing_col".into(),
             range: fk_range,
             halves: None,
+            attribute: false,
         };
         let mut col = simple_col("x_id", rng(3, 4, 3, 8));
         col.foreign_key = Some(fk);
@@ -711,6 +714,7 @@ mod tests {
             raw_text: "ghost_table.id".into(),
             range: fk_range,
             halves: None,
+            attribute: false,
         };
         let mut col = simple_col("ref_id", rng(3, 4, 3, 10));
         col.foreign_key = Some(fk);
@@ -875,6 +879,7 @@ mod tests {
             raw_text: "users.id".into(),
             range: rng(3, 30, 3, 45),
             halves: None,
+            attribute: false,
         });
         let mut post = simple_model("Post", "posts", &[]);
         post.columns.insert("author_id".into(), col);
@@ -984,6 +989,7 @@ mod tests {
             raw_text: "users.id".into(),
             range: rng(3, 30, 3, 45),
             halves: None,
+            attribute: false,
         });
         let mut post = simple_model("Post", "posts", &[]);
         post.columns.insert("author_id".into(), col);

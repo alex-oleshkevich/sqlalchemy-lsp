@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.1   ·   **Last updated:** 2026-06-18
+> **Version:** 0.1   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** Where code lives in the `src/` tree and which way dependencies point — the source layout every module follows, and the test split that mirrors it.
 >
@@ -60,6 +60,7 @@ src/
 ├── lib.rs             # crate root (modules shared by the binary and integration tests)
 ├── server.rs          # impl LanguageServer for Backend — every request/notification handler
 ├── state.rs           # WorkspaceState, DocumentState, the model/table/revision indexes (E07)
+├── query.rs           # shared read-side helpers over state: ranges, module paths, reference sites
 ├── pipeline.rs        # pass 1 / pass 2 / raw diagnostics and the workspace scan shared by server and CLI (E01)
 ├── config.rs          # three-source config load, scope filter, `# noqa` parsing (E15)
 ├── codes.rs           # the SQLA-* code registry (E15 REQ-CFG-14)
@@ -76,12 +77,16 @@ src/
 │   ├── mod.rs         # MigrationFile, OpCall, TableRef, ColumnRef, DownRevision
 │   └── extractor.rs   # tree-sitter walk of revision/down_revision/op.* calls
 │
-├── features/          # pure-function LSP capabilities (F03–F21)
+├── features/          # pure-function LSP capabilities (F03–F25)
 │   ├── completion.rs       hover.rs            definition.rs
 │   ├── references.rs       rename.rs           symbols.rs
 │   ├── signature_help.rs   inlay_hints.rs      code_action.rs
 │   ├── code_lens.rs        document_link.rs
 │   ├── f01.rs / f02.rs / f02_modern.rs / alembic_diag.rs / model_migration.rs  # rule families: SQLA-* findings (F01/F02/F13/F20)
+│   ├── semantic_tokens.rs    # string-literal tokens: SQLAlchemy/Alembic names that resolve (F22)
+│   ├── document_highlight.rs # same-file highlights of a name's reference sites (F23)
+│   ├── selection_range.rs    # expanding selection through string-literal reference sites (F24)
+│   ├── type_hierarchy.rs     # opt-in model/mixin/base hierarchy (F25)
 │   └── schema.rs      # ER-diagram rendering for the schema command (F12)
 │
 ├── cli/               # headless subcommands (F14)
@@ -103,6 +108,7 @@ A one-line tour, so you know where to look before you open a file:
 - **`main.rs`** — the clap entry point. It parses subcommands, and with no subcommand defaults to `lsp --stdio`. It picks the transport, initializes `tracing` (to stderr or `log_file`, never stdout), and hands off to the server or a CLI command.
 - **`server.rs`** — the one place the `LanguageServer` trait is implemented. Each handler is thin: it pulls state, calls the matching pure function in `features/`, and returns the response. Notification serialization per URI and `spawn_blocking` for parsing live here ([E01](E01-architecture.md)).
 - **`state.rs`** — the `WorkspaceState`: the `DashMap` of open documents and the model/table/revision indexes every feature reads ([E07](E07-data-model.md)).
+- **`query.rs`** — the shared read-side helpers over `state`: range and position conversion, module-path derivation, and the reference-site read model ([E07](E07-data-model.md)). Features import these rather than keeping local copies.
 - **`pipeline.rs`** — the passes themselves: pass 1 (`run_pass1`), pass 2 (`run_pass2`/`compute_pass2`/`compute_raw_diagnostics`) and the workspace scan (`build_workspace_index`) that both `server.rs` and `cli/` call, so they can never disagree ([E01](E01-architecture.md)).
 - **`config.rs`** — loads the config sources in precedence order, owns the `ScopeFilter`, and parses `# noqa` comments (`unused_noqa`, SQLA-W901) ([E15](E15-app-config.md)).
 - **`codes.rs`** — the `SQLA-*` code registry: rule name, default severity, default-on ([E15](E15-app-config.md)).
@@ -118,7 +124,7 @@ The whole point of grouping by responsibility is to make the dependency directio
 
 **REQ-FOLD-02 — Dependencies flow downward; features never call each other.**
 
-`util` depends on nothing internal — it is the floor. `model` and `config` sit on `util`. `parsing`, `alembic`, and `state` depend on `model`, `config`, and `util`. The `features/` modules depend on everything below them — `state`, `parsing`, `alembic`, `model`, `config`, `util` — but **never on each other**. Each feature is a pure function of the state ([E01](E01-architecture.md)), so a feature calling another feature would smuggle in hidden coupling and break that contract. `server.rs` and `cli/` sit on top, wiring requests to features.
+`util` depends on nothing internal — it is the floor. `model` and `config` sit on `util`. `parsing`, `alembic`, and `state` depend on `model`, `config`, and `util`. `query` depends on `state` and the foundations below it, and is the layer features read through. The `features/` modules depend on everything below them — `query`, `state`, `parsing`, `alembic`, `model`, `config`, `util` — but **never on each other**. Each feature is a pure function of the state ([E01](E01-architecture.md)), so a feature calling another feature would smuggle in hidden coupling and break that contract. `server.rs` and `cli/` sit on top, wiring requests to features.
 
 **REQ-FOLD-03 — Shared logic moves down, never sideways.**
 
@@ -171,6 +177,7 @@ flowchart TD
     cli[cli/]
     features[features/]
     state[state.rs]
+    query[query.rs]
     parsing[parsing/]
     alembic[alembic/]
     model[model/]
@@ -182,6 +189,8 @@ flowchart TD
     server --> features
     cli --> features
     features --> state
+    features --> query
+    query --> state
     features --> parsing
     features --> alembic
     state --> model
@@ -196,7 +205,7 @@ flowchart TD
     classDef found fill:#fff3e0,stroke:#e65100;
     class main,server,cli top;
     class features feat;
-    class state,parsing,alembic,model,config,util found;
+    class query,state,parsing,alembic,model,config,util found;
 ```
 
 The rule reads off the diagram directly: no arrow ever points sideways within `features/`, and no foundation module points up at a feature.
@@ -230,6 +239,7 @@ The hint-building logic is a new capability, so it lives in `features/inlay_hint
 
 ## 10. Changelog
 
+- **2026-12-03** — `query.rs` added to §5.1/§5.2 as the shared read-side layer over `state.rs`. `features/` gained `semantic_tokens.rs`, `document_highlight.rs`, `selection_range.rs`, and `type_hierarchy.rs` ([F22](../features/F22-semantic-tokens.md), [F23](../features/F23-document-highlight.md), [F24](../features/F24-selection-range.md), [F25](../features/F25-type-hierarchy.md)).
 - **2026-12-01** — §5.1/§5.2 layout updated to the real tree: `codes.rs`, `pipeline.rs`, `parsing/facts.rs`, `cli/schema.rs`, `lib.rs`, `code_lens.rs`/`document_link.rs`/`model_migration.rs`; `# noqa` parsing lives in `config.rs`; no `features/diagnostics.rs` (the shared engine is `pipeline.rs`).
 - **2026-06-18** — Approved.
 - **2026-06-17** — Initial draft: the `parsing` / `model` / `alembic` / `features` / `cli` / `util` layout, the downward-only layering rule, the new `cli/` tree and `util/` floor relative to legacy, the unit/integration/e2e test split, and the generated-file and fixture rules.

@@ -725,6 +725,7 @@ mod tests {
     ) -> Column {
         let r = rng(line, 4, line, 40);
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: mt,
@@ -745,6 +746,7 @@ mod tests {
                 raw_text: format!("{t}.{c}"),
                 range: r,
                 halves: None,
+                attribute: t.starts_with(char::is_uppercase),
             }),
             doc: None,
             name_range: r,

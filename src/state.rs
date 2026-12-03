@@ -8,7 +8,7 @@ use tree_sitter::Tree;
 use crate::alembic::MigrationFile;
 use crate::config::Config;
 use crate::model::types::{
-    Attributes, Column, FileFacts, ForeignKeyRef, Mixin, Model, ModelLocation,
+    Attributes, Column, FileFacts, ForeignKeyRef, Mixin, Model, ModelLocation, Range, c3_order,
 };
 use crate::parsing::extractor::AliasDef;
 
@@ -23,6 +23,9 @@ pub struct WorkspaceState {
     pub file_facts: DashMap<Uri, FileFacts>,
     pub model_index: DashMap<String, ModelLocation>,
     pub table_index: DashMap<String, String>,
+    /// Table name → every (file, class name) mapping it, so a schema-qualified lookup can tell
+    /// same-named tables apart (`table_index` keeps one owner per name).
+    tables_index: DashMap<String, Vec<(Uri, String)>>,
     pub file_sources: DashMap<Uri, String>,
     /// Parse trees of files open in the editor only (REQ-ARCH-05 memory bound). A closed file's
     /// tree is dropped after pass 1; use [`WorkspaceState::tree_for`] to get one for any file.
@@ -56,6 +59,7 @@ impl WorkspaceState {
             file_facts: DashMap::new(),
             model_index: DashMap::new(),
             table_index: DashMap::new(),
+            tables_index: DashMap::new(),
             file_sources: DashMap::new(),
             parse_trees: DashMap::new(),
             migration_files: DashMap::new(),
@@ -95,8 +99,13 @@ impl WorkspaceState {
                 range: model.name_range,
             },
         );
-        if let Some(ref table) = model.table_name {
+        if let Some(table) = &model.table_name {
             self.table_index.insert(table.clone(), model.name.clone());
+            let key = (uri.clone(), model.name.clone());
+            let mut owners = self.tables_index.entry(table.clone()).or_default();
+            if !owners.contains(&key) {
+                owners.push(key);
+            }
         }
     }
 
@@ -106,6 +115,12 @@ impl WorkspaceState {
         let mut names = Vec::new();
         let mut tables = Vec::new();
         for model in old {
+            if let Some(table) = &model.table_name {
+                if let Some(mut owners) = self.tables_index.get_mut(table) {
+                    owners.retain(|(u, n)| !(u == uri && *n == model.name));
+                }
+                self.tables_index.remove_if(table, |_, o| o.is_empty());
+            }
             let owned = self
                 .model_index
                 .get(&model.name)
@@ -270,24 +285,127 @@ impl WorkspaceState {
         self.find_model(&name)
     }
 
-    /// Resolve a ForeignKeyRef to its target model and column. A schema prefix is stripped
-    /// (`s.t.c`); `fk.table` may also be a class name (`ForeignKey(Model.col)`), in which case a
-    /// column is matched by attribute name when no DB name matches. Returns None when the target
-    /// table is unknown.
-    pub fn resolve_fk_target(&self, fk: &ForeignKeyRef) -> Option<(Uri, Model, Option<Column>)> {
-        let table = short_name(&fk.table);
-        let (uri, model, by_class) = match self.model_for_table(table) {
-            Some((u, m)) => (u, m, false),
+    /// Every model mapping ORM table `table`, whatever its schema.
+    fn table_models(&self, table: &str) -> Vec<(Uri, Model)> {
+        let owners = self
+            .tables_index
+            .get(table)
+            .map(|e| e.value().clone())
+            .unwrap_or_default();
+        owners
+            .into_iter()
+            .filter_map(|(uri, name)| {
+                let models = self.file_models.get(&uri)?;
+                let model = models.iter().find(|m| m.name == name)?.clone();
+                Some((uri.clone(), model))
+            })
+            .collect()
+    }
+
+    /// Model mapping `table` in `schema` (None = unqualified), exact match only. When several
+    /// classes map the same (schema, table), the one `table_index` names wins.
+    pub fn model_for_qualified_table(
+        &self,
+        schema: Option<&str>,
+        table: &str,
+    ) -> Option<(Uri, Model)> {
+        let mut exact: Vec<(Uri, Model)> = self
+            .table_models(table)
+            .into_iter()
+            .filter(|(_, m)| m.schema.as_deref() == schema)
+            .collect();
+        let preferred = self.table_index.get(table).map(|n| n.clone());
+        let at = preferred
+            .and_then(|n| exact.iter().position(|(_, m)| m.name == n))
+            .unwrap_or(0);
+        (at < exact.len()).then(|| exact.swap_remove(at))
+    }
+
+    /// FK target resolution, the single source of truth. `table` may be schema-qualified
+    /// (`s.t`).
+    ///
+    /// String form (`attribute == false`): the model whose (schema, table) equals the FK's
+    /// exactly (an unqualified FK matches a model with no schema); with no exact match, the
+    /// single model mapping that bare table name; several candidates and no exact match → None.
+    /// The column is matched by SQLAlchemy key (`Column::db_name`); when the table's model lacks
+    /// it, a table-less single-table-inheritance subclass declaring it is returned instead. A
+    /// class name is not a table here.
+    ///
+    /// Attribute form: `table` is a class name (last dotted segment; a trailing `.c` is dropped),
+    /// falling back to a table name; the column is matched by attribute name first, then key.
+    pub fn resolve_fk(
+        &self,
+        table: &str,
+        column: &str,
+        attribute: bool,
+    ) -> Option<(Uri, Model, Option<Column>)> {
+        if attribute {
+            let class = short_name(table.strip_suffix(".c").unwrap_or(table));
+            let (uri, model) = self
+                .find_model(class)
+                .or_else(|| self.model_for_table(class))?;
+            let col = model
+                .column(column)
+                .or_else(|| model.column_by_db_name(column))
+                .cloned();
+            return Some((uri, model, col));
+        }
+        let (schema, bare) = match table.rsplit_once('.') {
+            Some((s, t)) => (Some(s), t),
+            None => (None, table),
+        };
+        let (uri, model) = match self.model_for_qualified_table(schema, bare) {
+            Some(found) => found,
             None => {
-                let (u, m) = self.find_model(table)?;
-                (u, m, true)
+                let mut all = self.table_models(bare);
+                if all.len() != 1 {
+                    return None;
+                }
+                all.remove(0)
             }
         };
-        let column = model
-            .column_by_db_name(&fk.column)
-            .or_else(|| by_class.then(|| model.column(&fk.column)).flatten())
-            .cloned();
-        Some((uri, model, column))
+        if let Some(col) = model.column_by_key(column).cloned() {
+            return Some((uri, model, Some(col)));
+        }
+        if let Some((sub_uri, sub, col)) = self.sti_subclass_column(&model, column) {
+            return Some((sub_uri, sub, Some(col)));
+        }
+        Some((uri, model, None))
+    }
+
+    /// A table-less subclass (transitively) of `model` declaring a column with key `column`.
+    fn sti_subclass_column(&self, model: &Model, column: &str) -> Option<(Uri, Model, Column)> {
+        let mut names = vec![model.name.clone()];
+        let mut subs: Vec<(Uri, Model)> = Vec::new();
+        loop {
+            let before = names.len();
+            for entry in self.file_models.iter() {
+                for m in entry.value() {
+                    if m.table_name.is_none()
+                        && !names.contains(&m.name)
+                        && m.bases
+                            .iter()
+                            .any(|b| names.iter().any(|n| n == short_name(b)))
+                    {
+                        names.push(m.name.clone());
+                        subs.push((entry.key().clone(), m.clone()));
+                    }
+                }
+            }
+            if names.len() == before {
+                break;
+            }
+        }
+        subs.sort_by(|a, b| (a.0.as_str(), &a.1.name).cmp(&(b.0.as_str(), &b.1.name)));
+        subs.into_iter().find_map(|(u, m)| {
+            let col = m.column_by_key(column).cloned()?;
+            Some((u, m, col))
+        })
+    }
+
+    /// Resolve a ForeignKeyRef to its target model and column (see [`Self::resolve_fk`]).
+    pub fn resolve_fk_target(&self, fk: &ForeignKeyRef) -> Option<(Uri, Model, Option<Column>)> {
+        self.resolve_fk(&fk.table, &fk.column, fk.attribute)
     }
 
     /// Link cross-file class hierarchies, in pass 2 once every file is indexed (a base and its
@@ -403,15 +521,7 @@ impl WorkspaceState {
             };
             for model in models.iter_mut() {
                 let mut inherited = Attributes::default();
-                inherit(
-                    &link.mixins,
-                    &model.bases,
-                    uri,
-                    uri,
-                    model,
-                    &mut inherited,
-                    &mut Vec::new(),
-                );
+                inherit(&link.mixins, &model.bases, uri, model, &mut inherited);
                 model.inherited = inherited;
                 if let Some(root) = link.chain(&model.bases, uri, &mut Vec::new()).root {
                     model.declarative_root = Some(root);
@@ -609,13 +719,13 @@ impl Default for WorkspaceState {
 type MixinsByName<'a> = HashMap<&'a str, Vec<&'a (Uri, Mixin)>>;
 
 /// Last dotted segment: `pkg.mod.Base` → `Base`, `schema.table` → `table`.
-fn short_name(name: &str) -> &str {
+pub fn short_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
 /// A base resolves to a candidate in the same file, else to the only one in the workspace;
 /// an ambiguous name is not followed.
-fn pick<'a, T>(candidates: &[&'a (Uri, T)], from: &Uri) -> Option<&'a (Uri, T)> {
+pub fn pick<'a, T>(candidates: &[&'a (Uri, T)], from: &Uri) -> Option<&'a (Uri, T)> {
     match candidates.iter().find(|(u, _)| u == from) {
         Some(local) => Some(*local),
         None => match candidates {
@@ -689,35 +799,73 @@ impl Link<'_> {
     }
 }
 
-/// Merge into `into` the attributes of each base named in file `from`, then of its ancestors. A
-/// base resolves to a mixin of that name in the same file, else to the only one in the workspace;
-/// an ambiguous name is not followed. The model's own (and same-file inherited) attributes win,
-/// then earlier bases, as in Python's MRO. Attributes declared in a file other than `model_uri`
-/// carry that file as their `origin`.
+/// A mixin entry of the workspace list, compared by identity.
+#[derive(Clone)]
+struct MixinId<'a>(&'a (Uri, Mixin));
+
+impl PartialEq for MixinId<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+/// The mixins `bases` (named in file `from`) resolve to: a mixin of that name in the same file,
+/// else the only one in the workspace; an ambiguous name is not followed.
+fn mixin_parents<'a>(by_name: &MixinsByName<'a>, bases: &[String], from: &Uri) -> Vec<MixinId<'a>> {
+    bases
+        .iter()
+        .filter_map(|b| by_name.get(short_name(b)).and_then(|c| pick(c, from)))
+        .map(MixinId)
+        .collect()
+}
+
+fn depth_first_mixins<'a>(
+    by_name: &MixinsByName<'a>,
+    start: &[MixinId<'a>],
+    out: &mut Vec<MixinId<'a>>,
+) {
+    for m in start {
+        if out.contains(m) {
+            continue;
+        }
+        out.push(m.clone());
+        depth_first_mixins(by_name, &mixin_parents(by_name, &m.0.1.bases, &m.0.0), out);
+    }
+}
+
+/// `inner` lies within `outer`.
+fn within(outer: Range, inner: Range) -> bool {
+    (inner.start_line, inner.start_col) >= (outer.start_line, outer.start_col)
+        && (inner.end_line, inner.end_col) <= (outer.end_line, outer.end_col)
+}
+
+/// Merge into `into` the attributes the mixins among `bases` (named in the model's file) and
+/// their ancestors declare, walking them in Python's C3 MRO order (depth-first only when the
+/// hierarchy has no consistent linearization), so an attribute a later-but-more-derived base
+/// redefines wins. A mixin's `attributes` already carry its same-file ancestors'; only the ones
+/// declared inside the mixin's own class body are taken, the ancestors being walked themselves.
+/// The model's own attributes win. Attributes declared in a file other than `model_uri` carry
+/// that file as their `origin`.
 fn inherit<'a>(
     by_name: &MixinsByName<'a>,
     bases: &[String],
-    from: &Uri,
     model_uri: &Uri,
     model: &Model,
     into: &mut Attributes,
-    seen: &mut Vec<&'a (Uri, Mixin)>,
 ) {
-    for base in bases {
-        let Some(candidates) = by_name.get(short_name(base)) else {
-            continue;
-        };
-        let Some(found) = pick(candidates, from) else {
-            continue;
-        };
-        if seen.iter().any(|s| std::ptr::eq(*s, found)) {
-            continue;
-        }
-        seen.push(found);
-        let (uri, mixin) = found;
+    let start = mixin_parents(by_name, bases, model_uri);
+    let order = c3_order(&start, &mut |m: &MixinId<'a>| {
+        mixin_parents(by_name, &m.0.1.bases, &m.0.0)
+    })
+    .unwrap_or_else(|| {
+        let mut out = Vec::new();
+        depth_first_mixins(by_name, &start, &mut out);
+        out
+    });
+    for MixinId((uri, mixin)) in order {
         let origin = (uri != model_uri).then(|| uri.clone());
         for (name, col) in &mixin.attributes.columns {
-            if !model.columns.contains_key(name) {
+            if !model.columns.contains_key(name) && within(mixin.full_range, col.full_range) {
                 into.columns.entry(name.clone()).or_insert_with(|| {
                     let mut col = col.clone();
                     col.origin = origin.clone();
@@ -726,7 +874,7 @@ fn inherit<'a>(
             }
         }
         for (name, rel) in &mixin.attributes.relationships {
-            if !model.relationships.contains_key(name) {
+            if !model.relationships.contains_key(name) && within(mixin.full_range, rel.full_range) {
                 into.relationships.entry(name.clone()).or_insert_with(|| {
                     let mut rel = rel.clone();
                     rel.origin = origin.clone();
@@ -734,7 +882,6 @@ fn inherit<'a>(
                 });
             }
         }
-        inherit(by_name, &mixin.bases, uri, model_uri, model, into, seen);
     }
 }
 
@@ -1317,37 +1464,244 @@ mod tests {
     fn resolve_fk_target_handles_table_schema_class_and_db_names() {
         let state = WorkspaceState::new();
         index_src(&state, "file:///p/emp.py", EMP_PY);
-        let fk = |table: &str, column: &str| ForeignKeyRef {
+        let fk = |table: &str, column: &str, attribute: bool| ForeignKeyRef {
             table: table.to_string(),
             column: column.to_string(),
             raw_text: format!("{table}.{column}"),
             range: Range::default(),
             halves: None,
+            attribute,
         };
         // table.col, matched by DB name
         let (_, model, col) = state
-            .resolve_fk_target(&fk("employees", "emp_id"))
+            .resolve_fk_target(&fk("employees", "emp_id", false))
             .expect("t.c");
         assert_eq!(model.name, "Employee");
         assert_eq!(col.expect("column").name, "id");
         // schema.table.col
         let (_, model, col) = state
-            .resolve_fk_target(&fk("public.employees", "emp_id"))
+            .resolve_fk_target(&fk("public.employees", "emp_id", false))
             .expect("s.t.c");
         assert_eq!(model.name, "Employee");
         assert!(col.is_some());
         // Model.attribute
         let (_, model, col) = state
-            .resolve_fk_target(&fk("Employee", "id"))
+            .resolve_fk_target(&fk("Employee", "id", true))
             .expect("Model.col");
         assert_eq!(model.name, "Employee");
         assert_eq!(col.expect("column").name, "id");
         // known table, unknown column
         let (_, _, col) = state
-            .resolve_fk_target(&fk("employees", "nope"))
+            .resolve_fk_target(&fk("employees", "nope", false))
             .expect("table known");
         assert!(col.is_none());
-        assert!(state.resolve_fk_target(&fk("ghosts", "id")).is_none());
+        assert!(
+            state
+                .resolve_fk_target(&fk("ghosts", "id", false))
+                .is_none()
+        );
+    }
+
+    fn make_col(name: &str, key: Option<&str>) -> Column {
+        Column {
+            name: name.to_string(),
+            key: None,
+            table_key: key.map(str::to_string),
+            mapped_type: MappedType::Int,
+            args: ColumnArgs::default(),
+            foreign_key: None,
+            doc: None,
+            name_range: Range::default(),
+            full_range: Range::default(),
+            sql_type: None,
+            comment: None,
+            annotated: false,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn req_fk_05_real_source_column_key_and_core_fk_schema() {
+        let state = WorkspaceState::new();
+        index_src(&state, "file:///p/base.py", BASE_PY);
+        index_src(
+            &state,
+            "file:///p/legacy.py",
+            "from sqlalchemy import Column, String, Table\nfrom base import Base\n\
+             class Legacy(Base):\n    __table__ = Table(\"legacy\", Base.metadata, Column(\"code\", String, key=\"kode\"))\n",
+        );
+        state.link_inheritance();
+        let (_, model, col) = state.resolve_fk("legacy", "kode", false).expect("legacy");
+        assert_eq!(model.name, "Legacy");
+        assert_eq!(col.expect("keyed column").name, "code");
+        let (_, _, col) = state.resolve_fk("legacy", "code", false).expect("legacy");
+        assert!(col.is_none());
+    }
+
+    #[test]
+    fn req_fk_06_core_table_fk_keeps_its_schema() {
+        let src = "from sqlalchemy import Column, ForeignKey, Integer, Table\n\
+            t = Table(\"posts\", metadata, Column(\"u\", Integer, ForeignKey(\"s2.users.id\")))\n";
+        let state = WorkspaceState::new();
+        let uri = index_src(&state, "file:///p/core.py", src);
+        let facts = state.file_facts.get(&uri).expect("facts");
+        let fk = facts.core_tables[0].columns[0]
+            .foreign_key
+            .clone()
+            .expect("fk");
+        drop(facts);
+        assert_eq!(fk.table, "s2.users");
+        let mut m1 = make_model("U1", "users");
+        m1.schema = Some("s1".into());
+        m1.columns.insert("id".into(), make_col("id", None));
+        let mut m2 = make_model("U2", "users");
+        m2.schema = Some("s2".into());
+        m2.columns.insert("id".into(), make_col("id", None));
+        state.update_file(&make_uri("file:///p/a.py"), vec![m1]);
+        state.update_file(&make_uri("file:///p/b.py"), vec![m2]);
+        let (_, model, _) = state.resolve_fk_target(&fk).expect("resolves");
+        assert_eq!(model.name, "U2");
+    }
+
+    #[test]
+    fn req_fk_01_schema_qualified_fk_picks_the_model_in_that_schema() {
+        let state = WorkspaceState::new();
+        let mut m1 = make_model("U1", "users");
+        m1.schema = Some("s1".into());
+        m1.columns.insert("id".into(), make_col("id", None));
+        let mut m2 = make_model("U2", "users");
+        m2.schema = Some("s2".into());
+        m2.columns.insert("id".into(), make_col("id", None));
+        state.update_file(&make_uri("file:///p/a.py"), vec![m1]);
+        state.update_file(&make_uri("file:///p/b.py"), vec![m2]);
+
+        let (_, model, col) = state.resolve_fk("s2.users", "id", false).expect("s2");
+        assert_eq!(model.name, "U2");
+        assert!(col.is_some());
+        let (_, model, _) = state.resolve_fk("s1.users", "id", false).expect("s1");
+        assert_eq!(model.name, "U1");
+        // No unschema'd `users` model, two candidates: not guessed.
+        assert!(state.resolve_fk("users", "id", false).is_none());
+        assert!(state.model_for_qualified_table(None, "users").is_none());
+        assert_eq!(
+            state
+                .model_for_qualified_table(Some("s1"), "users")
+                .map(|(_, m)| m.name),
+            Some("U1".to_string())
+        );
+
+        // The per-schema index follows edits: dropping s2's file leaves s1 only.
+        state.remove_file(&make_uri("file:///p/b.py"));
+        assert!(
+            state
+                .model_for_qualified_table(Some("s2"), "users")
+                .is_none()
+        );
+        let (_, model, _) = state
+            .resolve_fk("users", "id", false)
+            .expect("sole candidate");
+        assert_eq!(model.name, "U1");
+    }
+
+    #[test]
+    fn req_fk_02_string_fk_matches_the_column_key() {
+        let state = WorkspaceState::new();
+        let mut legacy = make_model("Legacy", "legacy");
+        legacy
+            .columns
+            .insert("code".into(), make_col("code", Some("kode")));
+        state.update_file(&make_uri("file:///p/legacy.py"), vec![legacy]);
+
+        let (_, _, col) = state.resolve_fk("legacy", "kode", false).expect("table");
+        assert_eq!(col.expect("keyed column").name, "code");
+        let (_, _, col) = state.resolve_fk("legacy", "code", false).expect("table");
+        assert!(col.is_none());
+    }
+
+    #[test]
+    fn req_fk_03_single_table_inheritance_subclass_column_resolves() {
+        let state = WorkspaceState::new();
+        index_src(&state, "file:///p/base.py", BASE_PY);
+        index_src(
+            &state,
+            "file:///p/models.py",
+            "from sqlalchemy.orm import Mapped, mapped_column\nfrom base import Base\n\
+             class User(Base):\n    __tablename__ = 'users'\n    id: Mapped[int] = mapped_column(primary_key=True)\n\
+             class Admin(User):\n    level: Mapped[int] = mapped_column()\n",
+        );
+        state.link_inheritance();
+
+        let (_, model, col) = state.resolve_fk("users", "level", false).expect("users");
+        assert_eq!(model.name, "Admin");
+        assert_eq!(col.expect("level").name, "level");
+        let (_, model, col) = state.resolve_fk("users", "id", false).expect("users");
+        assert_eq!(model.name, "User");
+        assert!(col.is_some());
+    }
+
+    #[test]
+    fn req_fk_04_class_name_only_resolves_in_attribute_form() {
+        let state = WorkspaceState::new();
+        index_src(&state, "file:///p/emp.py", EMP_PY);
+        assert!(state.resolve_fk("Employee", "id", false).is_none());
+        let (_, model, col) = state.resolve_fk("Employee", "id", true).expect("attribute");
+        assert_eq!(model.name, "Employee");
+        assert_eq!(col.expect("column").name, "id");
+        // `Table.c.id` spelling and a model reached by class name or table name.
+        let (_, model, _) = state
+            .resolve_fk("employees.c", "emp_id", true)
+            .expect("table.c.col");
+        assert_eq!(model.name, "Employee");
+    }
+
+    #[test]
+    fn req_inh_01_diamond_inheritance_follows_c3_mro() {
+        let line_of = |src: &str, marker: &str| {
+            src.lines()
+                .position(|l| l.contains(marker))
+                .expect("marker") as u32
+        };
+        // Same file: the extractor merges the bases.
+        let one = "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\
+            class Base(DeclarativeBase):\n    pass\n\
+            class Common:\n    x: Mapped[int] = mapped_column()  # common\n\
+            class M1(Common):\n    pass\n\
+            class M2(Common):\n    x: Mapped[int] = mapped_column()  # m2\n\
+            class A(M1, M2, Base):\n    __tablename__ = 'a'\n";
+        let state = WorkspaceState::new();
+        let uri = index_src(&state, "file:///p/one.py", one);
+        state.link_inheritance();
+        let models = state.file_models.get(&uri).expect("indexed");
+        let a = models.iter().find(|m| m.name == "A").expect("A");
+        let x = a.column("x").expect("x");
+        assert_eq!(x.full_range.start_line, line_of(one, "# m2"));
+        drop(models);
+
+        // Across files: the link step merges the mixins.
+        let state = WorkspaceState::new();
+        index_src(&state, "file:///p/base.py", BASE_PY);
+        index_src(
+            &state,
+            "file:///p/common.py",
+            "from sqlalchemy.orm import Mapped, mapped_column\n\
+             class Common:\n    x: Mapped[int] = mapped_column()  # common\n",
+        );
+        let mixins = "from sqlalchemy.orm import Mapped, mapped_column\nfrom common import Common\n\
+            class M1(Common):\n    pass\n\
+            class M2(Common):\n    x: Mapped[int] = mapped_column()  # m2\n";
+        let mixins_uri = index_src(&state, "file:///p/mixins.py", mixins);
+        let models_uri = index_src(
+            &state,
+            "file:///p/models.py",
+            "from base import Base\nfrom mixins import M1, M2\n\
+             class A(M1, M2, Base):\n    __tablename__ = 'a'\n",
+        );
+        state.link_inheritance();
+        let models = state.file_models.get(&models_uri).expect("indexed");
+        let a = models.iter().find(|m| m.name == "A").expect("A");
+        let x = a.column("x").expect("x");
+        assert_eq!(x.origin.as_ref(), Some(&mixins_uri));
+        assert_eq!(x.full_range.start_line, line_of(mixins, "# m2"));
     }
 
     #[test]

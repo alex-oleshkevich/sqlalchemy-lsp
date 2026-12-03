@@ -932,6 +932,7 @@ mod tests {
 
     fn int_col(name: &str) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -959,6 +960,7 @@ mod tests {
 
     fn fk_col(name: &str, table: &str, col: &str, nullable: bool) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: if nullable {
@@ -983,6 +985,7 @@ mod tests {
                 raw_text: format!("{table}.{col}"),
                 range: def_range(),
                 halves: None,
+                attribute: false,
             }),
             doc: None,
             name_range: def_range(),

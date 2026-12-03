@@ -22,7 +22,6 @@ Covered: the opt-in capability, the legend and kind→type mapping, the string s
 
 - Tokens for identifiers (`class User`, `User.id`, `relationship(User)`) — the Python LSP owns code coloring (P5, [ADR-007](../decisions/ADR-007-companion-to-python-lsp.md)).
 - `semanticTokens/range` and `semanticTokens/full/delta` — not advertised (`range: false`, `delta: false`).
-- `workspace/semanticTokens/refresh` after a relink — OQ-SEM-1.
 - Raw SQL inside `text()` / `execute()` — [ADR-004](../decisions/ADR-004-exclude-rawsql-and-drift.md).
 
 ## 3. Background & Rationale
@@ -107,6 +106,10 @@ Each `AbsToken` carries a single-line byte range (a site never spans lines; a si
 **REQ-SEM-06 — Tokens are computed from the live index on each request.**
 
 Every request recomputes from `query::file_sites` over the current index ([E07 REQ-DATA-13](../foundations/E07-data-model.md)); nothing is cached between requests. A target that resolves after a relink is colored on the next request.
+
+**REQ-SEM-07 — The server asks the client to re-request tokens when the index changes.**
+
+When `"semanticTokens": true` is set and the client advertises `workspace.semanticTokens.refreshSupport`, the server sends `workspace/semanticTokens/refresh` after pass 1 and after each relink. A cross-file change then recolors open files without an edit in them. Without the client capability, or with the option off, no refresh is sent, and the change shows on the next token request, as REQ-SEM-06 describes.
 
 ## 6. UI Mockups
 
@@ -199,6 +202,7 @@ Target: **100%**. Every `REQ-SEM-NN` and every §10 case is covered ([E17](../fo
 | Unresolved FK/target/revision → no token; valid cascade/lazy → `enumMember`; invalid → none | unit | [string-sites](#113-fixtures), [bad-fk](../foundations/E17-testing.md#bad-fk) | REQ-SEM-04 |
 | Delta encoding of a sorted list; UTF-16 lengths; empty file → `null` | unit | [non-ascii](../foundations/E17-testing.md#non-ascii) | REQ-SEM-05 |
 | Token appears after the target model is added and relinked | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-SEM-06 |
+| Refresh sent after pass 1 and relink only when the client advertises `workspace.semanticTokens.refreshSupport` and the option is on; none otherwise | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-SEM-07 |
 
 ### 11.3 Fixtures
 
@@ -208,7 +212,7 @@ Target: **100%**. Every `REQ-SEM-NN` and every §10 case is covered ([E17](../fo
 
 | Requirement | Covered by |
 |---|---|
-| REQ-SEM-01..06 | rows of §11.2, in order |
+| REQ-SEM-01..07 | rows of §11.2, in order |
 
 ## 12. End-to-End Test Plan
 
@@ -230,7 +234,7 @@ Target: **100%**. Every `REQ-SEM-NN` and every §10 case is covered ([E17](../fo
 
 - **Decision — opt-in only** (decision 1, 2026-12-03). VS Code queries a single provider, so tokens on by default would replace Pylance's coloring.
 - **Decision — strings only, resolved only** (decision 4). Identifiers are the Python LSP's. An unresolved name stays plain instead of being colored by a guess.
-- **OQ-SEM-1** — Whether to send `workspace/semanticTokens/refresh` after a relink when the client supports it. Until then, a cross-file change shows on the next token request.
+- **Decision — refresh after index changes** (2026-12-03). The server sends `workspace/semanticTokens/refresh` after pass 1 and relink when the client supports it (REQ-SEM-07). This resolves the former OQ-SEM-1.
 
 ## 15. Cross-References
 
@@ -239,4 +243,5 @@ Target: **100%**. Every `REQ-SEM-NN` and every §10 case is covered ([E17](../fo
 
 ## 16. Changelog
 
+- **2026-12-03** — REQ-SEM-07 added: `workspace/semanticTokens/refresh` after pass 1 and relink when the client advertises `workspace.semanticTokens.refreshSupport` and `semanticTokens` is on. The refresh non-goal is removed and OQ-SEM-1 resolved.
 - **2026-12-03** — Initial draft (REQ-SEM-01..06). Bead `sqlalchemy-lsp-4mm`.

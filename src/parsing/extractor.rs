@@ -7,7 +7,7 @@ use tree_sitter::{Node, Tree};
 use super::python::{dotted_halves, node_text, strip_string_quotes, ts_range, unwrap_expr_stmt};
 use crate::model::types::{
     AssociationProxy, Attributes, Column, ColumnArgs, DecoratedMethod, ForeignKeyRef, MappedType,
-    Mention, Mixin, Model, Range, Relationship, StringFkRef, StringKwarg, TableArg,
+    Mention, Mixin, Model, Range, Relationship, StringFkRef, StringKwarg, TableArg, c3_order,
 };
 
 // ── Symbol table ─────────────────────────────────────────────────────────────
@@ -1237,6 +1237,7 @@ fn extract_imperative_table(call: &Node, source: &[u8], sym: &SymbolTable, m: &m
             Column {
                 name,
                 key: None,
+                table_key: parsed.table_key,
                 mapped_type: MappedType::Unknown("Column".to_string()),
                 args,
                 foreign_key: parsed.foreign_key,
@@ -1314,25 +1315,12 @@ fn inherit_members(
     seen: &mut Vec<String>,
     cache: &mut InheritCache,
 ) {
-    for base in base_names {
-        if seen.contains(base) {
+    for base in same_file_order(base_names, local, source, sym, cache) {
+        if seen.contains(&base) {
             continue;
         }
-        let Some(base_node) = local.get(base) else {
-            continue;
-        };
         seen.push(base.clone());
-        let entry = cache.entry(base.clone()).or_insert_with(|| {
-            let body = base_node.child_by_field_name("body")?;
-            let m = extract_members(&body, source, sym);
-            Some(std::rc::Rc::new(BaseMembers {
-                owns_table: m.table_name.is_some(),
-                columns: m.columns,
-                relationships: m.relationships,
-                bases: extract_base_names(base_node, source),
-            }))
-        });
-        let Some(inherited) = entry.clone() else {
+        let Some(inherited) = base_members(&base, local, source, sym, cache) else {
             continue;
         };
         if inherited.owns_table {
@@ -1348,8 +1336,90 @@ fn inherit_members(
                 into.relationships.insert(k.clone(), v.clone());
             }
         }
-        inherit_members(&inherited.bases, local, source, sym, into, seen, cache);
     }
+}
+
+/// The memoized members of same-file class `base` (`None` when it is not a local class or has no body).
+fn base_members(
+    base: &str,
+    local: &LocalClasses,
+    source: &[u8],
+    sym: &SymbolTable,
+    cache: &mut InheritCache,
+) -> Option<std::rc::Rc<BaseMembers>> {
+    let base_node = local.get(base)?;
+    cache
+        .entry(base.to_string())
+        .or_insert_with(|| {
+            let body = base_node.child_by_field_name("body")?;
+            let m = extract_members(&body, source, sym);
+            Some(std::rc::Rc::new(BaseMembers {
+                owns_table: m.table_name.is_some(),
+                columns: m.columns,
+                relationships: m.relationships,
+                bases: extract_base_names(base_node, source),
+            }))
+        })
+        .clone()
+}
+
+/// Same-file ancestors of a class with direct bases `base_names`, in Python's C3 MRO order
+/// (depth-first when the hierarchy has no consistent linearization). A table-owning base
+/// (joined-table inheritance) hides its own ancestors.
+fn same_file_order(
+    base_names: &[String],
+    local: &LocalClasses,
+    source: &[u8],
+    sym: &SymbolTable,
+    cache: &mut InheritCache,
+) -> Vec<String> {
+    fn parents(
+        name: &str,
+        local: &LocalClasses,
+        source: &[u8],
+        sym: &SymbolTable,
+        cache: &mut InheritCache,
+    ) -> Vec<String> {
+        match base_members(name, local, source, sym, cache) {
+            Some(m) if !m.owns_table => m
+                .bases
+                .iter()
+                .filter(|b| local.contains_key(*b))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn depth_first(
+        names: &[String],
+        local: &LocalClasses,
+        source: &[u8],
+        sym: &SymbolTable,
+        cache: &mut InheritCache,
+        out: &mut Vec<String>,
+    ) {
+        for n in names {
+            if !local.contains_key(n) || out.contains(n) {
+                continue;
+            }
+            out.push(n.clone());
+            let next = parents(n, local, source, sym, cache);
+            depth_first(&next, local, source, sym, cache, out);
+        }
+    }
+    let start: Vec<String> = base_names
+        .iter()
+        .filter(|b| local.contains_key(*b))
+        .cloned()
+        .collect();
+    let ordered = c3_order(&start, &mut |k: &String| {
+        parents(k, local, source, sym, cache)
+    });
+    ordered.unwrap_or_else(|| {
+        let mut out = Vec::new();
+        depth_first(&start, local, source, sym, cache, &mut out);
+        out
+    })
 }
 
 /// The base names pass 2 links by (REQ-EXTRACT-07d/09): a base imported under an alias
@@ -2323,6 +2393,7 @@ fn build_column(
     Some(Column {
         name: name.to_string(),
         key: parsed.key.filter(|k| k != name),
+        table_key: parsed.table_key,
         mapped_type,
         args: parsed.args,
         foreign_key: parsed.foreign_key,
@@ -2430,6 +2501,8 @@ struct ColumnCall {
     foreign_key: Option<ForeignKeyRef>,
     /// The database column name: first positional string, or `name=`.
     key: Option<String>,
+    /// SQLAlchemy `Column.key` (the `key=` keyword).
+    table_key: Option<String>,
     doc: Option<String>,
     comment: Option<String>,
     sql_type: Option<MappedType>,
@@ -2465,6 +2538,7 @@ fn parse_column_call(args: &Node, source: &[u8], sym: &SymbolTable) -> ColumnCal
                     "default" => cc.args.default = Some(val.to_string()),
                     "server_default" => cc.args.server_default = Some(val.to_string()),
                     "name" => keyword_name = val_node.and_then(|n| plain_string(&n, source)),
+                    "key" => cc.table_key = val_node.and_then(|n| plain_string(&n, source)),
                     "doc" => cc.doc = val_node.and_then(|n| plain_string(&n, source)),
                     "comment" => cc.comment = val_node.and_then(|n| plain_string(&n, source)),
                     "type_" if cc.sql_type.is_none() => {
@@ -2593,6 +2667,7 @@ pub(crate) fn fk_ref(node: Node, source: &[u8]) -> Option<ForeignKeyRef> {
         column: raw_text[dot + 1..].to_string(),
         halves: dotted_halves(node, source, &raw_text),
         range: ts_range(node),
+        attribute: node.kind() == "attribute",
         raw_text,
     })
 }

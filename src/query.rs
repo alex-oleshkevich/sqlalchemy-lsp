@@ -3,11 +3,12 @@
 //! Features never import each other; helpers two features need live here, below `features/`.
 
 use std::{
-    cell::OnceCell,
+    cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
+    rc::Rc,
 };
 
-use tower_lsp_server::ls_types::{Position, Uri};
+use tower_lsp_server::ls_types::{self, Position, Uri};
 use tree_sitter::{Node, Tree};
 
 use crate::{
@@ -16,8 +17,11 @@ use crate::{
         AssociationProxy, Column, CoreTable, CoreTableColumn, ForeignKeyRef, Mixin, Model, Range,
         Relationship,
     },
-    parsing::python::{content_range, node_text, ts_range},
-    state::WorkspaceState,
+    parsing::{
+        extractor::build_symbol_table,
+        python::{content_range, node_text, ts_range},
+    },
+    state::{WorkspaceState, short_name},
 };
 
 // ── Closed vocabularies ───────────────────────────────────────────────────────
@@ -25,6 +29,7 @@ use crate::{
 /// `relationship(lazy=...)` loading strategies with their descriptions.
 pub const LAZY_VALUES: &[(&str, &str)] = &[
     ("select", "Load on first access (default)"),
+    ("immediate", "Load immediately, with the parent row"),
     ("joined", "Eager load via JOIN"),
     ("subquery", "Eager load via subquery"),
     ("selectin", "Eager load via SELECT IN"),
@@ -44,12 +49,88 @@ pub const CASCADE_TOKENS: &[(&str, &str)] = &[
     ("delete-orphan", "Cascade delete orphans"),
     ("refresh-expire", "Cascade refresh/expire"),
     ("all", "All standard cascades"),
+    ("none", "No cascades"),
     (
         "all, delete-orphan",
         "All + orphan deletion (common combination)",
     ),
     ("save-update, merge", "Default subset"),
 ];
+
+// ── Shared geometry and module-path helpers ───────────────────────────────────
+
+/// `r` as an LSP range; columns stay bytes (`server.rs` converts encodings).
+pub fn lsp_range(r: Range) -> ls_types::Range {
+    ls_types::Range {
+        start: Position {
+            line: r.start_line,
+            character: r.start_col,
+        },
+        end: Position {
+            line: r.end_line,
+            character: r.end_col,
+        },
+    }
+}
+
+/// End-inclusive containment: a caret directly after an identifier still counts as on it.
+pub fn pos_in(r: Range, pos: Position) -> bool {
+    (r.start_line, r.start_col) <= (pos.line, pos.character)
+        && (pos.line, pos.character) <= (r.end_line, r.end_col)
+}
+
+/// `outer` covers all of `inner`.
+pub fn contains(outer: Range, inner: Range) -> bool {
+    start(outer) <= start(inner) && end(inner) <= end(outer)
+}
+
+/// Path components as module segments: `.py` dropped, a package's `__init__` dropped.
+fn module_segments<'p>(components: impl Iterator<Item = &'p std::ffi::OsStr>) -> Vec<String> {
+    let mut segs: Vec<String> = components
+        .map(|c| c.to_string_lossy().into_owned())
+        .collect();
+    if let Some(last) = segs.last_mut() {
+        if let Some(stem) = last.strip_suffix(".py") {
+            *last = stem.to_string();
+        }
+    }
+    if segs.last().is_some_and(|s| s == "__init__") {
+        segs.pop();
+    }
+    segs
+}
+
+/// Module path segments of a file from its URI path: directories + stem, `.py` dropped,
+/// `__init__` stem dropped. Absolute (from filesystem root); empty for a non-file URI.
+pub fn file_module_segments(file: &Uri) -> Vec<String> {
+    let Some(path) = file.to_file_path() else {
+        return Vec::new();
+    };
+    module_segments(path.components().filter_map(|c| match c {
+        std::path::Component::Normal(s) => Some(s),
+        _ => None,
+    }))
+}
+
+/// Importable module path of `file` relative to the outermost root containing it, with a leading
+/// `src` segment dropped (src layout). `None` when outside every root.
+pub fn root_module_segments(file: &Uri, roots: &[Uri]) -> Option<Vec<String>> {
+    let path = file.to_file_path()?;
+    let rel = roots
+        .iter()
+        .filter_map(|r| r.to_file_path())
+        .filter_map(|root| {
+            path.strip_prefix(root.as_ref())
+                .ok()
+                .map(|p| p.to_path_buf())
+        })
+        .max_by_key(|rel| rel.components().count())?;
+    let mut segs = module_segments(rel.components().map(|c| c.as_os_str()));
+    if segs.first().is_some_and(|s| s == "src") {
+        segs.remove(0);
+    }
+    Some(segs)
+}
 
 // ── Borrowing lookups (shared with hover / references) ────────────────────────
 
@@ -315,10 +396,7 @@ pub fn file_sites(uri: &Uri, state: &WorkspaceState) -> Vec<RefSite> {
         state.tree_for(uri)
     };
 
-    let r = Resolver {
-        state,
-        core: OnceCell::new(),
-    };
+    let r = Resolver::new(state, uri);
     let mut c = Collector::new(&source);
     for m in &models {
         c.model_sites(&r, m);
@@ -336,15 +414,77 @@ pub fn file_sites(uri: &Uri, state: &WorkspaceState) -> Vec<RefSite> {
     c.finish()
 }
 
-/// Resolves names against the workspace index without cloning models. Holds no guard between
-/// calls; the Core-table catalogue is built once, on first use.
-struct Resolver<'a> {
-    state: &'a WorkspaceState,
-    /// Core table name → its column names, over every indexed file.
-    core: OnceCell<HashMap<String, HashSet<String>>>,
+/// A column or relationship found on a model, before its declaring class is known.
+struct Found {
+    kind: SiteKind,
+    name: String,
+    /// File the attribute was copied from, when it is not the model's own.
+    origin: Option<Uri>,
+    /// Where the attribute is declared; the innermost class holding it is the declarer.
+    at: Range,
 }
 
-impl Resolver<'_> {
+/// Column `attr` (attribute name only), else relationship `attr`, declared or inherited by `m`.
+fn found_on(m: &Model, attr: &str) -> Option<Found> {
+    if let Some(c) = m.column(attr) {
+        return Some(Found {
+            kind: SiteKind::Column,
+            name: c.name.clone(),
+            origin: c.origin.clone(),
+            at: c.name_range,
+        });
+    }
+    m.relationship(attr).map(|rel| Found {
+        kind: SiteKind::Relationship,
+        name: rel.name.clone(),
+        origin: rel.origin.clone(),
+        at: rel.name_range,
+    })
+}
+
+/// A foreign key's target as [`WorkspaceState::resolve_fk`] found it.
+struct FkHit {
+    uri: Uri,
+    /// Model the column lives on (an STI subclass when it declares the column).
+    model: String,
+    /// Model owning the table: `model`, or for a table-less subclass the base declaring it.
+    table_model: String,
+    column: Option<Found>,
+}
+
+/// File → (range, name) of every model and mixin, sorted by start.
+type ClassRanges = HashMap<Uri, Rc<Vec<(Range, String)>>>;
+/// (table, column, attribute form) → the FK resolution, memoised per call.
+type FkCache = HashMap<(String, String, bool), Option<Rc<FkHit>>>;
+
+/// Resolves names against the workspace index. Holds no guard between calls; the Core-table
+/// catalogue, per-file model positions and class ranges and foreign-key resolutions are built
+/// once per call and reused by every site.
+struct Resolver<'a> {
+    state: &'a WorkspaceState,
+    /// The file whose sites are collected.
+    file: &'a Uri,
+    /// Core table name → its column names, over every indexed file.
+    core: OnceCell<HashMap<String, HashSet<String>>>,
+    /// File → model name → position in that file's `file_models` entry.
+    positions: RefCell<HashMap<Uri, Rc<HashMap<String, usize>>>>,
+    /// File → (range, name) of every model and mixin, sorted by start.
+    classes: RefCell<ClassRanges>,
+    fks: RefCell<FkCache>,
+}
+
+impl<'a> Resolver<'a> {
+    fn new(state: &'a WorkspaceState, file: &'a Uri) -> Self {
+        Self {
+            state,
+            file,
+            core: OnceCell::new(),
+            positions: RefCell::new(HashMap::new()),
+            classes: RefCell::new(HashMap::new()),
+            fks: RefCell::new(HashMap::new()),
+        }
+    }
+
     fn core(&self) -> &HashMap<String, HashSet<String>> {
         self.core.get_or_init(|| {
             let mut map: HashMap<String, HashSet<String>> = HashMap::new();
@@ -357,6 +497,73 @@ impl Resolver<'_> {
             }
             map
         })
+    }
+
+    fn positions(&self, uri: &Uri) -> Option<Rc<HashMap<String, usize>>> {
+        if let Some(p) = self.positions.borrow().get(uri) {
+            return Some(p.clone());
+        }
+        let mut map: HashMap<String, usize> = HashMap::new();
+        for (i, m) in self.state.file_models.get(uri)?.iter().enumerate() {
+            map.entry(m.name.clone()).or_insert(i);
+        }
+        let map = Rc::new(map);
+        self.positions.borrow_mut().insert(uri.clone(), map.clone());
+        Some(map)
+    }
+
+    /// [`with_model`] with the position inside the file looked up in a per-call hash map.
+    fn with_model<R>(&self, name: &str, f: impl FnOnce(&Uri, &Model) -> R) -> Option<R> {
+        let uri = self.state.model_index.get(name)?.uri.clone();
+        let idx = *self.positions(&uri)?.get(name)?;
+        let models = self.state.file_models.get(&uri)?;
+        let model = models.get(idx).filter(|m| m.name == name)?;
+        Some(f(&uri, model))
+    }
+
+    fn classes(&self, uri: &Uri) -> Rc<Vec<(Range, String)>> {
+        if let Some(c) = self.classes.borrow().get(uri) {
+            return c.clone();
+        }
+        let mut all: Vec<(Range, String)> = Vec::new();
+        if let Some(ms) = self.state.file_models.get(uri) {
+            all.extend(ms.iter().map(|m| (m.full_range, m.name.clone())));
+        }
+        if let Some(ms) = self.state.file_mixins.get(uri) {
+            all.extend(ms.iter().map(|m| (m.full_range, m.name.clone())));
+        }
+        all.sort_by_key(|(r, _)| start(*r));
+        let all = Rc::new(all);
+        self.classes.borrow_mut().insert(uri.clone(), all.clone());
+        all
+    }
+
+    /// The class that declares an attribute written at `at`: the innermost class of its file
+    /// (`origin` when copied from another file, else the model's own) holding that range; the
+    /// model itself when none does.
+    fn declarer(&self, model_uri: &Uri, model: &str, origin: Option<&Uri>, at: Range) -> String {
+        let classes = self.classes(origin.unwrap_or(model_uri));
+        let i = classes.partition_point(|(r, _)| start(*r) <= start(at));
+        classes[..i]
+            .iter()
+            .rev()
+            .find(|(r, _)| contains(*r, at))
+            .map_or_else(|| model.to_string(), |(_, n)| n.clone())
+    }
+
+    fn found_target(&self, uri: &Uri, model: &str, f: Found) -> (SiteKind, SiteTarget) {
+        let owner = self.declarer(uri, model, f.origin.as_ref(), f.at);
+        let target = match f.kind {
+            SiteKind::Relationship => SiteTarget::Relationship {
+                model: owner,
+                attr: f.name,
+            },
+            _ => SiteTarget::Column {
+                model: owner,
+                attr: f.name,
+            },
+        };
+        (f.kind, target)
     }
 
     fn model(&self, name: &str) -> Option<SiteTarget> {
@@ -379,22 +586,115 @@ impl Resolver<'_> {
         }
     }
 
-    /// Column `attr` (attribute or DB name) or relationship `attr` of model `model`.
+    /// Column (attribute name) or relationship `attr` of model `model`, declared on it or
+    /// reached through its mapped ancestors; the target names the declaring class.
     fn member(&self, model: &str, attr: &str) -> (SiteKind, Option<SiteTarget>) {
-        unpack(with_model(self.state, model, |_, m| member_of(m, attr)).flatten())
+        unpack(self.member_walk(model, attr, &mut Vec::new()))
+    }
+
+    fn member_walk(
+        &self,
+        model: &str,
+        attr: &str,
+        seen: &mut Vec<String>,
+    ) -> Option<(SiteKind, SiteTarget)> {
+        if seen.iter().any(|s| s == model) {
+            return None;
+        }
+        seen.push(model.to_string());
+        let (uri, found, bases) = self.with_model(model, |u, m| {
+            (u.clone(), found_on(m, attr), m.bases.clone())
+        })?;
+        match found {
+            Some(f) => Some(self.found_target(&uri, model, f)),
+            None => bases
+                .iter()
+                .find_map(|b| self.member_walk(short_name(b), attr, seen)),
+        }
+    }
+
+    /// [`Resolver::member`] for a model of the file being collected, held by reference.
+    fn member_of(&self, m: &Model, attr: &str) -> (SiteKind, Option<SiteTarget>) {
+        let mut seen = vec![m.name.clone()];
+        let hit = match found_on(m, attr) {
+            Some(f) => Some(self.found_target(self.file, &m.name, f)),
+            None => m
+                .bases
+                .iter()
+                .find_map(|b| self.member_walk(short_name(b), attr, &mut seen)),
+        };
+        unpack(hit)
+    }
+
+    /// First base chain model that declares `__tablename__`: where a table-less subclass's rows live.
+    fn table_owner(&self, name: &str) -> String {
+        let mut cur = name.to_string();
+        for _ in 0..32 {
+            let step = self.with_model(&cur, |_, m| {
+                if m.table_name.is_some() {
+                    return None;
+                }
+                m.bases
+                    .iter()
+                    .map(|b| short_name(b))
+                    .find(|b| self.state.model_index.contains_key(*b))
+                    .map(str::to_string)
+            });
+            match step.flatten() {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        cur
+    }
+
+    /// [`WorkspaceState::resolve_fk`], the single source of truth for FK targets, memoised.
+    fn resolve_fk(&self, table: &str, column: &str, attribute: bool) -> Option<Rc<FkHit>> {
+        let key = (table.to_string(), column.to_string(), attribute);
+        if let Some(hit) = self.fks.borrow().get(&key) {
+            return hit.clone();
+        }
+        let hit = self
+            .state
+            .resolve_fk(table, column, attribute)
+            .map(|(uri, model, col)| {
+                let table_model = if attribute || model.table_name.is_some() {
+                    model.name.clone()
+                } else {
+                    self.table_owner(&model.name)
+                };
+                Rc::new(FkHit {
+                    uri,
+                    table_model,
+                    column: col.map(|c| Found {
+                        kind: SiteKind::Column,
+                        name: c.name,
+                        origin: c.origin,
+                        at: c.name_range,
+                    }),
+                    model: model.name,
+                })
+            });
+        self.fks.borrow_mut().insert(key, hit.clone());
+        hit
+    }
+
+    /// The column of an FK hit, named by its declaring class.
+    fn hit_column(&self, hit: &FkHit) -> Option<SiteTarget> {
+        let f = hit.column.as_ref()?;
+        let model = self.declarer(&hit.uri, &hit.model, f.origin.as_ref(), f.at);
+        Some(SiteTarget::Column {
+            model,
+            attr: f.name.clone(),
+        })
     }
 
     /// Column with DB name `column` of the table `table` (its model, else its Core table).
     fn table_column(&self, table: &str, column: &str) -> Option<SiteTarget> {
-        let t = short_name(table);
-        if let Some(hit) = with_table_model(self.state, t, |_, m| {
-            m.column_by_db_name(column).map(|c| SiteTarget::Column {
-                model: m.name.clone(),
-                attr: c.name.clone(),
-            })
-        }) {
-            return hit;
+        if let Some(hit) = self.resolve_fk(table, column, false) {
+            return self.hit_column(&hit);
         }
+        let t = short_name(table);
         self.core()
             .get(t)
             .is_some_and(|cols| cols.contains(column))
@@ -404,34 +704,16 @@ impl Resolver<'_> {
             })
     }
 
-    /// Targets of a foreign key's table and column halves, resolved like
-    /// [`WorkspaceState::resolve_fk_target`] (model by table, else by class name), falling back to
-    /// a Core table.
+    /// Targets of a foreign key's table and column halves, resolved by
+    /// [`WorkspaceState::resolve_fk`], falling back to a Core table.
     fn fk(&self, fk: &ForeignKeyRef) -> (Option<SiteTarget>, Option<SiteTarget>) {
-        let t = short_name(&fk.table);
-        let hit = with_table_model(self.state, t, |_, m| {
-            (
-                m.name.clone(),
-                m.column_by_db_name(&fk.column).map(|c| c.name.clone()),
-            )
-        })
-        .or_else(|| {
-            with_model(self.state, t, |_, m| {
-                (
-                    m.name.clone(),
-                    m.column_by_db_name(&fk.column)
-                        .or_else(|| m.column(&fk.column))
-                        .map(|c| c.name.clone()),
-                )
-            })
-        });
-        if let Some((model, attr)) = hit {
-            let column = attr.map(|attr| SiteTarget::Column {
-                model: model.clone(),
-                attr,
-            });
-            return (Some(SiteTarget::Model(model)), column);
+        if let Some(hit) = self.resolve_fk(&fk.table, &fk.column, fk.attribute) {
+            return (
+                Some(SiteTarget::Model(hit.table_model.clone())),
+                self.hit_column(&hit),
+            );
         }
+        let t = short_name(&fk.table);
         match self.core().get(t) {
             Some(cols) => (
                 Some(SiteTarget::Table(t.to_string())),
@@ -457,43 +739,12 @@ fn unpack(hit: Option<(SiteKind, SiteTarget)>) -> (SiteKind, Option<SiteTarget>)
     hit.map_or((SiteKind::Column, None), |(k, t)| (k, Some(t)))
 }
 
-/// A column (attribute or DB name) or relationship named `attr` on `m`, declared or inherited.
-fn member_of(m: &Model, attr: &str) -> Option<(SiteKind, SiteTarget)> {
-    if let Some(c) = m.column(attr).or_else(|| m.column_by_db_name(attr)) {
-        return Some((
-            SiteKind::Column,
-            SiteTarget::Column {
-                model: m.name.clone(),
-                attr: c.name.clone(),
-            },
-        ));
-    }
-    m.relationship(attr).map(|_| {
-        (
-            SiteKind::Relationship,
-            SiteTarget::Relationship {
-                model: m.name.clone(),
-                attr: attr.to_string(),
-            },
-        )
-    })
-}
-
-/// The table of a possibly schema-qualified name (`s.users` → `users`).
-fn short_name(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
-}
-
 fn start(r: Range) -> (u32, u32) {
     (r.start_line, r.start_col)
 }
 
 fn end(r: Range) -> (u32, u32) {
     (r.end_line, r.end_col)
-}
-
-fn contains(outer: Range, inner: Range) -> bool {
-    start(outer) <= start(inner) && end(inner) <= end(outer)
 }
 
 /// From the start of `a` to the end of `b`.
@@ -715,13 +966,14 @@ impl<'s> Collector<'s> {
                 let Some(lit) = self.lit(cr) else {
                     continue;
                 };
-                let target = m
-                    .column(name)
-                    .or_else(|| m.column_by_db_name(name))
-                    .map(|c| SiteTarget::Column {
-                        model: m.name.clone(),
+                // Constraint strings name table columns (`table.c`), by DB name only.
+                let target = m.column_by_db_name(name).map(|c| {
+                    let owner = r.declarer(r.file, &m.name, c.origin.as_ref(), c.name_range);
+                    SiteTarget::Column {
+                        model: owner,
                         attr: c.name.clone(),
-                    });
+                    }
+                });
                 self.push(lit, SiteKind::Column, target, Some(lit), None, false);
             }
             for fk in &ta.referred_columns {
@@ -816,14 +1068,10 @@ impl<'s> Collector<'s> {
         }
         if let (Some(bp), Some(br)) = (&rel.back_populates, rel.back_populates_range) {
             if let Some(lit) = self.lit(br) {
-                let target = with_model(r.state, &rel.target_model, |_, m| {
-                    m.relationship(bp).is_some()
-                })
-                .unwrap_or(false)
-                .then(|| SiteTarget::Relationship {
-                    model: rel.target_model.clone(),
-                    attr: bp.clone(),
-                });
+                let target = match r.member(&rel.target_model, bp) {
+                    (SiteKind::Relationship, target) => target,
+                    _ => None,
+                };
                 self.push(lit, SiteKind::Relationship, target, Some(lit), None, false);
             }
         }
@@ -983,18 +1231,24 @@ impl<'s> Collector<'s> {
         core: &[CoreTable],
     ) {
         let src: &'s [u8] = self.src.as_bytes();
-        let mut types: Vec<Node> = Vec::new();
+        // Import aliases (`mapped_column as mc`, `sqlalchemy.orm.relationship`) resolve to the
+        // canonical callee name before matching.
+        let sym = build_symbol_table(tree.root_node(), src);
+        let mut strings: Vec<Range> = Vec::new();
         let mut calls: Vec<(&str, Node)> = Vec::new();
         let mut tablenames: Vec<Range> = Vec::new();
         walk(tree.root_node(), |n| match n.kind() {
-            "type" => types.push(n),
+            "string" if is_forward_ref(n, src) => strings.push(ts_range(n)),
             "call" => {
-                let name = n
+                let callee = n
                     .child_by_field_name("function")
-                    .map(|f| short_name(node_text(f, src)))
-                    .unwrap_or("");
-                if SCANNED_CALLS.contains(&name) {
-                    calls.push((name, n));
+                    .map_or("", |f| node_text(f, src));
+                let name = sym.resolve(callee).map_or_else(
+                    || short_name(callee).to_string(),
+                    |c| short_name(&c).to_string(),
+                );
+                if let Some(scanned) = SCANNED_CALLS.iter().find(|c| **c == name) {
+                    calls.push((*scanned, n));
                 }
             }
             "assignment" => {
@@ -1011,14 +1265,6 @@ impl<'s> Collector<'s> {
             _ => {}
         });
 
-        let mut strings: Vec<Range> = Vec::new();
-        for ty in types {
-            walk(ty, |n| {
-                if n.kind() == "string" {
-                    strings.push(ts_range(n));
-                }
-            });
-        }
         let strings: Vec<Range> = strings.into_iter().filter_map(|s| self.lit(s)).collect();
         for lit in strings {
             let Some(text) = self.text(lit).filter(|t| is_dotted_ident(t)) else {
@@ -1038,12 +1284,15 @@ impl<'s> Collector<'s> {
         }
 
         let tablenames: Vec<Range> = tablenames.into_iter().filter_map(|t| self.lit(t)).collect();
+        let mut by_start: Vec<&Model> = models.iter().collect();
+        by_start.sort_by_key(|m| start(m.full_range));
         for lit in tablenames {
             // The innermost class holding the assignment owns it.
-            let owner = models
+            let i = by_start.partition_point(|m| start(m.full_range) <= start(lit));
+            let owner = by_start[..i]
                 .iter()
-                .filter(|m| contains(m.full_range, lit))
-                .max_by_key(|m| start(m.full_range));
+                .rev()
+                .find(|m| contains(m.full_range, lit));
             if let Some(m) = owner {
                 let target = Some(SiteTarget::Model(m.name.clone()));
                 self.push(lit, SiteKind::Table, target, Some(lit), None, true);
@@ -1056,7 +1305,7 @@ impl<'s> Collector<'s> {
                 "mapped_column" | "Column" => self.column_call_sites(call, &index),
                 "relationship" | "relation" => self.lazy_site(call),
                 "association_proxy" => self.proxy_sites(r, call, &index),
-                _ => self.validates_sites(call, &index),
+                _ => self.validates_sites(r, call, &index),
             }
         }
     }
@@ -1127,10 +1376,10 @@ impl<'s> Collector<'s> {
         let (rel_lit, attr_lit) = (lit_at(0), lit_at(1));
         let rel = m.relationship(&proxy.relationship);
         if let Some(lit) = rel_lit {
-            let target = rel.map(|_| SiteTarget::Relationship {
-                model: m.name.clone(),
-                attr: proxy.relationship.clone(),
-            });
+            let target = match r.member_of(m, &proxy.relationship) {
+                (SiteKind::Relationship, target) => target,
+                _ => None,
+            };
             self.push(lit, SiteKind::Relationship, target, Some(lit), None, false);
         }
         if let Some(lit) = attr_lit {
@@ -1143,7 +1392,7 @@ impl<'s> Collector<'s> {
     }
 
     /// `@validates("a", "b")` names: columns or relationships of the decorated method's model.
-    fn validates_sites(&mut self, call: Node, index: &CallIndex) {
+    fn validates_sites(&mut self, r: &Resolver, call: Node, index: &CallIndex) {
         let Some(m) = enclosing(&index.validators, ts_range(call)).copied() else {
             return;
         };
@@ -1157,10 +1406,57 @@ impl<'s> Collector<'s> {
             let Some(text) = self.text(lit) else {
                 continue;
             };
-            let (kind, target) = unpack(member_of(m, text));
+            let (kind, target) = r.member_of(m, text);
             self.push(lit, kind, target, Some(lit), None, false);
         }
     }
+}
+
+/// Whether the string `n` sits in an annotation as a forward reference: a class-body or local
+/// annotation (`x: Mapped["User"]`), not a `Literal[...]` value and not part of a function
+/// signature (parameter or return annotation).
+fn is_forward_ref(n: Node, src: &[u8]) -> bool {
+    let mut in_type = false;
+    let mut cur = n;
+    while let Some(p) = cur.parent() {
+        match p.kind() {
+            "type" => in_type = true,
+            "subscript" => {
+                let value = p.child_by_field_name("value");
+                if value.is_some_and(|v| v.id() != cur.id() && is_literal_head(v, src)) {
+                    return false;
+                }
+            }
+            "generic_type" => {
+                if p.named_child(0)
+                    .is_some_and(|v| v.id() != cur.id() && is_literal_head(v, src))
+                {
+                    return false;
+                }
+            }
+            "typed_parameter" | "typed_default_parameter" | "function_definition"
+                if cur.kind() == "type" =>
+            {
+                return false;
+            }
+            "assignment"
+            | "expression_statement"
+            | "block"
+            | "module"
+            | "class_definition"
+            | "function_definition"
+            | "decorated_definition"
+            | "return_statement" => break,
+            _ => {}
+        }
+        cur = p;
+    }
+    in_type
+}
+
+/// `Literal` / `typing.Literal` (any qualifier).
+fn is_literal_head(head: Node, src: &[u8]) -> bool {
+    short_name(node_text(head, src)) == "Literal"
 }
 
 /// Per-file lookup tables for the call scan, built once so each call costs a binary search or a
@@ -1382,7 +1678,7 @@ def upgrade():
     }
 
     #[test]
-    fn fk_string_halves_resolve_to_table_model_and_column() {
+    fn req_data_16_01_fk_string_halves_resolve_to_table_model_and_column() {
         let (_, _, sites) = blog();
         let lit = at(BLOG, "\"users.id\"", "users.id");
         let table = site(&sites, at(BLOG, "\"users.id\"", "users"));
@@ -1399,7 +1695,7 @@ def upgrade():
     }
 
     #[test]
-    fn unresolved_fk_keeps_both_sites_without_target() {
+    fn req_data_16_02_unresolved_fk_keeps_both_sites_without_target() {
         let (_, _, sites) = blog();
         let table = site(&sites, at(BLOG, "\"ghosts.id\"", "ghosts"));
         assert_eq!((table.kind, table.target.clone()), (SiteKind::Table, None));
@@ -1408,7 +1704,7 @@ def upgrade():
     }
 
     #[test]
-    fn relationship_strings_yield_model_member_and_keyword_sites() {
+    fn req_data_16_03_relationship_strings_yield_model_member_and_keyword_sites() {
         let (_, _, sites) = blog();
         // Dotted target: only the class segment is a site.
         let target = site(&sites, at(BLOG, "\"pkg.mod.User\"", "User"));
@@ -1460,7 +1756,7 @@ def upgrade():
     }
 
     #[test]
-    fn declarations_and_annotation_strings_are_sites() {
+    fn req_data_16_04_declarations_and_annotation_strings_are_sites() {
         let (_, _, sites) = blog();
         let tn = site(&sites, at(BLOG, "__tablename__ = \"users\"", "users"));
         assert_eq!(
@@ -1506,7 +1802,7 @@ def upgrade():
     }
 
     #[test]
-    fn core_table_names_and_fks_are_sites() {
+    fn req_data_16_05_core_table_names_and_fks_are_sites() {
         let state = WorkspaceState::new();
         index_py(&state, "file:///app/models.py", BLOG);
         let u = index_py(&state, "file:///app/tables.py", CORE);
@@ -1535,7 +1831,7 @@ def upgrade():
     }
 
     #[test]
-    fn migration_revisions_tables_and_columns_are_sites() {
+    fn req_data_16_06_migration_revisions_tables_and_columns_are_sites() {
         let state = WorkspaceState::new();
         index_py(&state, "file:///app/models.py", BLOG);
         index_mig(&state, "file:///app/versions/r0.py", MIG_R0);
@@ -1572,7 +1868,7 @@ def upgrade():
     }
 
     #[test]
-    fn unknown_parent_revision_is_unresolved() {
+    fn req_data_16_07_unknown_parent_revision_is_unresolved() {
         let state = WorkspaceState::new();
         let u = index_mig(&state, "file:///app/versions/r1.py", MIG_R1);
         let sites = file_sites(&u, &state);
@@ -1584,16 +1880,258 @@ def upgrade():
     }
 
     #[test]
-    fn sites_are_sorted_and_disjoint() {
+    fn req_data_16_08_sites_are_sorted_and_disjoint() {
         let (_, _, sites) = blog();
         assert!(sites.len() > 20, "{sites:#?}");
         assert_sorted_disjoint(&sites);
     }
 
     #[test]
-    fn unindexed_file_has_no_sites() {
+    fn req_data_16_09_unindexed_file_has_no_sites() {
         let state = WorkspaceState::new();
         let u: Uri = "file:///nowhere.py".parse().unwrap();
         assert!(file_sites(&u, &state).is_empty());
+    }
+
+    /// Index `src` as `models.py` in a fresh workspace, link inheritance, collect its sites.
+    fn sites_of(src: &str) -> Vec<RefSite> {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///app/models.py", src);
+        state.link_inheritance();
+        file_sites(&u, &state)
+    }
+
+    fn no_site_at(sites: &[RefSite], r: Range) {
+        assert!(
+            sites.iter().all(|s| start(s.range) != start(r)),
+            "unexpected site at {r:?} in {sites:#?}"
+        );
+    }
+
+    const NAMESPACES: &str = r#"from sqlalchemy import String, UniqueConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, validates
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    __table_args__ = (UniqueConstraint("title"), UniqueConstraint("headline"))
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column("post_title", String(50))
+    legacy: Mapped[str] = mapped_column("title", String(50))
+    headline: Mapped[str] = mapped_column("db_headline", String(50))
+    parent: Mapped["Post"] = relationship(order_by="Post.post_title")
+    sibling: Mapped["Post"] = relationship(order_by="Post.title")
+
+    @validates("post_title")
+    def check_db_name(self, key, value):
+        return value
+
+    @validates("title")
+    def check_attr(self, key, value):
+        return value
+"#;
+
+    #[test]
+    fn req_data_16_10_constraint_strings_resolve_by_db_name_attribute_strings_by_attribute() {
+        let sites = sites_of(NAMESPACES);
+        // `UniqueConstraint("title")` names the DB column `title`, which `legacy` maps.
+        let title = site(
+            &sites,
+            at(NAMESPACES, "UniqueConstraint(\"title\")", "title"),
+        );
+        assert_eq!(title.target, column("Post", "legacy"));
+        // `headline` is an attribute; its DB name is `db_headline`, so the constraint is unresolved.
+        let headline = site(
+            &sites,
+            at(NAMESPACES, "UniqueConstraint(\"headline\")", "headline"),
+        );
+        assert_eq!(
+            (headline.kind, headline.target.clone()),
+            (SiteKind::Column, None)
+        );
+
+        // `Post.post_title` is a DB name, not an attribute: SQLAlchemy raises AttributeError.
+        let db_name = site(&sites, at(NAMESPACES, "\"Post.post_title\"", "post_title"));
+        assert_eq!(db_name.target, None);
+        let attr = site(&sites, at(NAMESPACES, "\"Post.title\"", "title"));
+        assert_eq!(attr.target, column("Post", "title"));
+        // `@validates` matches attribute names only.
+        let v_db = site(
+            &sites,
+            at(NAMESPACES, "@validates(\"post_title\")", "post_title"),
+        );
+        assert_eq!(v_db.target, None);
+        let v_attr = site(&sites, at(NAMESPACES, "@validates(\"title\")", "title"));
+        assert_eq!(v_attr.target, column("Post", "title"));
+    }
+
+    const INHERIT: &str = r#"from sqlalchemy import ForeignKey
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column()
+    posts: Mapped[list["Post"]] = relationship(order_by="Admin.id")
+
+
+class Admin(User):
+    level: Mapped[int] = mapped_column()
+
+
+class Employee(Base):
+    __tablename__ = "employees"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column()
+
+
+class Engineer(Employee):
+    __tablename__ = "engineers"
+    id: Mapped[int] = mapped_column(ForeignKey("employees.id"), primary_key=True)
+    skill: Mapped[str] = mapped_column()
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    min_level: Mapped[int] = mapped_column(ForeignKey("users.level"))
+    team: Mapped["Employee"] = relationship(order_by="Engineer.name")
+    owner_id: Mapped[int] = mapped_column(ForeignKey("User.id"))
+    admin_id: Mapped[int] = mapped_column(ForeignKey(User.id))
+"#;
+
+    #[test]
+    fn req_data_16_11_inherited_attribute_strings_resolve_to_the_declaring_class() {
+        let sites = sites_of(INHERIT);
+        let admin_id = site(&sites, at(INHERIT, "\"Admin.id\"", "id"));
+        assert_eq!(admin_id.target, column("User", "id"));
+        // Joined-table inheritance: `name` is declared by the parent `Employee`.
+        let name = site(&sites, at(INHERIT, "\"Engineer.name\"", "name"));
+        assert_eq!(name.target, column("Employee", "name"));
+    }
+
+    #[test]
+    fn req_data_16_12_string_fk_naming_a_class_is_unresolved_attribute_fk_resolves() {
+        let sites = sites_of(INHERIT);
+        let table = site(&sites, at(INHERIT, "\"User.id\"", "User"));
+        assert_eq!((table.kind, table.target.clone()), (SiteKind::Table, None));
+        let col = site(&sites, at(INHERIT, "\"User.id\"", "id"));
+        assert_eq!((col.kind, col.target.clone()), (SiteKind::Column, None));
+
+        let class = site(&sites, at(INHERIT, "ForeignKey(User.id)", "User"));
+        assert_eq!(
+            (class.kind, class.target.clone()),
+            (SiteKind::Model, model("User"))
+        );
+        let attr = site(&sites, at(INHERIT, "ForeignKey(User.id)", "id"));
+        assert_eq!(attr.target, column("User", "id"));
+    }
+
+    #[test]
+    fn req_data_16_13_single_table_inheritance_fk_resolves_to_the_subclass_column() {
+        let sites = sites_of(INHERIT);
+        let table = site(&sites, at(INHERIT, "\"users.level\"", "users"));
+        assert_eq!(table.target, model("User"));
+        let col = site(&sites, at(INHERIT, "\"users.level\"", "level"));
+        assert_eq!(col.target, column("Admin", "level"));
+    }
+
+    #[test]
+    fn req_data_16_14_lazy_immediate_and_cascade_none_are_keyword_sites() {
+        let src = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    posts: Mapped[list["User"]] = relationship(lazy="immediate", cascade="none")
+"#;
+        let sites = sites_of(src);
+        for (ctx, word) in [("\"immediate\"", "immediate"), ("\"none\"", "none")] {
+            let s = site(&sites, at(src, ctx, word));
+            assert_eq!(
+                (s.kind, s.target.clone()),
+                (SiteKind::Keyword, None),
+                "{word}"
+            );
+        }
+        assert!(LAZY_VALUES.iter().any(|(v, _)| *v == "immediate"));
+        assert!(CASCADE_TOKENS.iter().any(|(v, _)| *v == "none"));
+    }
+
+    const ALIASED: &str = r#"import sqlalchemy.orm
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column as mc, relationship as rel
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mc("user_pk", primary_key=True)
+    posts: Mapped[list["User"]] = rel(lazy="joined")
+    friends: Mapped[list["User"]] = sqlalchemy.orm.relationship(lazy="selectin")
+"#;
+
+    #[test]
+    fn req_data_16_15_aliased_mapped_column_and_relationship_calls_are_scanned() {
+        let sites = sites_of(ALIASED);
+        let db = site(&sites, at(ALIASED, "mc(\"user_pk\"", "user_pk"));
+        assert_eq!(
+            (db.kind, db.target.clone()),
+            (SiteKind::Column, column("User", "id"))
+        );
+        assert!(db.declaration);
+        for (ctx, word) in [("\"joined\"", "joined"), ("\"selectin\"", "selectin")] {
+            let s = site(&sites, at(ALIASED, ctx, word));
+            assert_eq!(s.kind, SiteKind::Keyword, "{word}");
+        }
+    }
+
+    const ANNOT: &str = r#"from typing import Literal, Optional
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[Literal["User", "Admin"]] = mapped_column()
+    boss: Mapped[Optional["User"]] = relationship()
+
+    def me(self) -> "User":
+        return self
+
+    def helper(self, other: "User", third: "User" = None) -> list["User"]:
+        return [self]
+"#;
+
+    #[test]
+    fn req_data_16_16_literal_and_function_signature_strings_are_not_forward_references() {
+        let sites = sites_of(ANNOT);
+        let boss = site(&sites, at(ANNOT, "Optional[\"User\"]", "User"));
+        assert_eq!(boss.target, model("User"));
+        no_site_at(&sites, at(ANNOT, "Literal[\"User\"", "User"));
+        no_site_at(&sites, at(ANNOT, "-> \"User\"", "User"));
+        no_site_at(&sites, at(ANNOT, "other: \"User\"", "User"));
+        no_site_at(&sites, at(ANNOT, "third: \"User\"", "User"));
+        no_site_at(&sites, at(ANNOT, "-> list[\"User\"]", "User"));
     }
 }

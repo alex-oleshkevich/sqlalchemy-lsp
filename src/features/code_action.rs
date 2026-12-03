@@ -2581,7 +2581,7 @@ impl Toggles<'_> {
                 else {
                     return;
                 };
-                let Some((model, col)) = self.fk_target(table, column) else {
+                let Some((model, col)) = self.fk_target(table, column, false) else {
                     return;
                 };
                 if !self.bound_model(&model.name, pt(node.start_position())) {
@@ -2598,7 +2598,7 @@ impl Toggles<'_> {
                 let Some((head, column)) = dotted.rsplit_once('.') else {
                     return;
                 };
-                let Some((model, col)) = self.fk_target(head, column) else {
+                let Some((model, col)) = self.fk_target(head, column, true) else {
                     return;
                 };
                 if last_segment(head) != model.name {
@@ -2618,18 +2618,11 @@ impl Toggles<'_> {
         }
     }
 
-    /// The model and column a `table.column` / `Model.attr` pair resolves to.
-    fn fk_target(&self, table: &str, column: &str) -> Option<(Model, Column)> {
-        let fk = ForeignKeyRef {
-            table: table.to_string(),
-            column: column.to_string(),
-            raw_text: String::new(),
-            range: MRange::default(),
-            halves: None,
-        };
-        let (_, model, col) = self.state.resolve_fk_target(&fk)?;
-        let col = col?;
-        Some((model, col))
+    /// The model and column a `table.column` string (`attribute == false`) or `Model.attr`
+    /// expression (`attribute == true`) resolves to.
+    fn fk_target(&self, table: &str, column: &str, attribute: bool) -> Option<(Model, Column)> {
+        let (_, model, col) = self.state.resolve_fk(table, column, attribute)?;
+        Some((model, col?))
     }
 
     fn relationship(&mut self, rel: &Relationship, owner: Option<&Model>) {

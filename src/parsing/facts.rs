@@ -362,8 +362,8 @@ fn core_column(col: Node, src: &[u8]) -> Option<CoreTableColumn> {
     })
 }
 
-/// `ForeignKey("table.col")` or `ForeignKey("schema.table.col")`; the table is
-/// the segment before the column, so the middle one of a three-part name.
+/// `ForeignKey("table.col")` or `ForeignKey("schema.table.col")`; the table keeps its schema
+/// prefix (`schema.table`).
 fn foreign_key_ref(call: Node, src: &[u8]) -> Option<ForeignKeyRef> {
     let args = call.child_by_field_name("arguments")?;
     let mut c = args.walk();
@@ -372,7 +372,7 @@ fn foreign_key_ref(call: Node, src: &[u8]) -> Option<ForeignKeyRef> {
         .find(|arg| arg.kind() == "string")?;
     let raw = string_value(target, src)?;
     let (prefix, column) = raw.rsplit_once('.')?;
-    let table = prefix.rsplit('.').next()?;
+    let table = prefix;
     if table.is_empty() || column.is_empty() {
         return None;
     }
@@ -382,6 +382,7 @@ fn foreign_key_ref(call: Node, src: &[u8]) -> Option<ForeignKeyRef> {
         raw_text: raw.to_string(),
         range: ts_range(target),
         halves: dotted_halves(target, src, &raw),
+        attribute: false,
     })
 }
 
@@ -645,7 +646,7 @@ users = Table(
         assert!(t.columns[0].foreign_key.is_none());
 
         let fk = t.columns[1].foreign_key.as_ref().expect("fk");
-        assert_eq!(fk.table, "orgs");
+        assert_eq!(fk.table, "app.orgs");
         assert_eq!(fk.column, "id");
         assert_eq!(fk.raw_text, "app.orgs.id");
         assert_starts_at(&fk.range, src, "\"app.orgs.id\"");

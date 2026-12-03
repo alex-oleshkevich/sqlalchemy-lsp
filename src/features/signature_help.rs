@@ -538,6 +538,7 @@ mod tests {
 
     fn col(name: &str, mt: MappedType, nullable: bool, rng: Range) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: mt,

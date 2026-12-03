@@ -1,8 +1,6 @@
 use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
 
-use crate::query::{
-    content_of, op_column_mentions, revision_literal, revision_site, with_model, with_table_model,
-};
+use crate::query::{content_of, op_column_mentions, revision_literal, revision_site};
 use crate::{
     model::types::{ForeignKeyRef, Model},
     state::WorkspaceState,
@@ -70,27 +68,6 @@ fn fk_sites(state: &WorkspaceState) -> Vec<FkSite> {
     out
 }
 
-/// Target of a foreign key: the model's name and the attribute name of the referenced column.
-/// Same resolution as `WorkspaceState::resolve_fk_target` (a schema prefix is stripped; the
-/// table is matched first, then a class name), without cloning the model.
-fn fk_target(fk: &ForeignKeyRef, state: &WorkspaceState) -> Option<(String, Option<String>)> {
-    let table = fk.table.rsplit('.').next().unwrap_or(&fk.table);
-    with_table_model(state, table, |_, m| {
-        (
-            m.name.clone(),
-            m.column_by_db_name(&fk.column).map(|c| c.name.clone()),
-        )
-    })
-    .or_else(|| {
-        with_model(state, table, |_, m| {
-            let col = m
-                .column_by_db_name(&fk.column)
-                .or_else(|| m.column(&fk.column));
-            (m.name.clone(), col.map(|c| c.name.clone()))
-        })
-    })
-}
-
 /// Foreign keys (declared or inherited) that resolve to `target_model`, optionally to the
 /// column with attribute name `col_name`. The location is the half naming the target: the table
 /// half for a model, the column half for a column (the whole reference when it cannot be split).
@@ -101,9 +78,11 @@ fn collect_fk_refs(
     out: &mut Vec<Location>,
 ) {
     for site in fk_sites(state) {
-        let Some((model, col)) = fk_target(&site.fk, state) else {
+        let Some((_, model, col)) = state.resolve_fk_target(&site.fk) else {
             continue;
         };
+        let col = col.map(|c| c.name);
+        let model = model.name;
         let col_ok = col_name.is_none_or(|n| col.as_deref() == Some(n));
         if model == target_model && col_ok {
             let range = match site.fk.halves {
@@ -557,6 +536,7 @@ mod tests {
 
     fn simple_col(name: &str, name_rng: Range) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -574,6 +554,7 @@ mod tests {
 
     fn fk_col(name: &str, name_rng: Range, fk_table: &str, fk_col: &str, fk_rng: Range) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -584,6 +565,7 @@ mod tests {
                 raw_text: format!("{fk_table}.{fk_col}"),
                 range: fk_rng,
                 halves: None,
+                attribute: fk_table.chars().next().is_some_and(char::is_uppercase),
             }),
             doc: None,
             name_range: name_rng,

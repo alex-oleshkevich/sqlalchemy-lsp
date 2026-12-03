@@ -321,16 +321,17 @@ fn try_parse_op_call(
     let full_range = ts_range(*node);
 
     let args_node = node.child_by_field_name("arguments")?;
+    let args = Args::new(&args_node, source);
     let (table_name, column_name, null_constraint_name_range) =
-        extract_op_args(&operation, &args_node, source, full_range, batch_table);
+        extract_op_args(&operation, &args, source, full_range, batch_table);
 
+    let batch = batch_table.is_some();
     let referent_table = if operation == "create_foreign_key" {
-        referent_table_of(&args_node, source, batch_table.is_some())
+        referent_table_of(&args, source, batch)
     } else {
         None
     };
 
-    let batch = batch_table.is_some();
     let mut columns = Vec::new();
     let mut opaque_columns = false;
     let mut new_column_name = None;
@@ -340,34 +341,30 @@ fn try_parse_op_call(
     // String members of the list at positional `idx` (one less for a batch call) or `kw=`.
     let list_arg = |idx: usize, kw: &str| {
         let idx = if batch { idx - 1 } else { idx };
-        arg_or_kw(&args_node, source, idx, kw)
+        args.get(idx, kw)
             .map(|n| string_items(&n, source))
             .unwrap_or_default()
     };
     match (operation.as_str(), batch) {
         ("create_table", false) => {
-            (columns, opaque_columns) = create_table_columns(
-                &args_node,
-                source,
-                aliases,
-                &mut column_refs,
-                &mut foreign_keys,
-            );
+            (columns, opaque_columns) =
+                create_table_columns(&args, source, aliases, &mut column_refs, &mut foreign_keys);
         }
         ("add_column", _) => {
-            let idx = usize::from(!batch);
-            let first = positional_args(&args_node).get(idx).copied();
-            if batch {
-                if let Some(col) = first.and_then(|n| column_decl(&n, source, aliases)) {
-                    columns.push(col);
+            let first = args.positional.get(usize::from(!batch)).copied();
+            if let Some(col) = first.or_else(|| args.keyword("column")) {
+                if is_call_to(&col, "Column", source, aliases) {
+                    let decl = column_call(&col, source, aliases, &mut foreign_keys);
+                    // Only a batch call's positional column is a declared column.
+                    if batch && first.is_some() {
+                        columns.extend(decl);
+                    }
                 }
-            }
-            if let Some(col) = first.or_else(|| keyword_arg(&args_node, source, "column")) {
-                column_foreign_keys(&col, source, aliases, &mut foreign_keys);
             }
         }
         ("alter_column", _) => {
-            new_column_name = keyword_arg(&args_node, source, "new_column_name")
+            new_column_name = args
+                .keyword("new_column_name")
                 .filter(|n| plain_string(n))
                 .map(|n| ColumnRef {
                     name: strip_string_quotes(node_text(n, source)).to_string(),
@@ -445,19 +442,25 @@ fn sqlalchemy_import_aliases(root: Node, source: &[u8]) -> Vec<(String, String)>
 
 /// Callee name of `call`, resolving `from sqlalchemy import Column as C` aliases and
 /// dropping a module prefix (`sa.Column`, `sqlalchemy.Column`).
-fn callee_name(call: &Node, source: &[u8], aliases: &[(String, String)]) -> Option<String> {
+fn callee_name<'a>(
+    call: &Node,
+    source: &'a [u8],
+    aliases: &'a [(String, String)],
+) -> Option<&'a str> {
     let func = call.child_by_field_name("function")?;
     let text = node_text(func, source);
-    match text.rsplit_once('.') {
-        Some((_, last)) => Some(last.to_string()),
-        None => Some(
-            aliases
-                .iter()
-                .find(|(alias, _)| alias == text)
-                .map_or(text, |(_, orig)| orig.as_str())
-                .to_string(),
-        ),
-    }
+    Some(match text.rsplit_once('.') {
+        Some((_, last)) => last,
+        None => aliases
+            .iter()
+            .find(|(alias, _)| alias == text)
+            .map_or(text, |(_, orig)| orig.as_str()),
+    })
+}
+
+/// `node` is a call whose resolved callee name is `name`.
+fn is_call_to(node: &Node, name: &str, source: &[u8], aliases: &[(String, String)]) -> bool {
+    node.kind() == "call" && callee_name(node, source, aliases) == Some(name)
 }
 
 /// A `string` node without f-string interpolation.
@@ -514,32 +517,53 @@ fn revision_refs(rhs: &Node, source: &[u8]) -> Vec<RevisionRef> {
     }
 }
 
-/// Non-comment, non-keyword argument nodes of an argument list.
-fn positional_args<'a>(args: &Node<'a>) -> Vec<Node<'a>> {
-    let mut c = args.walk();
-    args.named_children(&mut c)
-        .filter(|n| !matches!(n.kind(), "comment" | "keyword_argument"))
-        .collect()
+/// The arguments of one call, scanned once: positional nodes (comments skipped) and
+/// `name=value` keywords, both in source order.
+struct Args<'a> {
+    positional: Vec<Node<'a>>,
+    keywords: Vec<(&'a str, Node<'a>)>,
 }
 
-/// Value of `name=<value>` in an argument list.
-fn keyword_arg<'a>(args: &Node<'a>, source: &[u8], name: &str) -> Option<Node<'a>> {
-    let mut c = args.walk();
-    args.named_children(&mut c)
-        .filter(|n| n.kind() == "keyword_argument")
-        .find(|n| {
-            n.child_by_field_name("name")
-                .is_some_and(|k| node_text(k, source) == name)
-        })
-        .and_then(|n| n.child_by_field_name("value"))
-}
+impl<'a> Args<'a> {
+    fn new(args: &Node<'a>, source: &'a [u8]) -> Self {
+        let mut positional = Vec::new();
+        let mut keywords = Vec::new();
+        let mut c = args.walk();
+        for child in args.named_children(&mut c) {
+            match child.kind() {
+                "comment" => {}
+                "keyword_argument" => {
+                    if let (Some(name), Some(value)) = (
+                        child.child_by_field_name("name"),
+                        child.child_by_field_name("value"),
+                    ) {
+                        keywords.push((node_text(name, source), value));
+                    }
+                }
+                _ => positional.push(child),
+            }
+        }
+        Self {
+            positional,
+            keywords,
+        }
+    }
 
-/// Positional argument `idx`, else the value of `kw=`.
-fn arg_or_kw<'a>(args: &Node<'a>, source: &[u8], idx: usize, kw: &str) -> Option<Node<'a>> {
-    positional_args(args)
-        .get(idx)
-        .copied()
-        .or_else(|| keyword_arg(args, source, kw))
+    /// Value of `name=<value>`.
+    fn keyword(&self, name: &str) -> Option<Node<'a>> {
+        self.keywords
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| *v)
+    }
+
+    /// Positional argument `idx`, else the value of `kw=`.
+    fn get(&self, idx: usize, kw: &str) -> Option<Node<'a>> {
+        self.positional
+            .get(idx)
+            .copied()
+            .or_else(|| self.keyword(kw))
+    }
 }
 
 /// A plain string node as a column name with its content range.
@@ -562,43 +586,37 @@ fn string_items(n: &Node, source: &[u8]) -> Vec<OpColumn> {
         .collect()
 }
 
-/// `Column("name", ...)` with a plain-string first argument → that name and content range.
-fn column_decl(n: &Node, source: &[u8], aliases: &[(String, String)]) -> Option<OpColumn> {
-    if n.kind() != "call" || callee_name(n, source, aliases)? != "Column" {
-        return None;
-    }
-    let args = n.child_by_field_name("arguments")?;
-    let first = positional_args(&args).into_iter().next()?;
-    plain_string(&first).then(|| op_column(first, source))
-}
-
-/// `ForeignKey("t.c")` positional arguments of a `Column(...)` call → their references.
-fn column_foreign_keys(
+/// One pass over a `Column(...)` call (callee already checked): the plain-string first
+/// positional as the declared column, and every positional `ForeignKey(...)` reference into
+/// `out`.
+fn column_call(
     col: &Node,
     source: &[u8],
     aliases: &[(String, String)],
     out: &mut Vec<ForeignKeyRef>,
-) {
-    if col.kind() != "call" || callee_name(col, source, aliases).as_deref() != Some("Column") {
-        return;
-    }
-    let Some(args) = col.child_by_field_name("arguments") else {
-        return;
-    };
-    for arg in positional_args(&args) {
-        if arg.kind() != "call"
-            || callee_name(&arg, source, aliases).as_deref() != Some("ForeignKey")
-        {
+) -> Option<OpColumn> {
+    let args = col.child_by_field_name("arguments")?;
+    let mut decl = None;
+    let mut first = true;
+    let mut c = args.walk();
+    for arg in args.named_children(&mut c) {
+        if matches!(arg.kind(), "comment" | "keyword_argument") {
             continue;
         }
-        if let Some(fk) = arg
-            .child_by_field_name("arguments")
-            .and_then(|a| arg_or_kw(&a, source, 0, "column"))
-            .and_then(|n| fk_ref(n, source))
-        {
-            out.push(fk);
+        if std::mem::take(&mut first) && plain_string(&arg) {
+            decl = Some(op_column(arg, source));
+        }
+        if is_call_to(&arg, "ForeignKey", source, aliases) {
+            if let Some(fk) = arg
+                .child_by_field_name("arguments")
+                .and_then(|a| Args::new(&a, source).get(0, "column"))
+                .and_then(|n| fk_ref(n, source))
+            {
+                out.push(fk);
+            }
         }
     }
+    decl
 }
 
 /// Column strings and FK references of a table-level constraint or index (`constructor`, the
@@ -613,12 +631,14 @@ fn constraint_refs(
     let Some(args) = call.child_by_field_name("arguments") else {
         return;
     };
+    let args = Args::new(&args, source);
     match constructor {
         "ForeignKeyConstraint" => {
-            if let Some(local) = arg_or_kw(&args, source, 0, "columns") {
+            if let Some(local) = args.get(0, "columns") {
                 column_refs.extend(string_items(&local, source));
             }
-            if let Some(remote) = arg_or_kw(&args, source, 1, "refcolumns")
+            if let Some(remote) = args
+                .get(1, "refcolumns")
                 .filter(|n| matches!(n.kind(), "list" | "tuple"))
             {
                 let mut c = remote.walk();
@@ -633,11 +653,11 @@ fn constraint_refs(
             // `Index("ix_name", "a", ...)`: the first positional is the index name.
             let skip = usize::from(constructor == "Index");
             column_refs.extend(
-                positional_args(&args)
-                    .into_iter()
+                args.positional
+                    .iter()
                     .skip(skip)
-                    .filter(plain_string)
-                    .map(|n| op_column(n, source)),
+                    .filter(|n| plain_string(n))
+                    .map(|&n| op_column(n, source)),
             );
         }
         _ => {}
@@ -647,7 +667,7 @@ fn constraint_refs(
 /// Columns declared by `op.create_table("t", ...)` and whether any argument was unreadable;
 /// constraint column strings go to `column_refs`, FK references to `foreign_keys`.
 fn create_table_columns(
-    args: &Node,
+    args: &Args,
     source: &[u8],
     aliases: &[(String, String)],
     column_refs: &mut Vec<OpColumn>,
@@ -655,22 +675,19 @@ fn create_table_columns(
 ) -> (Vec<OpColumn>, bool) {
     let mut columns = Vec::new();
     let mut opaque = false;
-    for arg in positional_args(args).into_iter().skip(1) {
+    for arg in args.positional.iter().skip(1) {
         let name = if arg.kind() == "call" {
-            callee_name(&arg, source, aliases)
+            callee_name(arg, source, aliases)
         } else {
             None
         };
-        match name.as_deref() {
-            Some("Column") => {
-                column_foreign_keys(&arg, source, aliases, foreign_keys);
-                match column_decl(&arg, source, aliases) {
-                    Some(col) => columns.push(col),
-                    None => opaque = true,
-                }
-            }
+        match name {
+            Some("Column") => match column_call(arg, source, aliases, foreign_keys) {
+                Some(col) => columns.push(col),
+                None => opaque = true,
+            },
             Some(n) if TABLE_CONSTRAINTS.contains(&n) => {
-                constraint_refs(&arg, n, source, column_refs, foreign_keys);
+                constraint_refs(arg, n, source, column_refs, foreign_keys);
             }
             _ => opaque = true,
         }
@@ -698,7 +715,7 @@ const NO_TABLE_OPS: &[&str] = &["execute", "get_bind", "get_context", "run_async
 /// `batch_alter_table`, so every positional argument shifts one place left.
 fn extract_op_args(
     operation: &str,
-    args: &Node,
+    args: &Args,
     source: &[u8],
     call_range: crate::model::types::Range,
     batch_table: Option<&TableRef>,
@@ -717,31 +734,15 @@ fn extract_op_args(
         return (None, None, None);
     }
 
-    let mut c = args.walk();
-    let mut positional: Vec<Node> = Vec::new();
-    let mut keywords: Vec<(String, Node)> = Vec::new();
-    for child in args.named_children(&mut c) {
-        match child.kind() {
-            "comment" => {}
-            "keyword_argument" => {
-                if let (Some(name), Some(value)) = (
-                    child.child_by_field_name("name"),
-                    child.child_by_field_name("value"),
-                ) {
-                    keywords.push((node_text(name, source).to_string(), value));
-                }
-            }
-            _ => positional.push(child),
-        }
-    }
     // Positional slot first, then any of the keyword spellings.
     let pick = |idx: Option<usize>, kws: &[&str]| -> Option<Node> {
-        idx.and_then(|i| positional.get(i).copied()).or_else(|| {
-            keywords
-                .iter()
-                .find(|(n, _)| kws.contains(&n.as_str()))
-                .map(|(_, v)| *v)
-        })
+        idx.and_then(|i| args.positional.get(i).copied())
+            .or_else(|| {
+                args.keywords
+                    .iter()
+                    .find(|(n, _)| kws.contains(n))
+                    .map(|(_, v)| *v)
+            })
     };
 
     let is_constraint_op = CONSTRAINT_OPS.contains(&operation);
@@ -798,12 +799,8 @@ fn extract_op_args(
 
 /// The referent table string of `create_foreign_key(name, source, referent, ...)`; a batch call
 /// has no source argument, so it is the second positional there.
-fn referent_table_of(args: &Node, source: &[u8], batch: bool) -> Option<TableRef> {
-    let idx = if batch { 1 } else { 2 };
-    let node = positional_args(args)
-        .get(idx)
-        .copied()
-        .or_else(|| keyword_arg(args, source, "referent_table"))?;
+fn referent_table_of(args: &Args, source: &[u8], batch: bool) -> Option<TableRef> {
+    let node = args.get(if batch { 1 } else { 2 }, "referent_table")?;
     if node.kind() != "string" {
         return None;
     }
@@ -997,7 +994,7 @@ def downgrade() -> None:
     }
 
     #[test]
-    fn index_ops_record_their_table() {
+    fn req_data_09b_01_index_ops_record_their_table() {
         let src = r#"
 from alembic import op
 revision = "bcd23456"
@@ -1393,7 +1390,7 @@ def downgrade() -> None:
     }
 
     #[test]
-    fn create_foreign_key_records_local_and_remote_columns() {
+    fn req_data_09b_02_create_foreign_key_records_local_and_remote_columns() {
         let src = src_of(
             "def upgrade():\n    op.create_foreign_key(None, \"mobile_profiles\", \"proxies\", [\"proxy_id\"], [\"id\"])\n",
         );
@@ -1407,7 +1404,7 @@ def downgrade() -> None:
     }
 
     #[test]
-    fn create_foreign_key_keyword_and_batch_forms_record_columns() {
+    fn req_data_09b_03_create_foreign_key_keyword_and_batch_forms_record_columns() {
         let src = src_of(
             "def upgrade():\n    op.create_foreign_key(\"fk\", \"posts\", \"users\", local_cols=[\"a\"], remote_cols=[\"b\"])\n    with op.batch_alter_table(\"posts\") as batch_op:\n        batch_op.create_foreign_key(\"fk\", \"users\", [\"uid\"], [\"id\"])\n",
         );
@@ -1429,7 +1426,7 @@ def downgrade() -> None:
     }
 
     #[test]
-    fn index_unique_and_primary_key_ops_record_column_refs() {
+    fn req_data_09b_04_index_unique_and_primary_key_ops_record_column_refs() {
         let src = src_of(
             "def upgrade():\n    op.create_index(\"ix_t_a\", \"t\", [\"a\", \"b\"])\n    op.create_unique_constraint(\"uq\", \"t\", [\"a\"])\n    op.create_primary_key(\"pk\", \"t\", columns=(\"id\",))\n    with op.batch_alter_table(\"bt\") as batch_op:\n        batch_op.create_index(\"ix_bt_c\", [\"c\"])\n        batch_op.create_unique_constraint(\"uq_bt\", [\"d\", sa.text(\"lower(e)\")])\n",
         );
@@ -1456,7 +1453,7 @@ def downgrade() -> None:
     }
 
     #[test]
-    fn create_table_records_constraint_columns_and_foreign_keys() {
+    fn req_data_09b_05_create_table_records_constraint_columns_and_foreign_keys() {
         let src = src_of(
             "def upgrade():\n    op.create_table(\"posts\", sa.Column(\"author_id\", sa.Integer(), sa.ForeignKey(\"users.id\")), sa.ForeignKeyConstraint([\"editor_id\"], [\"users.id\"]), sa.UniqueConstraint(\"slug\"))\n",
         );
@@ -1475,7 +1472,7 @@ def downgrade() -> None:
     }
 
     #[test]
-    fn create_table_constraint_keywords_index_name_and_aliases() {
+    fn req_data_09b_06_create_table_constraint_keywords_index_name_and_aliases() {
         let src = "from alembic import op\nfrom sqlalchemy import Column as C, ForeignKey as FKey, ForeignKeyConstraint, Index, PrimaryKeyConstraint\nrevision = \"r1\"\ndef upgrade():\n    op.create_table(\"t\", C(\"a\", FKey(\"u.id\")), ForeignKeyConstraint(columns=[\"b\"], refcolumns=[\"v.id\"]), PrimaryKeyConstraint(\"a\", \"b\"), Index(\"ix_t_c\", \"c\"), sa.CheckConstraint(\"a > 0\"))\n";
         let mf = ext_raw(src);
         let op = find(&mf, "create_table");
@@ -1490,7 +1487,7 @@ def downgrade() -> None:
     }
 
     #[test]
-    fn add_column_records_foreign_keys() {
+    fn req_data_09b_07_add_column_records_foreign_keys() {
         let src = src_of(
             "def upgrade():\n    op.add_column(\"posts\", sa.Column(\"author_id\", sa.Integer, sa.ForeignKey(\"users.id\")))\n    with op.batch_alter_table(\"posts\") as batch_op:\n        batch_op.add_column(sa.Column(\"editor_id\", sa.ForeignKey(\"accounts.uid\")))\n",
         );

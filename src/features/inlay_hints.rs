@@ -1,3 +1,7 @@
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use tower_lsp_server::ls_types::{
     InlayHint, InlayHintKind, InlayHintLabel, InlayHintTooltip, Position, Range, Uri,
 };
@@ -56,8 +60,9 @@ pub fn provide_inlay_hints(uri: &Uri, range: &Range, state: &WorkspaceState) -> 
 
     let mut hints = Vec::new();
 
-    migration_table_hints(&op_calls, range, state, &mut hints);
-    migration_column_hints(uri, &op_calls, range, state, &mut hints);
+    let ctx = MigrationCtx::new(uri, state);
+    migration_table_hints(&op_calls, range, &ctx, &mut hints);
+    migration_column_hints(&op_calls, range, &ctx, &mut hints);
 
     for model in &models {
         for col in model.columns.values() {
@@ -234,12 +239,84 @@ fn association_proxy_hints(
     }
 }
 
+/// Table name → its model, resolved once per request (`None` when unmapped).
+type TableModels = HashMap<String, Option<Rc<(Uri, Model)>>>;
+
+/// Per-request state of the migration hints: the file source (cloned out of its DashMap guard
+/// once, with line offsets) and each table's model resolved once, however many ops name it.
+struct MigrationCtx<'a> {
+    uri: &'a Uri,
+    state: &'a WorkspaceState,
+    source: OnceCell<Option<(String, Vec<usize>)>>,
+    models: RefCell<TableModels>,
+}
+
+impl<'a> MigrationCtx<'a> {
+    fn new(uri: &'a Uri, state: &'a WorkspaceState) -> Self {
+        Self {
+            uri,
+            state,
+            source: OnceCell::new(),
+            models: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn model_for_table(&self, table: &str) -> Option<Rc<(Uri, Model)>> {
+        if let Some(hit) = self.models.borrow().get(table) {
+            return hit.clone();
+        }
+        let found = self.state.model_for_table(table).map(Rc::new);
+        self.models
+            .borrow_mut()
+            .insert(table.to_string(), found.clone());
+        found
+    }
+
+    /// Position right after the closing delimiter of the string `c` (`"`, `'`, `"""` or
+    /// `'''`), read from the source: `c.range` is the string content. `None` for a string
+    /// spanning lines or a file without indexed source (P4).
+    fn after_column_string(&self, c: &OpColumn) -> Option<Position> {
+        if c.range.start_line != c.range.end_line {
+            return None;
+        }
+        let (source, starts) = self
+            .source
+            .get_or_init(|| {
+                let source = self.state.file_sources.get(self.uri)?.clone();
+                // Same line splitting as `str::lines`: no phantom line after a final newline.
+                let mut starts = vec![0];
+                starts.extend(
+                    source
+                        .match_indices('\n')
+                        .map(|(i, _)| i + 1)
+                        .filter(|&i| i < source.len()),
+                );
+                Some((source, starts))
+            })
+            .as_ref()?;
+        let from = *starts.get(c.range.end_line as usize)?;
+        let to = starts
+            .get(c.range.end_line as usize + 1)
+            .copied()
+            .unwrap_or(source.len());
+        let line = source[from..to].trim_end_matches('\n');
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let closing = line.as_bytes().get(c.range.end_col as usize..)?;
+        let width = if closing.starts_with(b"'''") || closing.starts_with(b"\"\"\"") {
+            3
+        } else {
+            1
+        };
+        Some(lsp_pos(c.range.end_line, c.range.end_col + width))
+    }
+}
+
 /// `→ Model` right after the table string of each `op.*` call that resolves to a model
 /// (REQ-HINT-07). Only migration files carry op calls, so other files yield nothing.
 fn migration_table_hints(
     op_calls: &[OpCall],
     range: &Range,
-    state: &WorkspaceState,
+    ctx: &MigrationCtx,
     hints: &mut Vec<InlayHint>,
 ) {
     for op in op_calls {
@@ -248,9 +325,10 @@ fn migration_table_hints(
             if !in_range(range, r.start_line) {
                 continue;
             }
-            let Some((model_uri, model)) = state.model_for_table(&tref.name) else {
+            let Some(found) = ctx.model_for_table(&tref.name) else {
                 continue;
             };
+            let (model_uri, model) = &*found;
             let file = model_uri
                 .path()
                 .as_str()
@@ -272,64 +350,42 @@ fn migration_table_hints(
 /// `→ Model.attr` after a `column_refs` string only when the attribute is named differently
 /// from the DB column (otherwise the hint repeats the string).
 fn migration_column_hints(
-    uri: &Uri,
     op_calls: &[OpCall],
     range: &Range,
-    state: &WorkspaceState,
+    ctx: &MigrationCtx,
     hints: &mut Vec<InlayHint>,
 ) {
     for op in op_calls {
         for fk in &op.foreign_keys {
-            fk_ref_hint(fk, range, state, hints);
+            fk_ref_hint(fk, range, ctx.state, hints);
         }
         op_column_hints(
-            uri,
             op.table_name.as_ref(),
             &op.column_refs,
             true,
             range,
-            state,
+            ctx,
             hints,
         );
         op_column_hints(
-            uri,
             op.referent_table.as_ref(),
             &op.remote_columns,
             false,
             range,
-            state,
+            ctx,
             hints,
         );
     }
-}
-
-/// Position right after the closing delimiter of the string `c` (`"`, `'`, `"""` or `'''`),
-/// read from the source: `c.range` is the string content. `None` for a string spanning lines
-/// or a file without indexed source (P4).
-fn after_column_string(uri: &Uri, state: &WorkspaceState, c: &OpColumn) -> Option<Position> {
-    if c.range.start_line != c.range.end_line {
-        return None;
-    }
-    let source = state.file_sources.get(uri)?;
-    let line = source.lines().nth(c.range.end_line as usize)?;
-    let closing = line.as_bytes().get(c.range.end_col as usize..)?;
-    let width = if closing.starts_with(b"'''") || closing.starts_with(b"\"\"\"") {
-        3
-    } else {
-        1
-    };
-    Some(lsp_pos(c.range.end_line, c.range.end_col + width))
 }
 
 /// `→ Model.attr` after each string of `cols` naming a column of `table`'s model by DB name;
 /// `renamed_only` skips columns whose attribute name equals the DB name.
 fn op_column_hints(
-    uri: &Uri,
     table: Option<&TableRef>,
     cols: &[OpColumn],
     renamed_only: bool,
     range: &Range,
-    state: &WorkspaceState,
+    ctx: &MigrationCtx,
     hints: &mut Vec<InlayHint>,
 ) {
     let Some(table) = table else {
@@ -338,9 +394,10 @@ fn op_column_hints(
     if !cols.iter().any(|c| in_range(range, c.range.start_line)) {
         return;
     }
-    let Some((_, model)) = state.model_for_table(&table.name) else {
+    let Some(found) = ctx.model_for_table(&table.name) else {
         return;
     };
+    let model = &found.1;
     for c in cols {
         if !in_range(range, c.range.start_line) {
             continue;
@@ -359,7 +416,7 @@ fn op_column_hints(
         } else {
             format!("Foreign key to {}.{}", model.name, col.name)
         };
-        let Some(at) = after_column_string(uri, state, c) else {
+        let Some(at) = ctx.after_column_string(c) else {
             continue;
         };
         hints.push(hint(at, format!("→ {}.{}", model.name, col.name), tooltip));
@@ -403,6 +460,7 @@ mod tests {
 
     fn plain_col(name: &str, r: MRange) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -420,6 +478,7 @@ mod tests {
 
     fn fk_col(name: &str, table: &str, column: &str, r: MRange) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -430,6 +489,7 @@ mod tests {
                 raw_text: format!("{table}.{column}"),
                 range: r,
                 halves: None,
+                attribute: table.starts_with(char::is_uppercase),
             }),
             doc: None,
             name_range: r,
@@ -674,7 +734,7 @@ mod tests {
     // ── non-FK column → no hint ──────────────────────────────────────────────
 
     #[test]
-    fn plain_column_no_hint() {
+    fn req_hint_02_plain_column_no_hint() {
         let state = WorkspaceState::new();
         let u = uri("file:///post.py");
         let mut post = base_model("Post", "posts", 0);
@@ -689,7 +749,7 @@ mod tests {
     // ── unresolvable relationship target → no hint ──────────────────────────
 
     #[test]
-    fn unresolved_rel_target_no_hint() {
+    fn req_hint_03_unresolved_rel_target_no_hint() {
         let state = WorkspaceState::new();
         let u = uri("file:///post.py");
         let mut post = base_model("Post", "posts", 0);
@@ -744,6 +804,7 @@ mod fk_target_tests {
 
     fn col(name: &str, fk: Option<(&str, &str)>, r: MRange) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -754,6 +815,7 @@ mod fk_target_tests {
                 raw_text: format!("{t}.{c}"),
                 range: r,
                 halves: None,
+                attribute: t.starts_with(char::is_uppercase),
             }),
             doc: None,
             name_range: r,
@@ -795,12 +857,12 @@ mod fk_target_tests {
     }
 
     #[test]
-    fn no_hint_when_target_column_missing() {
+    fn req_hint_08_no_hint_when_target_column_missing() {
         assert!(hints_for(&["id"], ("users", "nope")).is_empty());
     }
 
     #[test]
-    fn attribute_fk_gets_hint() {
+    fn req_hint_08_attribute_fk_gets_hint() {
         let hints = hints_for(&["id"], ("User", "id"));
         assert_eq!(hints.len(), 1);
         match &hints[0].label {
@@ -864,6 +926,7 @@ mod db_and_migration_hint_tests {
     fn col(name: &str, key: Option<&str>, line: u32) -> Column {
         let r = rng(line, 4, line, 50);
         Column {
+            table_key: None,
             name: name.to_string(),
             key: key.map(str::to_string),
             mapped_type: MappedType::Int,
@@ -1140,7 +1203,7 @@ class Post(Base):
     }
 
     #[test]
-    fn mixin_columns_get_fk_and_db_name_hints() {
+    fn req_hint_08_mixin_columns_get_fk_and_db_name_hints() {
         let state = workspace();
         // `Comment` inherits the same-file mixin's columns (same ranges): still one hint each.
         let src = r#"from sqlalchemy import ForeignKey
@@ -1179,7 +1242,7 @@ class Comment(WithOwner):
     }
 
     #[test]
-    fn table_args_foreign_key_constraint_referred_columns() {
+    fn req_hint_08_table_args_foreign_key_constraint_referred_columns() {
         let state = workspace();
         let src = r#"from sqlalchemy import ForeignKeyConstraint
 from sqlalchemy.orm import Mapped, mapped_column
@@ -1206,7 +1269,7 @@ class Article:
     }
 
     #[test]
-    fn core_table_column_foreign_keys() {
+    fn req_hint_08_core_table_column_foreign_keys() {
         let state = workspace();
         let src = r#"from sqlalchemy import Column, ForeignKey, Table
 from models import Base
@@ -1222,7 +1285,7 @@ u = Table("u", Base.metadata, Column("x_id", ForeignKey("users.nope")), Column("
     }
 
     #[test]
-    fn migration_fk_remote_and_renamed_column_hints() {
+    fn req_hint_09_migration_fk_remote_and_renamed_column_hints() {
         let state = workspace();
         let src = r#"from alembic import op
 import sqlalchemy as sa
@@ -1301,7 +1364,7 @@ title'''])
     }
 
     #[test]
-    fn association_proxy_hints_resolve_through_the_relationship() {
+    fn req_hint_10_association_proxy_hints_resolve_through_the_relationship() {
         let state = WorkspaceState::new();
         let src = r#"from sqlalchemy import ForeignKey
 from sqlalchemy.ext.associationproxy import association_proxy

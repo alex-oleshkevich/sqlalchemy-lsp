@@ -239,6 +239,7 @@ mod tests {
 
     fn col(name: &str, annotated: bool) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Str,

@@ -634,6 +634,7 @@ mod tests {
 
     fn simple_col(name: &str, name_rng: Range) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -657,6 +658,7 @@ mod tests {
         fk_rng: Range,
     ) -> Column {
         Column {
+            table_key: None,
             name: name.to_string(),
             key: None,
             mapped_type: MappedType::Int,
@@ -667,6 +669,7 @@ mod tests {
                 raw_text: format!("{fk_table}.{fk_col_name}"),
                 range: fk_rng,
                 halves: None,
+                attribute: false,
             }),
             doc: None,
             name_range: name_rng,
