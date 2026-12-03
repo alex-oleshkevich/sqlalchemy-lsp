@@ -1912,7 +1912,7 @@ mod tests {
     }
 
     #[test]
-    fn two_models_same_file_dispatch_returns_correct_card() {
+    fn req_hov_01_02_two_models_same_file_dispatch_returns_correct_card() {
         let state = WorkspaceState::new();
         let u = uri("file:///models.py");
         // Profile at line 0, User at line 10 — non-overlapping ranges
@@ -1954,7 +1954,7 @@ mod tests {
     // ── Identifier fallback: works in non-model files too ───────────────────
 
     #[test]
-    fn hover_model_name_in_router_file_returns_card() {
+    fn req_hov_10_03_model_name_in_router_file_returns_card() {
         // Router files have no SA models of their own, but hovering on a known
         // model name should still return the model card via the global index.
         let state = WorkspaceState::new();
@@ -1983,7 +1983,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_model_name_in_model_file_fallback_returns_card() {
+    fn req_hov_10_04_model_name_in_model_file_returns_card() {
         // Fallback fires in SA model files for references to other models.
         let state = WorkspaceState::new();
 
@@ -2014,7 +2014,7 @@ mod tests {
     }
 
     #[test]
-    fn hover_on_non_model_identifier_in_router_file_returns_none() {
+    fn req_hov_09_02_non_model_identifier_in_router_file_returns_none() {
         let state = WorkspaceState::new();
         let router_uri = uri("file:///router.py");
         let router_src = "def handle(request):\n    pass\n";
@@ -2025,14 +2025,14 @@ mod tests {
     }
 
     #[test]
-    fn word_at_does_not_panic_mid_multibyte_char() {
+    fn req_hov_08_01_word_at_does_not_panic_mid_multibyte_char() {
         // "х" (Cyrillic) occupies bytes 2..4; character=3 lands inside it.
         let src = "x х y";
         let _ = word_at(src, pos(0, 3));
     }
 
     #[test]
-    fn word_at_after_multibyte_separator() {
+    fn req_hov_08_02_word_at_after_multibyte_separator() {
         // `€` is three bytes (4..7); the word after it starts at byte 7, not inside `€`.
         let (word, _) = word_at("x = €abc", pos(0, 8)).expect("word after separator");
         assert_eq!(word, "abc");
@@ -2096,7 +2096,7 @@ mod tests {
     }
 
     #[test]
-    fn hov_attribute_fk_hover_shows_column_card() {
+    fn req_hov_01_03_attribute_fk_hover_shows_column_card() {
         let state = WorkspaceState::new();
         state.update_file(
             &uri("file:///user.py"),
@@ -2123,7 +2123,7 @@ mod tests {
     }
 
     #[test]
-    fn hov_attribute_expr_in_order_by_shows_column_card() {
+    fn req_hov_02_03_attribute_expr_in_order_by_shows_column_card() {
         let state = WorkspaceState::new();
         let mut user = simple_model("User", "users", "id");
         user.inherited
@@ -2140,7 +2140,7 @@ mod tests {
     }
 
     #[test]
-    fn hov_fk_target_not_in_workspace_vs_resolved_attribute() {
+    fn req_hov_04_03_fk_target_resolved_attribute_not_flagged() {
         let state = WorkspaceState::new();
         state.update_file(
             &uri("file:///user.py"),
@@ -2162,7 +2162,7 @@ mod tests {
     }
 
     #[test]
-    fn hov_word_in_comment_or_string_does_not_hover() {
+    fn req_hov_09_03_word_in_comment_or_string_does_not_hover() {
         let state = WorkspaceState::new();
         state.update_file(
             &uri("file:///user.py"),
@@ -2180,7 +2180,7 @@ mod tests {
     }
 
     #[test]
-    fn hov_model_card_real_bases_order_cap_and_inherited() {
+    fn req_hov_10_05_model_card_bases_order_cap_and_inherited() {
         let mut model = simple_model("User", "users", "c0");
         model.bases = vec!["Subject".into()];
         model.columns.clear();
@@ -2199,7 +2199,7 @@ mod tests {
     }
 
     #[test]
-    fn hov_used_by_includes_self_reference_without_duplicates() {
+    fn req_hov_03_01_used_by_includes_self_reference_without_duplicates() {
         let mut node = simple_model("Node", "nodes", "id");
         node.columns.get_mut("id").unwrap().args.primary_key = true;
         for (n, line) in [("parent_id", 6), ("alt_id", 7)] {
@@ -2226,7 +2226,7 @@ mod tests {
     }
 
     #[test]
-    fn hov_column_card_rows_comment_server_default_and_relationship_uselist() {
+    fn req_hov_02_04_column_card_rows_comment_server_default_uselist() {
         let state = WorkspaceState::new();
         let mut model = simple_model("User", "users", "email");
         {
@@ -2248,7 +2248,7 @@ mod tests {
     }
 
     #[test]
-    fn hov_back_populates_counterpart_inherited_with_secondary() {
+    fn req_hov_07_03_back_populates_counterpart_inherited_with_secondary() {
         let state = WorkspaceState::new();
         let mut tag = simple_model("Tag", "tags", "id");
         let mut rel = mk_rel("posts", "Post", 9);
@@ -2639,7 +2639,7 @@ class Post(Base):
     }
 
     #[test]
-    fn multibyte_revision_and_op_sites_hover_with_byte_ranges() {
+    fn req_hov_08_03_multibyte_revision_and_op_sites_hover_with_byte_ranges() {
         let state = WorkspaceState::new();
         let post_src = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass Post(Base):\n    __tablename__ = \"posts\"\n    ñame: Mapped[str] = mapped_column()\n";
         index_py(&state, "file:///post.py", post_src);
@@ -2679,7 +2679,7 @@ class Post(Base):
     // REQ-HOV-04: the table half shows the model card, the column half the column card; an
     // unresolved column half falls back to the FK card.
     #[test]
-    fn fk_string_hover_per_half() {
+    fn req_hov_04_04_fk_string_hover_per_half() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///m.py", FK_SRC);
         let table = provide_hover(&u, at(FK_SRC, "\"users.id\"", 2), &state).unwrap();
@@ -2733,7 +2733,7 @@ class Note(Model):
     }
 
     #[test]
-    fn inherited_column_card_names_the_declaring_base() {
+    fn req_hov_14_01_inherited_column_card_names_the_declaring_base() {
         let state = WorkspaceState::new();
         index_py(&state, "file:///app/base.py", INH_BASE);
         let models = index_py(&state, "file:///app/models.py", INH_MODELS);
@@ -2767,7 +2767,7 @@ class Note(Model):
     }
 
     #[test]
-    fn same_file_mixin_column_is_inherited_and_counts_its_users() {
+    fn req_hov_14_02_same_file_mixin_column_is_inherited_and_counts_its_users() {
         let src = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -2809,7 +2809,7 @@ class User(Audit, Base):
     }
 
     #[test]
-    fn mixin_column_card_counts_inheriting_models() {
+    fn req_hov_15_01_mixin_column_card_counts_inheriting_models() {
         let state = WorkspaceState::new();
         let base = index_py(&state, "file:///app/base.py", INH_BASE);
         index_py(&state, "file:///app/models.py", INH_MODELS);
@@ -2842,7 +2842,7 @@ class User(Audit, Base):
     }
 
     #[test]
-    fn mixin_card_has_no_table_row_and_inherited_from_comes_first() {
+    fn req_hov_15_02_mixin_card_has_no_table_row_and_inherited_from_comes_first() {
         let state = WorkspaceState::new();
         let base = index_py(&state, "file:///app/base.py", INH_BASE);
         let models = index_py(&state, "file:///app/models.py", INH_MODELS);
@@ -2866,5 +2866,161 @@ class User(Audit, Base):
             "{md}"
         );
         assert!(md.contains("| table | `admins` |"), "{md}");
+    }
+
+    const DIA_BASE: &str = r#"from sqlalchemy.orm import DeclarativeBase
+
+
+class Base(DeclarativeBase):
+    pass
+"#;
+
+    const DIA_COMMON: &str = r#"from sqlalchemy.orm import Mapped, mapped_column
+
+
+class Common:
+    x: Mapped[int] = mapped_column()
+"#;
+
+    const DIA_MIXINS: &str = r#"from sqlalchemy.orm import Mapped, mapped_column
+
+from app.common import Common
+
+
+class M1(Common):
+    pass
+
+
+class M2(Common):
+    x: Mapped[int] = mapped_column(nullable=True)
+"#;
+
+    const DIA_MODELS: &str = r#"from sqlalchemy.orm import Mapped, mapped_column
+
+from app.base import Base
+from app.mixins import M1, M2
+
+
+class A(M1, M2, Base):
+    __tablename__ = "a"
+    id: Mapped[int] = mapped_column(primary_key=True)
+"#;
+
+    const DIA_SAME_FILE: &str = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Common:
+    x: Mapped[int] = mapped_column()
+
+
+class M1(Common):
+    pass
+
+
+class M2(Common):
+    x: Mapped[int] = mapped_column(nullable=True)
+
+
+class A(M1, M2, Base):
+    __tablename__ = "a"
+    id: Mapped[int] = mapped_column(primary_key=True)
+"#;
+
+    #[test]
+    fn req_hov_14_04_diamond_inherited_from_names_the_c3_winner() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/base.py", DIA_BASE);
+        index_py(&state, "file:///app/common.py", DIA_COMMON);
+        index_py(&state, "file:///app/mixins.py", DIA_MIXINS);
+        index_py(&state, "file:///app/models.py", DIA_MODELS);
+        state.link_inheritance();
+
+        // `A(M1, M2, Base)`: M1 does not redeclare `x`, so the C3 winner is M2, not Common.
+        let svc_src = "q = A.x\n";
+        let svc = uri("file:///app/svc.py");
+        state.file_sources.insert(svc.clone(), svc_src.to_string());
+        let md = hover_md(provide_hover(&svc, at(svc_src, "x", 0), &state).unwrap());
+        assert!(md.starts_with("**A.x**"), "{md}");
+        let row = format!(
+            "| inherited from | `M2` · app/mixins.py:{} |",
+            line_of(DIA_MIXINS, "x: Mapped")
+        );
+        assert!(md.contains(&row), "{md}");
+        assert!(!md.contains("`Common`"), "{md}");
+        assert!(md.contains("| nullable | true &nbsp;"), "{md}");
+    }
+
+    #[test]
+    fn req_hov_14_05_same_file_diamond_inherited_from_names_the_c3_winner() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/one.py", DIA_SAME_FILE);
+        state.link_inheritance();
+
+        let svc_src = "q = A.x\n";
+        let svc = uri("file:///app/svc.py");
+        state.file_sources.insert(svc.clone(), svc_src.to_string());
+        let md = hover_md(provide_hover(&svc, at(svc_src, "x", 0), &state).unwrap());
+        assert!(md.starts_with("**A.x**"), "{md}");
+        let row = format!(
+            "| inherited from | `M2` · app/one.py:{} |",
+            line_of(DIA_SAME_FILE, "x: Mapped[int] = mapped_column(nullable")
+        );
+        assert!(md.contains(&row), "{md}");
+        assert!(md.contains("| nullable | true &nbsp;"), "{md}");
+    }
+
+    #[test]
+    fn req_hov_15_03_diamond_mixin_used_by_counts_only_the_c3_winner() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/base.py", DIA_BASE);
+        let common = index_py(&state, "file:///app/common.py", DIA_COMMON);
+        let mixins = index_py(&state, "file:///app/mixins.py", DIA_MIXINS);
+        index_py(&state, "file:///app/models.py", DIA_MODELS);
+        state.link_inheritance();
+
+        // `M2.x` is the attribute `A` inherits: one model.
+        let h = provide_hover(&mixins, at(DIA_MIXINS, "x: Mapped", 0), &state).unwrap();
+        let md = md_of(&h);
+        assert!(md.starts_with("**M2.x**"), "{md}");
+        assert!(md.contains("| used by | 1 model |"), "{md}");
+        assert!(!md.contains("| table |"), "{md}");
+        assert!(!md.contains("inherited from"), "{md}");
+
+        // `Common.x` is shadowed by M2 for `A`: no model uses it.
+        let h = provide_hover(&common, at(DIA_COMMON, "x: Mapped", 0), &state).unwrap();
+        let md = md_of(&h);
+        assert!(md.starts_with("**Common.x**"), "{md}");
+        assert!(md.contains("| used by | 0 models |"), "{md}");
+    }
+
+    #[test]
+    fn req_hov_15_04_same_file_diamond_mixin_used_by_counts_only_the_c3_winner() {
+        let state = WorkspaceState::new();
+        let one = index_py(&state, "file:///app/one.py", DIA_SAME_FILE);
+        state.link_inheritance();
+
+        let h = provide_hover(
+            &one,
+            at(DIA_SAME_FILE, "x: Mapped[int] = mapped_column(nullable", 0),
+            &state,
+        )
+        .unwrap();
+        let md = md_of(&h);
+        assert!(md.starts_with("**M2.x**"), "{md}");
+        assert!(md.contains("| used by | 1 model |"), "{md}");
+
+        let h = provide_hover(
+            &one,
+            at(DIA_SAME_FILE, "x: Mapped[int] = mapped_column()", 0),
+            &state,
+        )
+        .unwrap();
+        let md = md_of(&h);
+        assert!(md.starts_with("**Common.x**"), "{md}");
+        assert!(md.contains("| used by | 0 models |"), "{md}");
     }
 }

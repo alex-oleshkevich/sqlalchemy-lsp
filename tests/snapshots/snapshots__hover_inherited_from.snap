@@ -1,0 +1,16 @@
+---
+source: tests/snapshots.rs
+assertion_line: 122
+expression: value
+---
+**Admin.id** *(column, pk)*
+
+---
+| | |
+|---|---|
+| inherited from | `Model` · app/base.py:10 |
+| table | `admins` |
+| type | `Mapped[int]` |
+| nullable | false &nbsp;&nbsp; unique &nbsp; false &nbsp;&nbsp; primary key &nbsp; true |
+| default | — |
+| used by | FK  `roles.admin_id` → `admins.id` |

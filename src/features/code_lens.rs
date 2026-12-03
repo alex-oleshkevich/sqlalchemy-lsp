@@ -4,29 +4,17 @@
 //! the server converts to the client encoding.
 
 use serde_json::{Value, json};
-use tower_lsp_server::ls_types::{CodeLens, Command, Location, Position, Range, Uri};
+use tower_lsp_server::ls_types::{CodeLens, Command, Location, Position, Uri};
 
 use crate::{
     alembic::DownRevision,
     model::types::{ForeignKeyRef, Range as ByteRange},
+    query::lsp_range,
     state::WorkspaceState,
 };
 
 /// De-facto client command that shows a reference list (F18 REQ-LENS-03/04).
 pub const SHOW_REFERENCES: &str = "editor.action.showReferences";
-
-fn lsp_range(r: ByteRange) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
 
 /// One unresolved lens per model class and per migration `revision` literal in `uri`.
 pub fn code_lenses(uri: &Uri, state: &WorkspaceState) -> Vec<CodeLens> {
@@ -234,6 +222,7 @@ fn revision_command(uri: &Uri, id: &str, state: &WorkspaceState) -> Option<Comma
 mod tests {
     use super::*;
     use crate::{alembic::extractor::extract_migration, parsing::extractor::extract_classes};
+    use tower_lsp_server::ls_types::Range;
 
     fn index(state: &WorkspaceState, path: &str, src: &str) -> Uri {
         let mut parser = tree_sitter::Parser::new();

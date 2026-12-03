@@ -9,7 +9,7 @@ use tower_lsp_server::ls_types::{
 use crate::{
     model::types::{Column, Model, Relationship},
     parsing::python::node_text,
-    query::{CASCADE_TOKENS, LAZY_VALUES},
+    query::{CASCADE_TOKENS, LAZY_VALUES, root_module_segments, with_model, with_table_model},
     state::WorkspaceState,
 };
 
@@ -683,24 +683,6 @@ fn model_relationships(model: &Model) -> Vec<(&String, &Relationship)> {
         .collect()
 }
 
-/// Run `f` on the model named `name` without cloning it out of the index.
-fn with_model<R>(state: &WorkspaceState, name: &str, f: impl FnOnce(&Model) -> R) -> Option<R> {
-    let uri = state.model_index.get(name)?.uri.clone();
-    let models = state.file_models.get(&uri)?;
-    let model = models.iter().find(|m| m.name == name)?;
-    Some(f(model))
-}
-
-/// Run `f` on the ORM model owning table `table` without cloning it.
-fn with_table_model<R>(
-    state: &WorkspaceState,
-    table: &str,
-    f: impl FnOnce(&Model) -> R,
-) -> Option<R> {
-    let name = state.table_index.get(table)?.clone();
-    with_model(state, &name, f)
-}
-
 /// Rewrite each item's insert text as the quoted string of its label.
 fn quote_items(items: Vec<CompletionItem>) -> Vec<CompletionItem> {
     items
@@ -785,7 +767,7 @@ fn complete_back_populates(
     prefix: &str,
     state: &WorkspaceState,
 ) -> Option<Vec<CompletionItem>> {
-    let items = with_model(state, target_model, |model| {
+    let items = with_model(state, target_model, |_, model| {
         model_relationships(model)
             .into_iter()
             .filter(|(k, _)| k.starts_with(prefix))
@@ -897,34 +879,6 @@ fn complete_rel_target_models(
     complete_model_names(prefix, state)
 }
 
-/// The module path segments of a model's file relative to the outermost workspace root
-/// containing it: directories then the file stem (`__init__` dropped). `None` outside every root.
-fn module_segments(uri: &Uri, roots: &[Uri]) -> Option<Vec<String>> {
-    let path = uri.to_file_path()?;
-    let rel = roots
-        .iter()
-        .filter_map(|r| r.to_file_path())
-        .filter_map(|root| {
-            path.strip_prefix(root.as_ref())
-                .ok()
-                .map(|p| p.to_path_buf())
-        })
-        .max_by_key(|rel| rel.components().count())?;
-    let mut segs: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if let Some(last) = segs.last_mut() {
-        if let Some(stem) = last.strip_suffix(".py") {
-            *last = stem.to_string();
-        }
-    }
-    if segs.last().is_some_and(|s| s == "__init__") {
-        segs.pop();
-    }
-    Some(segs)
-}
-
 /// REQ-CMP-24: the typed complete segments must match a contiguous run of a model's module
 /// path; offer the segment after the run, or the class name when the run ends at the file stem.
 fn complete_dotted_target(
@@ -939,7 +893,7 @@ fn complete_dotted_target(
     }
     let mut items = Vec::new();
     for entry in state.file_models.iter() {
-        let Some(segs) = module_segments(entry.key(), roots) else {
+        let Some(segs) = root_module_segments(entry.key(), roots) else {
             continue;
         };
         for model in entry.value() {
@@ -1072,7 +1026,7 @@ fn relationship_target_at(site: &Site, own: &str, state: &WorkspaceState) -> Opt
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
-            return with_model(state, own, |m| {
+            return with_model(state, own, |_, m| {
                 m.relationships.get(&attr).map(|r| r.target_model.clone())
             })
             .flatten();
@@ -1127,7 +1081,7 @@ fn complete_string_expression(site: &Site, state: &WorkspaceState) -> Option<Vec
             if frag.contains('.') {
                 return None;
             }
-            let items = with_model(state, head, |model| {
+            let items = with_model(state, head, |_, model| {
                 model_columns(model)
                     .into_iter()
                     .filter(|c| c.name.starts_with(frag))
@@ -1201,7 +1155,7 @@ fn complete_table_arg_columns(
             _ => node = node.parent()?,
         }
     };
-    let items = with_model(state, &class_name, |model| {
+    let items = with_model(state, &class_name, |_, model| {
         model_columns(model)
             .into_iter()
             .filter(|c| c.db_name().starts_with(prefix))
@@ -1216,7 +1170,7 @@ fn complete_model_constructor(
     prefix: &str,
     state: &WorkspaceState,
 ) -> Option<Vec<CompletionItem>> {
-    let items = with_model(state, model_name, |model| {
+    let items = with_model(state, model_name, |_, model| {
         let mut items: Vec<CompletionItem> = model_columns(model)
             .into_iter()
             .filter(|c| c.name.starts_with(prefix))
@@ -1477,7 +1431,7 @@ fn table_column_items(
     partial: &str,
     state: &WorkspaceState,
 ) -> Option<Vec<CompletionItem>> {
-    let items = with_table_model(state, table, |model| {
+    let items = with_table_model(state, table, |_, model| {
         model_columns(model)
             .into_iter()
             .filter(|c| c.db_name().starts_with(partial))
@@ -1669,7 +1623,7 @@ fn complete_association_proxy(
         },
     };
     if !second {
-        let items = with_model(state, &own, |m| {
+        let items = with_model(state, &own, |_, m| {
             model_relationships(m)
                 .into_iter()
                 .filter(|(k, _)| k.starts_with(partial))
@@ -1679,13 +1633,13 @@ fn complete_association_proxy(
         return finalize(items);
     }
     let rel_name = proxy_target_collection(op.call, source)?;
-    let target = with_model(state, &own, |m| {
+    let target = with_model(state, &own, |_, m| {
         model_relationships(m)
             .into_iter()
             .find(|(k, _)| k.as_str() == rel_name)
             .map(|(_, rel)| rel.target_model.clone())
     })??;
-    finalize(with_model(state, &target, |m| attr_items(m, partial))?)
+    finalize(with_model(state, &target, |_, m| attr_items(m, partial))?)
 }
 
 /// REQ-CMP-22: `@validates("…")` on a model method.
@@ -1709,7 +1663,7 @@ fn complete_validates(
         return None;
     }
     let own = enclosing_class_tree(op.leaf, source)?;
-    finalize(with_model(state, &own, |m| attr_items(m, partial))?)
+    finalize(with_model(state, &own, |_, m| attr_items(m, partial))?)
 }
 
 /// Text shape of a `Mapped[...]` annotation string on the cursor line
@@ -3391,7 +3345,10 @@ mod tests {
         assert_eq!(labels(&at("models.")), vec!["user"]);
         assert_eq!(labels(&at("models.user.")), vec!["User"]);
         assert_eq!(labels(&at("app.models.")), vec!["user"]);
-        assert_eq!(labels(&at("src.app.")), vec!["models"]);
+        assert_eq!(labels(&at("app.models.user.")), vec!["User"]);
+        // The leading `src` segment is not a module path segment.
+        assert!(at("src.").is_none());
+        assert!(at("src.app.").is_none());
         assert_eq!(labels(&at("app.")), vec!["models"]);
         assert_eq!(labels(&at("models.us")), vec!["user"]);
         assert_eq!(labels(&at("pkg.")), vec!["Item"]);
@@ -3548,16 +3505,16 @@ mod tests {
     fn req_cmp_24_dotted_target_uses_outermost_root() {
         let state = WorkspaceState::new();
         state.update_file(
-            &uri("file:///work/src/app/models/user.py"),
+            &uri("file:///work/pkg/app/models/user.py"),
             vec![new_model("User", "users", vec![col("id", None)])],
         );
         let u = uri("file:///work/post.py");
         for roots in [
-            [uri("file:///work"), uri("file:///work/src")],
-            [uri("file:///work/src"), uri("file:///work")],
+            [uri("file:///work"), uri("file:///work/pkg")],
+            [uri("file:///work/pkg"), uri("file:///work")],
         ] {
             let items = complete_at_in(
-                "class Post(Base):\n    author = relationship(\"src.app.¦\")",
+                "class Post(Base):\n    author = relationship(\"pkg.app.¦\")",
                 &u,
                 &state,
                 &roots,

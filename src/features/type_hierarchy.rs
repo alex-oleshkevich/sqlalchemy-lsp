@@ -1,9 +1,13 @@
 //! Type hierarchy over the classes the index knows: ORM models, mixins / abstract bases and
 //! declarative bases. Bases outside the index (`DeclarativeBase`, `AsyncAttrs`, `object`) are
 //! not part of the hierarchy. Ranges are byte columns; the server converts them.
-use tower_lsp_server::ls_types::{Position, Range, SymbolKind, TypeHierarchyItem, Uri};
+use tower_lsp_server::ls_types::{Position, SymbolKind, TypeHierarchyItem, Uri};
 
-use crate::{parsing::python::ts_range, state::WorkspaceState};
+use crate::{
+    parsing::{extractor::build_symbol_table, python::ts_range},
+    query::{file_module_segments, lsp_range, pos_in},
+    state::{WorkspaceState, pick, short_name},
+};
 
 type ModelRange = crate::model::types::Range;
 
@@ -18,27 +22,6 @@ struct Class {
     /// Only the name range is indexed (a declarative base without attributes): the enclosing
     /// statement is looked up in the parse tree when the item is built.
     name_only: bool,
-}
-
-fn lsp_range(r: ModelRange) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
-
-/// End-inclusive containment: a caret directly after an identifier still counts as on it.
-fn pos_in(pos: Position, r: ModelRange) -> bool {
-    let after =
-        pos.line > r.start_line || (pos.line == r.start_line && pos.character >= r.start_col);
-    let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character <= r.end_col);
-    after && before
 }
 
 /// Index of the class `name` of file `uri` in `out`.
@@ -108,28 +91,70 @@ fn classes(state: &WorkspaceState) -> Vec<Class> {
 }
 
 /// The class name a base expression refers to: its last dotted segment, without subscripts.
-/// Keyword arguments (`metaclass=...`) name no class.
+/// Keyword arguments (`metaclass=...`) name no class. (The extractor's `base_head` is private
+/// and only strips subscripts, so the last-segment step stays here.)
 fn base_name(base: &str) -> Option<&str> {
     if base.contains('=') {
         return None;
     }
     let head = base.split('[').next().unwrap_or(base).trim();
-    head.rsplit('.').next().filter(|n| !n.is_empty())
+    Some(short_name(head)).filter(|n| !n.is_empty())
 }
 
-/// The known class `name` refers to from file `from`: the one defined there, else the only one
-/// in the workspace. An ambiguous name resolves to nothing, as in the inheritance link step.
-fn resolve<'a>(classes: &'a [Class], name: &str, from: &Uri) -> Option<&'a Class> {
-    let mut candidates = classes.iter().filter(|c| c.name == name);
-    let first = candidates.next()?;
-    if &first.uri == from {
-        return Some(first);
+/// The class `name` (a base name used in file `from`) was imported as: the candidate whose
+/// module path ends with the module the file imports `name` from.
+fn imported<'a>(
+    candidates: &[&(Uri, &'a Class)],
+    name: &str,
+    from: &Uri,
+    state: &WorkspaceState,
+) -> Option<&'a Class> {
+    let tree = state.tree_for(from)?;
+    let source = state.file_sources.get(from)?;
+    let table = build_symbol_table(tree.root_node(), source.as_bytes());
+    let binding = table.bindings.get(name).filter(|b| b.name == name)?;
+    let module: Vec<&str> = binding
+        .module
+        .trim_start_matches('.')
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if module.is_empty() {
+        return None;
     }
-    let rest: Vec<&Class> = candidates.collect();
-    if let Some(local) = rest.iter().copied().find(|c| &c.uri == from) {
-        return Some(local);
+    let mut hits = candidates.iter().filter(|(uri, _)| {
+        let segs = file_module_segments(uri);
+        segs.len() >= module.len()
+            && segs[segs.len() - module.len()..]
+                .iter()
+                .zip(&module)
+                .all(|(a, b)| a == b)
+    });
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first.1)
+}
+
+/// The known class `name` refers to from file `from`: the one defined there, else the one its
+/// import names, else the only one in the workspace. An ambiguous name with no import resolves
+/// to nothing, as in the inheritance link step.
+fn resolve<'a>(
+    classes: &'a [Class],
+    name: &str,
+    from: &Uri,
+    state: &WorkspaceState,
+) -> Option<&'a Class> {
+    let entries: Vec<(Uri, &'a Class)> = classes
+        .iter()
+        .filter(|c| c.name == name)
+        .map(|c| (c.uri.clone(), c))
+        .collect();
+    let refs: Vec<&(Uri, &'a Class)> = entries.iter().collect();
+    if refs.len() > 1 && !refs.iter().any(|(u, _)| u == from) {
+        if let Some(c) = imported(&refs, name, from, state) {
+            return Some(c);
+        }
     }
-    rest.is_empty().then_some(first)
+    pick(&refs, from).map(|(_, c)| *c)
 }
 
 fn same(a: &Class, b: &Class) -> bool {
@@ -252,16 +277,16 @@ pub fn prepare(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<Vec<T
     let classes = classes(state);
     if let Some(c) = classes
         .iter()
-        .find(|c| &c.uri == uri && pos_in(pos, c.selection))
+        .find(|c| &c.uri == uri && pos_in(c.selection, pos))
     {
         return Some(vec![to_item(c, state)]);
     }
     let site = crate::query::file_sites(uri, state)
         .into_iter()
-        .find(|s| pos_in(pos, s.range));
+        .find(|s| pos_in(s.range, pos));
     if let Some(site) = site {
         if let Some(crate::query::SiteTarget::Model(name)) = &site.target {
-            let target = resolve(&classes, name, uri)?;
+            let target = resolve(&classes, name, uri, state)?;
             return Some(vec![to_item(target, state)]);
         }
     }
@@ -269,7 +294,7 @@ pub fn prepare(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<Vec<T
     if !classes.iter().any(|c| &c.uri == uri && c.name == owner) {
         return None;
     }
-    let target = resolve(&classes, &base, uri)?;
+    let target = resolve(&classes, &base, uri, state)?;
     Some(vec![to_item(target, state)])
 }
 
@@ -285,7 +310,7 @@ pub fn supertypes(
         .bases
         .iter()
         .filter_map(|b| base_name(b))
-        .filter_map(|n| resolve(&classes, n, &class.uri))
+        .filter_map(|n| resolve(&classes, n, &class.uri, state))
         .filter(|c| !same(c, class))
     {
         if !found.iter().any(|f| same(f, c)) {
@@ -307,7 +332,8 @@ pub fn subtypes(
         .filter(|c| !same(c, class))
         .filter(|c| {
             c.bases.iter().filter_map(|b| base_name(b)).any(|n| {
-                n == class.name && resolve(&classes, n, &c.uri).is_some_and(|r| same(r, class))
+                n == class.name
+                    && resolve(&classes, n, &c.uri, state).is_some_and(|r| same(r, class))
             })
         })
         .collect();
@@ -316,6 +342,8 @@ pub fn subtypes(
 
 #[cfg(test)]
 mod tests {
+    use tower_lsp_server::ls_types::Range;
+
     use super::*;
 
     fn parse_py(src: &str) -> tree_sitter::Tree {
@@ -396,7 +424,7 @@ class Admin(Model):
     }
 
     #[test]
-    fn prepare_on_model_name_returns_table_item() {
+    fn req_thi_03_01_prepare_on_model_name_returns_table_item() {
         let (state, _, models) = workspace();
         let admin = one(prepare(&models, at(MODELS, "Admin(", 2), &state));
         assert_eq!(admin.name, "Admin");
@@ -411,7 +439,7 @@ class Admin(Model):
     }
 
     #[test]
-    fn prepare_on_header_base_names_the_base_class() {
+    fn req_thi_02_03_prepare_on_header_base_names_the_base_class() {
         let (state, base, models) = workspace();
         let model = one(prepare(&models, at(MODELS, "(Model)", 3), &state));
         assert_eq!(model.name, "Model");
@@ -421,7 +449,7 @@ class Admin(Model):
     }
 
     #[test]
-    fn prepare_off_a_class_is_none() {
+    fn req_thi_02_04_prepare_off_a_class_is_none() {
         let (state, base, models) = workspace();
         assert!(prepare(&models, at(MODELS, "__tablename__", 2), &state).is_none());
         assert!(prepare(&models, at(MODELS, "mapped_column()", 3), &state).is_none());
@@ -432,7 +460,7 @@ class Admin(Model):
     }
 
     #[test]
-    fn supertypes_follow_known_bases_in_written_order() {
+    fn req_thi_04_02_supertypes_follow_known_bases_in_written_order() {
         let (state, base, models) = workspace();
         let admin = one(prepare(&models, at(MODELS, "Admin(", 1), &state));
         let supers = supertypes(&admin, &state).unwrap();
@@ -451,7 +479,7 @@ class Admin(Model):
     }
 
     #[test]
-    fn subtypes_list_classes_naming_the_base() {
+    fn req_thi_05_02_subtypes_list_classes_naming_the_base() {
         let (state, base, _) = workspace();
         let model = one(prepare(&base, at(BASE, "Model(", 1), &state));
         assert_eq!(names(&subtypes(&model, &state).unwrap()), ["Admin"]);
@@ -462,7 +490,7 @@ class Admin(Model):
     }
 
     #[test]
-    fn items_are_identified_by_data_not_range() {
+    fn req_thi_03_02_items_are_identified_by_data_not_range() {
         let (state, _, models) = workspace();
         let mut admin = one(prepare(&models, at(MODELS, "Admin(", 1), &state));
         // A client in another encoding sends different ranges back.
@@ -474,7 +502,7 @@ class Admin(Model):
     }
 
     #[test]
-    fn same_named_classes_in_two_files_stay_apart() {
+    fn req_thi_03_03_same_named_classes_in_two_files_stay_apart() {
         let state = WorkspaceState::new();
         let base = "from sqlalchemy.orm import DeclarativeBase\n\n\nclass Base(DeclarativeBase):\n    pass\n";
         let a_src = "from base import Base\n\n\nclass User(Base):\n    __tablename__ = \"a_users\"\n\n\nclass Admin(User):\n    pass\n";
@@ -565,5 +593,89 @@ class N(ZMixin, Base, AMixin, Unknown):
         let (state, u) = sites_workspace();
         let n = one(prepare(&u, at(SITES, "N(ZMixin", 0), &state));
         assert!(subtypes(&n, &state).is_none());
+    }
+
+    const MIXIN_MODEL: &str = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass Model:\n    id: Mapped[int] = mapped_column(primary_key=True)\n";
+
+    fn two_models(admin_src: &str) -> (WorkspaceState, Uri, Uri) {
+        let state = WorkspaceState::new();
+        let a = index_py(&state, "file:///app/a.py", MIXIN_MODEL);
+        index_py(&state, "file:///app/b.py", MIXIN_MODEL);
+        let admin = index_py(&state, "file:///app/admin.py", admin_src);
+        state.link_inheritance();
+        (state, a, admin)
+    }
+
+    #[test]
+    fn req_thi_03_04_ambiguous_base_resolves_through_the_files_import() {
+        let src = "from app.a import Model\n\n\nclass Admin(Model):\n    pass\n";
+        let (state, a, admin) = two_models(src);
+        let item = one(prepare(&admin, at(src, "Admin(", 1), &state));
+        let supers = supertypes(&item, &state).unwrap();
+        assert_eq!(names(&supers), ["Model"]);
+        assert_eq!(supers[0].uri, a);
+        let header = one(prepare(&admin, at(src, "(Model)", 3), &state));
+        assert_eq!(header.uri, a);
+    }
+
+    #[test]
+    fn req_thi_03_05_ambiguous_base_without_import_resolves_to_nothing() {
+        let src = "class Admin(Model):\n    pass\n";
+        let (state, _, admin) = two_models(src);
+        let item = one(prepare(&admin, at(src, "Admin(", 1), &state));
+        assert!(supertypes(&item, &state).is_none());
+        assert!(prepare(&admin, at(src, "(Model)", 3), &state).is_none());
+    }
+
+    #[test]
+    fn req_thi_03_06_legacy_declarative_base_item_spans_the_assignment() {
+        let state = WorkspaceState::new();
+        let src = "from sqlalchemy.orm import declarative_base\n\nBase = declarative_base()\n";
+        let u = index_py(&state, "file:///app/legacy.py", src);
+        state.link_inheritance();
+        let item = one(prepare(&u, at(src, "Base =", 1), &state));
+        assert_eq!(item.detail.as_deref(), Some("declarative base"));
+        let start = at(src, "Base =", 0);
+        assert_eq!(item.range.start, start);
+        assert_eq!(
+            item.range.end,
+            Position {
+                line: start.line,
+                character: "Base = declarative_base()".len() as u32
+            }
+        );
+        assert_eq!(
+            item.selection_range.end,
+            Position {
+                line: start.line,
+                character: 4
+            }
+        );
+    }
+
+    #[test]
+    fn req_thi_05_03_base_cycle_terminates() {
+        let state = WorkspaceState::new();
+        let src = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass A(B):\n    x: Mapped[int] = mapped_column()\n\n\nclass B(A):\n    y: Mapped[int] = mapped_column()\n";
+        let u = index_py(&state, "file:///app/cycle.py", src);
+        state.link_inheritance();
+        let a = one(prepare(&u, at(src, "A(B)", 0), &state));
+        let b = one(prepare(&u, at(src, "B(A)", 0), &state));
+        assert_eq!(names(&supertypes(&a, &state).unwrap()), ["B"]);
+        assert_eq!(names(&subtypes(&a, &state).unwrap()), ["B"]);
+        assert_eq!(names(&supertypes(&b, &state).unwrap()), ["A"]);
+        assert_eq!(names(&subtypes(&b, &state).unwrap()), ["A"]);
+    }
+
+    #[test]
+    fn req_thi_06_01_removed_class_item_answers_none() {
+        let (state, base, models) = workspace();
+        let admin = one(prepare(&models, at(MODELS, "Admin(", 1), &state));
+        assert!(supertypes(&admin, &state).is_some());
+        state.remove_file(&models);
+        assert!(supertypes(&admin, &state).is_none());
+        assert!(subtypes(&admin, &state).is_none());
+        let model = one(prepare(&base, at(BASE, "Model(", 1), &state));
+        assert!(subtypes(&model, &state).is_none());
     }
 }

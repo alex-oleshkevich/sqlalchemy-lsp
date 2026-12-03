@@ -1,35 +1,13 @@
-use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
+use tower_lsp_server::ls_types::{Location, Position, Uri};
 
 use crate::{
     model::types::{Column, ForeignKeyRef, Model},
     query::{
-        content_of, last_segment, revision_literal, revision_site, with_model, with_table_model,
+        content_of, last_segment, lsp_range, pos_in, revision_literal, revision_site, with_model,
+        with_table_model,
     },
     state::WorkspaceState,
 };
-
-// ── Range helpers ─────────────────────────────────────────────────────────────
-
-fn lsp_range(r: crate::model::types::Range) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
-
-/// End-inclusive containment: a caret directly after an identifier still counts as on it.
-fn pos_in(pos: Position, r: crate::model::types::Range) -> bool {
-    let after =
-        pos.line > r.start_line || (pos.line == r.start_line && pos.character >= r.start_col);
-    let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character <= r.end_col);
-    after && before
-}
 
 // ── SA model resolution helpers ───────────────────────────────────────────────
 
@@ -130,7 +108,7 @@ enum Hit {
 fn check_model(uri: &Uri, source: &str, model: &Model, pos: Position) -> Option<Hit> {
     for rel in model.relationships.values() {
         if let (Some(bp), Some(bp_range)) = (&rel.back_populates, rel.back_populates_range) {
-            if pos_in(pos, bp_range) {
+            if pos_in(bp_range, pos) {
                 return Some(Hit::BackPopulates {
                     target_model: rel.target_model.clone(),
                     name: bp.clone(),
@@ -139,15 +117,15 @@ fn check_model(uri: &Uri, source: &str, model: &Model, pos: Position) -> Option<
         }
         if let Some(target_range) = rel.target_range {
             // `"models.user.User"`: only the class segment names the model.
-            if pos_in(pos, last_segment(source, target_range)) {
+            if pos_in(last_segment(source, target_range), pos) {
                 return Some(Hit::Model(rel.target_model.clone()));
             }
         }
         for fk_ref in &rel.string_fk_refs {
-            if pos_in(pos, fk_ref.model_range) {
+            if pos_in(fk_ref.model_range, pos) {
                 return Some(Hit::Model(fk_ref.model.clone()));
             }
-            if pos_in(pos, fk_ref.column_range) {
+            if pos_in(fk_ref.column_range, pos) {
                 return Some(Hit::Column {
                     model: fk_ref.model.clone(),
                     col: fk_ref.column.clone(),
@@ -156,20 +134,20 @@ fn check_model(uri: &Uri, source: &str, model: &Model, pos: Position) -> Option<
         }
         for sk in &rel.string_kwargs {
             if sk.kwarg == "secondary" {
-                if pos_in(pos, sk.content_range) {
+                if pos_in(sk.content_range, pos) {
                     return Some(Hit::Secondary(sk.text.clone()));
                 }
                 continue;
             }
             for m in &sk.mentions {
-                if pos_in(pos, m.model_range) {
+                if pos_in(m.model_range, pos) {
                     return Some(Hit::Mention {
                         model: m.model.clone(),
                         attr: None,
                     });
                 }
                 if let (Some(attr), Some(attr_range)) = (&m.attr, m.attr_range) {
-                    if pos_in(pos, attr_range) {
+                    if pos_in(attr_range, pos) {
                         return Some(Hit::Mention {
                             model: m.model.clone(),
                             attr: Some(attr.clone()),
@@ -192,7 +170,7 @@ fn check_model(uri: &Uri, source: &str, model: &Model, pos: Position) -> Option<
     // __table_args__ column string → column in same file
     for ta in &model.table_args {
         for (col_name, &col_range) in ta.columns.iter().zip(ta.column_ranges.iter()) {
-            if pos_in(pos, col_range) {
+            if pos_in(col_range, pos) {
                 if let Some(col) = model
                     .column(col_name)
                     .or_else(|| model.column_by_db_name(col_name))
@@ -213,10 +191,10 @@ fn check_model(uri: &Uri, source: &str, model: &Model, pos: Position) -> Option<
 /// A foreign key under the caret: its table half, else its column half (the whole reference when
 /// it cannot be split).
 fn fk_hit(fk: &ForeignKeyRef, pos: Position) -> Option<Hit> {
-    if !pos_in(pos, fk.range) {
+    if !pos_in(fk.range, pos) {
         return None;
     }
-    if fk.halves.is_some_and(|(table, _)| pos_in(pos, table)) {
+    if fk.halves.is_some_and(|(table, _)| pos_in(table, pos)) {
         return Some(Hit::FkTable(fk.clone()));
     }
     Some(Hit::Fk(fk.clone()))
@@ -282,7 +260,7 @@ enum MigrationHit {
 fn migration_definition(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<Location> {
     let hit = {
         let mf = state.migration_files.get(uri)?;
-        if let Some(site) = revision_site(state, uri, &mf, pos, pos_in) {
+        if let Some(site) = revision_site(state, uri, &mf, pos, |p, r| pos_in(r, p)) {
             // The migration's own `revision` is the definition itself (REQ-ARN-02).
             if site.own {
                 return None;
@@ -291,12 +269,12 @@ fn migration_definition(uri: &Uri, pos: Position, state: &WorkspaceState) -> Opt
         } else {
             mf.op_calls.iter().find_map(|op| {
                 for tref in [&op.table_name, &op.referent_table].into_iter().flatten() {
-                    if pos_in(pos, tref.range) {
+                    if pos_in(tref.range, pos) {
                         return Some(MigrationHit::Table(tref.name.clone()));
                     }
                 }
                 let cref = op.column_name.as_ref()?;
-                if pos_in(pos, cref.range) {
+                if pos_in(cref.range, pos) {
                     let table = op.table_name.as_ref()?;
                     return Some(MigrationHit::Column {
                         table: table.name.clone(),

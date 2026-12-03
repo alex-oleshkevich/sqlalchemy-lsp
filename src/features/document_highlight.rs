@@ -1,29 +1,9 @@
-use tower_lsp_server::ls_types::{DocumentHighlight, DocumentHighlightKind, Position, Range, Uri};
+use tower_lsp_server::ls_types::{DocumentHighlight, DocumentHighlightKind, Position, Uri};
 
-use crate::{query::file_sites, state::WorkspaceState};
-
-// ── Range helpers ─────────────────────────────────────────────────────────────
-
-fn lsp_range(r: crate::model::types::Range) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
-
-/// End-inclusive containment: a caret directly after a name still counts as on it.
-fn pos_in(pos: Position, r: crate::model::types::Range) -> bool {
-    let after =
-        pos.line > r.start_line || (pos.line == r.start_line && pos.character >= r.start_col);
-    let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character <= r.end_col);
-    after && before
-}
+use crate::{
+    query::{file_sites, lsp_range, pos_in},
+    state::WorkspaceState,
+};
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -47,7 +27,7 @@ pub fn document_highlights(
     }
     let sites = file_sites(uri, state);
     // Sites are sorted and non-overlapping, so on a tie between adjacent sites the earlier wins.
-    let caret = sites.iter().find(|s| pos_in(pos, s.range))?;
+    let caret = sites.iter().find(|s| pos_in(s.range, pos))?;
     caret.literal.as_ref()?;
     let target = caret.target.as_ref()?;
     Some(
@@ -174,7 +154,7 @@ class User(Base):
     }
 
     #[test]
-    fn fk_column_half_highlights_shared_target_and_declaration() {
+    fn req_hlt_03_fk_column_half_highlights_shared_target_and_declaration() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///app/models.py", SRC);
         let user_id = at(
@@ -204,7 +184,7 @@ class User(Base):
     }
 
     #[test]
-    fn table_name_declaration_highlights_class_and_every_fk_table_half() {
+    fn req_hlt_03_table_name_declaration_highlights_class_and_every_fk_table_half() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///app/models.py", SRC);
         let class_name = at(SRC, "class User", "User");
@@ -232,7 +212,7 @@ class User(Base):
     }
 
     #[test]
-    fn unresolved_fk_is_none() {
+    fn req_hlt_02_unresolved_fk_is_none() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///app/models.py", SRC);
         let ghost_tbl = at(
@@ -250,7 +230,7 @@ class User(Base):
     }
 
     #[test]
-    fn identifier_and_whitespace_are_none() {
+    fn req_hlt_02_identifier_and_whitespace_are_none() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///app/models.py", SRC);
         // Identifier sites (class name `User`) belong to the Python server.
@@ -272,7 +252,7 @@ class User(Base):
     }
 
     #[test]
-    fn keyword_site_is_none() {
+    fn req_hlt_02_keyword_site_is_none() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///app/models.py", CASCADE);
         let cascade = at(CASCADE, "delete-orphan", "delete-orphan");
@@ -280,7 +260,7 @@ class User(Base):
     }
 
     #[test]
-    fn unindexed_file_is_none() {
+    fn req_hlt_02_unindexed_file_is_none() {
         let state = WorkspaceState::new();
         let pos = Position {
             line: 0,

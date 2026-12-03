@@ -2,46 +2,15 @@
 //! Alembic strings, then through the plain tree-sitter ancestor chain. Ranges are byte columns;
 //! the server converts each level to the client encoding.
 
-use tower_lsp_server::ls_types::{Position, Range, SelectionRange, Uri};
+use tower_lsp_server::ls_types::{Position, SelectionRange, Uri};
 use tree_sitter::{Node, Point, Tree};
 
 use crate::{
     model::types::Range as ByteRange,
     parsing::python::ts_range,
-    query::{RefSite, file_sites},
+    query::{RefSite, contains, file_sites, lsp_range, pos_in},
     state::WorkspaceState,
 };
-
-fn lsp_range(r: ByteRange) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
-
-/// Start and end, ordered by (line, column). Columns are bytes.
-fn bounds(r: ByteRange) -> ((u32, u32), (u32, u32)) {
-    ((r.start_line, r.start_col), (r.end_line, r.end_col))
-}
-
-/// End-inclusive containment: a caret directly after a name still counts as on it.
-fn at(r: ByteRange, pos: Position) -> bool {
-    let p = (pos.line, pos.character);
-    let (start, end) = bounds(r);
-    start <= p && p <= end
-}
-
-/// `outer` contains `inner`, both ends inclusive.
-fn contains(outer: ByteRange, inner: ByteRange) -> bool {
-    let ((os, oe), (is, ie)) = (bounds(outer), bounds(inner));
-    os <= is && ie <= oe
-}
 
 /// Build the linked chain from `levels`, innermost first. A level that is not strictly larger
 /// than the level inside it is dropped, so every parent strictly contains its child.
@@ -81,7 +50,7 @@ fn selection_at(pos: Position, root: Node, sites: &[RefSite]) -> Option<Selectio
         let Some(literal) = site.literal else {
             continue;
         };
-        if !at(site.range, pos) {
+        if !pos_in(site.range, pos) {
             continue;
         }
         let start = Point {
@@ -125,6 +94,7 @@ pub fn selection_ranges(
 mod tests {
     use super::*;
     use crate::parsing::{extractor::extract_classes, facts::extract_file_facts};
+    use tower_lsp_server::ls_types::Range;
 
     fn index(state: &WorkspaceState, path: &str, src: &str) -> Uri {
         let mut parser = tree_sitter::Parser::new();

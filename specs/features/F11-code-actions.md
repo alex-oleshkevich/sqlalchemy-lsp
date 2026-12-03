@@ -263,6 +263,8 @@ A binding inside `if TYPE_CHECKING:` (or `if typing.TYPE_CHECKING:`) does not co
 
 *Attribute → string* is offered for an expression made of dotted names, lists/tuples, comparisons (`==`, `<`, …), boolean operators (`and`, `or`, `not`), and calls to the functions SQLAlchemy's string evaluator provides (`STRING_SAFE_CALLS`: `and_`, `or_`, `not_`, `foreign`, `remote`, `desc`, `asc`, called directly or as a method on a model attribute such as `Post.created_at.desc()`), with no binding check. Any other call (`func.lower(...)`), literal or keyword argument is not offered. The string must name the same target when SQLAlchemy evaluates it against the class registry and metadata, so every chain head must be a model class name as registered (an import alias such as `U.id`, or a module-qualified `models.User.id`, is not offered). A bare attribute of the enclosing model (`foreign_keys=[author_id]`) is qualified with the model name (`"[Post.author_id]"`); a bare name the model lacks is not offered, and mixin attributes are not qualified. A `secondary=` variable becomes the Core table's name.
 
+*Resolution details.* An FK string is offered only when a model maps exactly the written `[schema.]table` (no cross-schema tolerance), and its column is matched by the SQLAlchemy key (`key=` when written, else the database name); for a column of an imperative `__table__` the attribute is that key (`Column("code", key="kode")` ⇄ `Legacy.kode`, and `"legacy.code"` is not offered). Every binding check is made against the model the site resolves to, not whichever class the index holds under that name. A name that several models share is pinned through the file's own bindings: an FK attribute names the table of the model its plain head is bound to, a relationship target becomes the module-qualified string (`"app.a.User"`, only for a plain name imported by absolute path from that model's file), and an expression kwarg is not offered. String → expression additionally requires every model name to be bound to that model's own class and no earlier statement of the enclosing class body to rebind a name (`desc: Mapped[str] = …` hides `desc(...)`).
+
 ## 6. UI Mockups
 
 Code actions surface as a small menu the editor anchors at the diagnostic or the cursor (the lightbulb / `Ctrl+.` affordance). The mockups below show the menu and a representative before/after — they are the layout contract for what the user sees and what the fix writes.
@@ -518,9 +520,9 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-CA-22 | `req_ca_22_fixall_safe_only` |
 | REQ-CA-23 | `req_ca_23_fixall_merge_parity_with_check_fix` |
 | REQ-CA-24 | `req_ca_24_fixall_lazy_resolve_idempotent` |
-| REQ-CA-25 | `req_ca_25_conversion_offered_as_refactor`, `req_ca_25_not_in_migrations` |
-| REQ-CA-26 | `req_ca_26_conversion_forms` |
-| REQ-CA-27 | `req_ca_27_binding_rule`, `req_ca_27_dotted_name_only` |
+| REQ-CA-25 | `req_ca_25_01_no_toggles_in_a_migration_file` |
+| REQ-CA-26 | `req_ca_26_01_…` … `req_ca_26_05_…` (refcolumns/mixins/Core tables, FK attribute → string, kwargs, `secondary`, imperative `key=`) |
+| REQ-CA-27 | `req_ca_27_01_…` … `req_ca_27_09_…` (binding rule, resolved-model binding, cross-schema, shared class names, shadowing) |
 
 ## 12. End-to-End Test Plan
 

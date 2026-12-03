@@ -67,6 +67,99 @@ fn hover_card_for_a_foreign_key_column() {
     }
 }
 
+/// Writes `files` (relative path, source) into a fresh workspace and returns its guard.
+fn write_workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::Builder::new()
+        .prefix("sqla-snap")
+        .tempdir()
+        .expect("tempdir");
+    for (rel, source) in files {
+        let path = dir.path().join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent dir")).expect("create dir");
+        std::fs::write(&path, source).expect("write source");
+    }
+    dir
+}
+
+#[test]
+fn req_hov_14_snapshot_inherited_from_card() {
+    let workspace = write_workspace(&[
+        (
+            "app/base.py",
+            "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass Model(Base):\n    __abstract__ = True\n    id: Mapped[int] = mapped_column(primary_key=True)\n",
+        ),
+        (
+            "app/admins.py",
+            "from sqlalchemy import ForeignKey\nfrom sqlalchemy.orm import Mapped, mapped_column\n\nfrom app.base import Model\n\n\nclass Admin(Model):\n    __tablename__ = \"admins\"\n\n\nclass Role(Model):\n    __tablename__ = \"roles\"\n    admin_id: Mapped[int] = mapped_column(ForeignKey(\"admins.id\"))\n",
+        ),
+    ]);
+    let root = workspace.path();
+    let state = build_workspace_index(root);
+    state.link_inheritance();
+    let path = root.join("app/admins.py");
+    let source = std::fs::read_to_string(&path).expect("read admins.py");
+    let line = source
+        .lines()
+        .position(|l| l.contains("ForeignKey(\"admins.id\")"))
+        .expect("FK line");
+    // Column 8 of `admins.id` lands inside the `id` half.
+    let target = source.lines().nth(line).expect("FK line");
+    let character = target.find("admins.id").expect("FK target") + 8;
+    let uri = Uri::from_file_path(&path).expect("file uri");
+
+    let hover = hover::provide_hover(
+        &uri,
+        Position {
+            line: line as u32,
+            character: character as u32,
+        },
+        &state,
+    )
+    .expect("hover on the FK id half");
+    let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
+        panic!("hover must be markdown");
+    };
+    insta::assert_snapshot!("hover_inherited_from", value);
+}
+
+#[test]
+fn req_hov_15_snapshot_mixin_card() {
+    let workspace = write_workspace(&[
+        (
+            "app/base.py",
+            "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass Audit:\n    created_by: Mapped[str] = mapped_column()\n",
+        ),
+        (
+            "app/models.py",
+            "from sqlalchemy.orm import Mapped, mapped_column\n\nfrom app.base import Audit, Base\n\n\nclass Admin(Audit, Base):\n    __tablename__ = \"admins\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n\n\nclass Role(Audit, Base):\n    __tablename__ = \"roles\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n",
+        ),
+    ]);
+    let root = workspace.path();
+    let state = build_workspace_index(root);
+    state.link_inheritance();
+    let path = root.join("app/base.py");
+    let source = std::fs::read_to_string(&path).expect("read base.py");
+    let line = source
+        .lines()
+        .position(|l| l.starts_with("    created_by"))
+        .expect("created_by line");
+    let uri = Uri::from_file_path(&path).expect("file uri");
+
+    let hover = hover::provide_hover(
+        &uri,
+        Position {
+            line: line as u32,
+            character: 6,
+        },
+        &state,
+    )
+    .expect("hover on the mixin column");
+    let HoverContents::Markup(MarkupContent { value, .. }) = hover.contents else {
+        panic!("hover must be markdown");
+    };
+    insta::assert_snapshot!("hover_mixin_card", value);
+}
+
 #[test]
 fn cli_full_reporter_frames_the_offending_source() {
     let out = Command::new(env!("CARGO_BIN_EXE_sqlalchemy-lsp"))

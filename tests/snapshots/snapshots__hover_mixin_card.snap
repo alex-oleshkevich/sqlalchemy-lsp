@@ -1,0 +1,14 @@
+---
+source: tests/snapshots.rs
+assertion_line: 160
+expression: value
+---
+**Audit.created_by** *(column)*
+
+---
+| | |
+|---|---|
+| type | `Mapped[str]` |
+| nullable | false &nbsp;&nbsp; unique &nbsp; false &nbsp;&nbsp; primary key &nbsp; false |
+| default | — |
+| used by | 2 models |

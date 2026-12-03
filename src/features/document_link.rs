@@ -2,27 +2,14 @@
 //! targets, and `op.*` table strings. Ranges are byte-column content ranges (no quotes); the
 //! server converts them to the client encoding.
 
-use tower_lsp_server::ls_types::{DocumentLink, Position, Range, Uri};
+use tower_lsp_server::ls_types::{DocumentLink, Uri};
 
 use crate::{
     model::types::{Attributes, ForeignKeyRef, Range as ByteRange},
     parsing::python::content_range,
-    query::last_segment,
+    query::{last_segment, lsp_range},
     state::WorkspaceState,
 };
-
-fn lsp_range(r: ByteRange) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
 
 fn link(
     range: ByteRange,

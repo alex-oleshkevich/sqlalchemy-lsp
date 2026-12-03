@@ -177,7 +177,7 @@ class Post(Base):
 "#;
 
     #[test]
-    fn legend_order() {
+    fn req_sem_02_legend_order() {
         let l = legend();
         let types: Vec<&str> = l.token_types.iter().map(|t| t.as_str()).collect();
         assert_eq!(
@@ -189,7 +189,7 @@ class Post(Base):
     }
 
     #[test]
-    fn fk_string_halves_get_type_and_property_tokens() {
+    fn req_sem_03_fk_string_halves_get_type_and_property_tokens() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///m/models.py", MODELS);
         let tokens = semantic_tokens(&u, &state).unwrap();
@@ -199,7 +199,7 @@ class Post(Base):
     }
 
     #[test]
-    fn unresolved_fk_gets_no_tokens() {
+    fn req_sem_04_unresolved_fk_gets_no_tokens() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///m/models.py", MODELS);
         let tokens = semantic_tokens(&u, &state).unwrap();
@@ -209,7 +209,7 @@ class Post(Base):
     }
 
     #[test]
-    fn cascade_tokens_are_enum_members() {
+    fn req_sem_04_cascade_tokens_are_enum_members() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///m/models.py", MODELS);
         let tokens = semantic_tokens(&u, &state).unwrap();
@@ -220,7 +220,7 @@ class Post(Base):
     }
 
     #[test]
-    fn tablename_is_type_declaration() {
+    fn req_sem_02_tablename_is_type_declaration() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///m/models.py", MODELS);
         let tokens = semantic_tokens(&u, &state).unwrap();
@@ -229,7 +229,7 @@ class Post(Base):
     }
 
     #[test]
-    fn identifier_sites_get_no_tokens() {
+    fn req_sem_03_identifier_sites_get_no_tokens() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///m/models.py", MODELS);
         let tokens = semantic_tokens(&u, &state).unwrap();
@@ -238,7 +238,7 @@ class Post(Base):
     }
 
     #[test]
-    fn migration_revisions_are_readonly_variables() {
+    fn req_sem_02_migration_revisions_are_readonly_variables() {
         let r0 = "from alembic import op\n\nrevision = \"r0\"\ndown_revision = None\n";
         let r1 = "from alembic import op\n\nrevision = \"r1\"\ndown_revision = \"r0\"\n";
         let state = WorkspaceState::new();
@@ -256,7 +256,7 @@ class Post(Base):
     }
 
     #[test]
-    fn plain_file_yields_none() {
+    fn req_sem_03_plain_file_yields_none() {
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///m/plain.py", "x = 1\n");
         assert_eq!(semantic_tokens(&u, &state), None);
@@ -270,7 +270,7 @@ class Post(Base):
     }
 
     #[test]
-    fn encode_deltas_and_sorts() {
+    fn req_sem_05_encode_deltas_and_sorts() {
         let out = encode(&[
             (lr(3, 4, 6), 2, 0),
             (lr(1, 10, 15), 1, 1),

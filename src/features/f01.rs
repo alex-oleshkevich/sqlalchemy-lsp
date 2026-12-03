@@ -9,7 +9,7 @@ use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, NumberOrString,
 
 use crate::{
     model::types::{Column, ForeignKeyRef, MappedType, Model},
-    state::WorkspaceState,
+    state::{WorkspaceState, short_name},
 };
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -72,11 +72,6 @@ fn base_type(t: &MappedType) -> &MappedType {
     } else {
         t
     }
-}
-
-/// Last dotted segment: `public.posts` → `posts`.
-fn short_name(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
 }
 
 /// Type family of a SQL/Python type name, or `None` when it is not one we classify.

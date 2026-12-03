@@ -2,20 +2,7 @@ use tower_lsp_server::ls_types::{
     Location, Position, Range, SymbolInformation, SymbolKind, WorkspaceSymbolResponse,
 };
 
-use crate::{alembic::DownRevision, state::WorkspaceState};
-
-fn lsp_range(r: crate::model::types::Range) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
+use crate::{alembic::DownRevision, query::lsp_range, state::WorkspaceState};
 
 /// Build a symbol name from revision id + optional message.
 fn symbol_name(revision: &str, message: Option<&str>) -> String {

@@ -1,37 +1,14 @@
 use std::collections::HashMap;
 
-use tower_lsp_server::ls_types::{
-    Position, PrepareRenameResponse, Range, TextEdit, Uri, WorkspaceEdit,
-};
+use tower_lsp_server::ls_types::{Position, PrepareRenameResponse, TextEdit, Uri, WorkspaceEdit};
 
 use tree_sitter::{Node, Tree};
 
 use crate::{
     model::types::{Column, Model, Range as MRange, Relationship},
+    query::{lsp_range, pos_in},
     state::WorkspaceState,
 };
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-fn lsp_range(r: crate::model::types::Range) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
-
-fn pos_in(pos: Position, r: crate::model::types::Range) -> bool {
-    let after =
-        pos.line > r.start_line || (pos.line == r.start_line && pos.character >= r.start_col);
-    let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character <= r.end_col);
-    after && before
-}
 
 /// Detect the quote character used at the given byte offset in source.
 fn quote_char_at(source: &str, line: u32, col: u32) -> char {
@@ -287,16 +264,16 @@ enum Cursor<'a> {
 
 fn dispatch(file_models: &[Model], pos: Position) -> Option<Cursor<'_>> {
     for model in file_models {
-        if pos_in(pos, model.name_range) {
+        if pos_in(model.name_range, pos) {
             return Some(Cursor::Model(model));
         }
         for (col_name, col) in &model.columns {
-            if pos_in(pos, col.name_range) {
+            if pos_in(col.name_range, pos) {
                 return Some(Cursor::Column { model, col_name });
             }
         }
         for (rel_name, rel) in &model.relationships {
-            if pos_in(pos, rel.name_range) {
+            if pos_in(rel.name_range, pos) {
                 return Some(Cursor::Relationship { model, rel_name });
             }
         }

@@ -1,33 +1,12 @@
-use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
+use tower_lsp_server::ls_types::{Location, Position, Uri};
 
-use crate::query::{content_of, op_column_mentions, revision_literal, revision_site};
+use crate::query::{
+    content_of, lsp_range, op_column_mentions, pos_in, revision_literal, revision_site,
+};
 use crate::{
     model::types::{ForeignKeyRef, Model},
     state::WorkspaceState,
 };
-
-// ── Range helpers ─────────────────────────────────────────────────────────────
-
-fn lsp_range(r: crate::model::types::Range) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
-
-/// End-inclusive containment: a caret directly after an identifier still counts as on it.
-fn pos_in(pos: Position, r: crate::model::types::Range) -> bool {
-    let after =
-        pos.line > r.start_line || (pos.line == r.start_line && pos.character >= r.start_col);
-    let before = pos.line < r.end_line || (pos.line == r.end_line && pos.character <= r.end_col);
-    after && before
-}
 
 // ── Reference collectors ──────────────────────────────────────────────────────
 //
@@ -313,7 +292,7 @@ fn revision_references(
 ) -> Option<Vec<Location>> {
     let site = {
         let mf = state.migration_files.get(uri)?;
-        revision_site(state, uri, &mf, pos, pos_in)?
+        revision_site(state, uri, &mf, pos, |p, r| pos_in(r, p))?
     };
     let declaration = if site.own {
         Some(Location {
@@ -383,7 +362,7 @@ enum Target {
 fn target_at(models: &[Model], pos: Position) -> Option<(Target, crate::model::types::Range)> {
     for model in models {
         // REQ-REF-01: model name range
-        if pos_in(pos, model.name_range) {
+        if pos_in(model.name_range, pos) {
             return Some((
                 Target::Model {
                     name: model.name.clone(),
@@ -395,7 +374,7 @@ fn target_at(models: &[Model], pos: Position) -> Option<(Target, crate::model::t
 
         // REQ-REF-01: column name range
         for col in model.columns.values() {
-            if pos_in(pos, col.name_range) {
+            if pos_in(col.name_range, pos) {
                 return Some((
                     Target::Column {
                         model: model.name.clone(),
@@ -410,7 +389,7 @@ fn target_at(models: &[Model], pos: Position) -> Option<(Target, crate::model::t
 
         // REQ-REF-01: relationship name range
         for rel in model.relationships.values() {
-            if pos_in(pos, rel.name_range) {
+            if pos_in(rel.name_range, pos) {
                 return Some((
                     Target::Relationship {
                         model: model.name.clone(),
@@ -453,7 +432,7 @@ pub fn provide_references(
         mixins
             .iter()
             .flat_map(|m| m.attributes.columns.values())
-            .find(|c| pos_in(pos, c.name_range))
+            .find(|c| pos_in(c.name_range, pos))
             .map(|c| (c.name.clone(), c.db_name().to_string(), c.name_range))
     });
     if let Some((name, db_name, range)) = mixin_col {
@@ -468,7 +447,7 @@ pub fn provide_references(
     let mixin_name = state.file_mixins.get(uri).and_then(|mixins| {
         mixins
             .iter()
-            .find(|m| pos_in(pos, m.name_range))
+            .find(|m| pos_in(m.name_range, pos))
             .map(|m| (m.name.clone(), m.name_range))
     });
     if let Some((name, range)) = mixin_name {

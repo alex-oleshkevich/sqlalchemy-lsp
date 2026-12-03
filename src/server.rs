@@ -60,23 +60,10 @@ use crate::{
         symbols, type_hierarchy,
     },
     pipeline::{Pass2Ctx, alias_dependents, is_skipped_dir, run_alias_pass, run_pass1, run_pass2},
+    query::lsp_range,
     state::{ScopeFilter, WorkspaceState},
     util::positions::{LineIndex, apply_changes, position_to_utf8, range_from_utf8, range_to_utf8},
 };
-
-/// Model byte range → LSP range (still byte columns; [`Conv`] converts at the boundary).
-fn lsp_range(r: crate::model::types::Range) -> Range {
-    Range {
-        start: Position {
-            line: r.start_line,
-            character: r.start_col,
-        },
-        end: Position {
-            line: r.end_line,
-            character: r.end_col,
-        },
-    }
-}
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -381,18 +368,15 @@ fn patch_response(options: InitOptions, resp: RpcResponse) -> RpcResponse {
     RpcResponse::from_parts(
         id,
         body.map(|mut result| {
-            patch_capabilities(options, &mut result);
+            patch_capabilities(&mut result);
             result
         }),
     )
 }
 
-/// Add the opted-in capabilities ls-types cannot express to an `InitializeResult` JSON value;
-/// a value without a `capabilities` object is left unchanged.
-fn patch_capabilities(options: InitOptions, result: &mut serde_json::Value) {
-    if !options.type_hierarchy {
-        return;
-    }
+/// Add `typeHierarchyProvider` (which ls-types cannot express) to an `InitializeResult` JSON
+/// value; a value without a `capabilities` object is left unchanged.
+fn patch_capabilities(result: &mut serde_json::Value) {
     if let Some(caps) = result
         .get_mut("capabilities")
         .and_then(serde_json::Value::as_object_mut)
@@ -3203,7 +3187,7 @@ mod tests {
     }
 
     #[test]
-    fn init_options_read_boolean_flags_and_default_everything_else_to_off() {
+    fn req_sem_01_init_options_read_boolean_flags_and_default_everything_else_to_off() {
         use serde_json::json;
         let on = json!({"semanticTokens": true, "typeHierarchy": true, "other": 1});
         assert_eq!(
@@ -3233,14 +3217,10 @@ mod tests {
     }
 
     #[test]
-    fn capability_patch_adds_type_hierarchy_only_when_opted_in() {
+    fn req_thi_01_capability_patch_adds_type_hierarchy() {
         use serde_json::json;
-        let on = InitOptions {
-            semantic_tokens: false,
-            type_hierarchy: true,
-        };
         let mut result = json!({"capabilities": {"hoverProvider": true}, "serverInfo": {}});
-        patch_capabilities(on, &mut result);
+        patch_capabilities(&mut result);
         assert_eq!(
             result,
             json!({
@@ -3249,14 +3229,9 @@ mod tests {
             })
         );
 
-        let original = json!({"capabilities": {"hoverProvider": true}});
-        let mut off = original.clone();
-        patch_capabilities(InitOptions::default(), &mut off);
-        assert_eq!(off, original);
-
         for malformed in [json!({}), json!({"capabilities": [1]}), json!(null)] {
             let mut v = malformed.clone();
-            patch_capabilities(on, &mut v);
+            patch_capabilities(&mut v);
             assert_eq!(v, malformed);
         }
     }
@@ -3282,7 +3257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capability_patch_touches_only_the_opted_in_initialize_response() {
+    async fn req_thi_01_capability_patch_touches_only_the_opted_in_initialize_response() {
         use serde_json::json;
         use tower_service::Service;
         let mut svc = with_capability_patch(CannedInitialize);
@@ -3318,7 +3293,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_range_chains_and_batched_ranges_convert_to_utf16() {
+    fn req_sel_05_selection_range_chains_and_batched_ranges_convert_to_utf16() {
         let state = WorkspaceState::new();
         let a = uri("file:///a.py");
         state
