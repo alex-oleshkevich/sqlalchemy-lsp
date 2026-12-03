@@ -97,10 +97,15 @@ impl WorkspaceState {
         for model in &models {
             self.index_model(uri, model);
         }
-        self.file_models.insert(uri.clone(), models);
-        // After the insert: a link run that demoted attributes of the replaced models while we
-        // were here recorded them under this file; they no longer apply to the new models.
-        self.demoted.remove(uri);
+        // Swap the record and drop the demotions under one `file_models` entry guard (lock order
+        // file_models -> demoted): a link run that demoted attributes of the replaced models
+        // recorded them under this file; they no longer apply to the new models, and a relink
+        // can neither slip between the swap and the clear nor see one without the other.
+        {
+            let mut slot = self.file_models.entry(uri.clone()).or_default();
+            *slot = models;
+            self.demoted.remove(uri);
+        }
         self.restore_index_entries(&gone_names, &gone_tables);
     }
 
@@ -346,12 +351,21 @@ impl WorkspaceState {
                 })
             })
             .collect();
-        let preferred = self.table_index.get(table).map(|n| n.clone());
-        let at = preferred
-            .and_then(|n| exact.iter().position(|(_, m)| *m == n))
+        // The owner `model_for_table` returns: `table_index`'s class name in the file
+        // `model_index` holds for it. Same-named classes in several files match on both.
+        let indexed = self
+            .table_index
+            .get(table)
+            .map(|n| n.clone())
+            .and_then(|n| {
+                let uri = self.model_index.get(&n)?.uri.clone();
+                Some((uri, n))
+            });
+        let at = indexed
+            .and_then(|(u, n)| exact.iter().position(|(eu, en)| *eu == u && *en == n))
             .unwrap_or_else(|| {
-                // No `table_index` owner among them: the first by (file, class), not by
-                // index insertion order.
+                // No indexed owner among them: the first by (file, class), not by index
+                // insertion order.
                 exact
                     .iter()
                     .enumerate()
@@ -971,8 +985,11 @@ impl WorkspaceState {
         self.file_facts.remove(uri);
         self.promoted.remove(uri);
         self.update_aliases(uri, HashMap::new());
-        let removed = self.file_models.remove(uri);
-        self.demoted.remove(uri);
+        let removed = self.file_models.remove_if(uri, |_, _| {
+            // Under the shard's write lock, like `update_file` (file_models -> demoted).
+            self.demoted.remove(uri);
+            true
+        });
         if let Some((_, old_models)) = removed {
             let (names, tables) = self.drop_index_entries(uri, &old_models);
             self.restore_index_entries(&names, &tables);
@@ -2384,5 +2401,68 @@ mod tests {
         assert!(f.admits(std::path::Path::new("db/migrations/env.py"), MODEL_SRC));
         assert!(f.admits(std::path::Path::new("app/models/u.py"), MODEL_SRC));
         assert!(!f.admits(std::path::Path::new("elsewhere/u.py"), MODEL_SRC));
+    }
+
+    #[test]
+    fn req_own_01_same_named_classes_pick_the_model_for_table_owner_in_both_orders() {
+        for order in [["a", "b"], ["b", "a"]] {
+            let state = WorkspaceState::new();
+            for f in order {
+                state.update_file(
+                    &make_uri(&format!("file:///p/{f}.py")),
+                    vec![make_model("User", "users")],
+                );
+            }
+            let (muri, mmodel) = state.model_for_table("users").expect("indexed");
+            assert_eq!(
+                state.fk_table_owner("users"),
+                Some((muri.clone(), mmodel.name.clone())),
+                "fk owner, order {order:?}"
+            );
+            assert_eq!(
+                state.qualified_table_owner(None, "users"),
+                Some((muri, mmodel.name)),
+                "qualified owner, order {order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn req_own_02_update_file_clears_demotions_with_the_swap() {
+        let state = WorkspaceState::new();
+        let uri = make_uri("file:///p/a.py");
+        state.update_file(&uri, vec![make_model("A", "a")]);
+        state
+            .demoted
+            .insert(uri.clone(), vec![("A".into(), Default::default())]);
+        state.update_file(&uri, vec![make_model("A", "a")]);
+        assert!(!state.demoted.contains_key(&uri));
+        state
+            .demoted
+            .insert(uri.clone(), vec![("A".into(), Default::default())]);
+        state.remove_file(&uri);
+        assert!(!state.demoted.contains_key(&uri));
+    }
+
+    #[test]
+    fn req_own_03_shared_db_name_lookup_returns_the_earlier_declared_column() {
+        for _ in 0..50 {
+            let mut m = make_model("T", "t");
+            for (attr, line) in [("late", 9), ("early", 2), ("mid", 5)] {
+                // Same DB name ("code") on three attributes; no SQLAlchemy `key=`.
+                let mut c = make_col(attr, None);
+                c.key = Some("code".into());
+                c.name_range.start_line = line;
+                m.columns.insert(attr.into(), c);
+            }
+            assert_eq!(
+                m.column_by_db_name("code").map(|c| c.name.as_str()),
+                Some("early")
+            );
+            assert_eq!(
+                m.column_by_key("code").map(|c| c.name.as_str()),
+                Some("early")
+            );
+        }
     }
 }

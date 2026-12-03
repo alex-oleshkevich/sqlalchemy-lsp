@@ -130,14 +130,19 @@ pub fn root_module_segments(
         })
         .max_by_key(|(_, rel)| rel.components().count())?;
     let mut segs = module_segments(rel.components().map(|c| c.as_os_str()));
-    if let Some(i) = segs.iter().rposition(|s| s == "src") {
+    // Directory components only: the last component is the file itself.
+    let dirs = rel.components().count().saturating_sub(1);
+    let drop_through = (0..segs.len().min(dirs)).rev().find(|&i| {
         // `segs[i]` is the i-th component of `rel`: module_segments only rewrites the last one.
-        let src_dir = root.join(rel.components().take(i + 1).collect::<std::path::PathBuf>());
-        let is_package = Uri::from_file_path(src_dir.join("__init__.py"))
-            .is_some_and(|init| state.file_sources.contains_key(&init));
-        if !is_package {
-            segs.drain(..=i);
+        segs[i] == "src" && {
+            let src_dir = root.join(rel.components().take(i + 1).collect::<std::path::PathBuf>());
+            let is_package = Uri::from_file_path(src_dir.join("__init__.py"))
+                .is_some_and(|init| state.file_sources.contains_key(&init));
+            !is_package
         }
+    });
+    if let Some(i) = drop_through {
+        segs.drain(..=i);
     }
     Some(segs)
 }
@@ -2531,6 +2536,25 @@ v: "User" = None
         no_site_at(&sites, at(ANNOT_SCOPES, "Annotated[str, \"User\"", "User"));
         no_site_at(&sites, at(ANNOT_SCOPES, "u: \"User\"", "User"));
         no_site_at(&sites, at(ANNOT_SCOPES, "v: \"User\"", "User"));
+    }
+
+    #[test]
+    fn req_cmp_24_root_module_segments_drop_through_last_src_without_init() {
+        let state = WorkspaceState::new();
+        let init: Uri = "file:///w/backend/src/mylib/src/__init__.py"
+            .parse()
+            .unwrap();
+        state.file_sources.insert(init, String::new());
+        let file: Uri = "file:///w/backend/src/mylib/src/utils.py".parse().unwrap();
+        let root: Uri = "file:///w".parse().unwrap();
+        assert_eq!(
+            root_module_segments(&file, &[root], &state),
+            Some(vec![
+                "mylib".to_string(),
+                "src".to_string(),
+                "utils".to_string()
+            ])
+        );
     }
 
     #[test]

@@ -57,8 +57,9 @@ impl Model {
     }
 
     /// A column (declared or inherited) whose database name (`Column::db_name`) is `db_name`.
+    /// Several matches resolve to the first declared, so the answer never depends on map order.
     pub fn column_by_db_name(&self, db_name: &str) -> Option<&Column> {
-        self.all_columns().find(|c| c.db_name() == db_name)
+        self.first_declared(|c| c.db_name() == db_name)
     }
 
     /// Every column, declared or inherited.
@@ -67,10 +68,29 @@ impl Model {
     }
 
     /// A column (declared or inherited) by its SQLAlchemy key (`table.c.<key>`): `table_key`
-    /// when written, else the database name.
+    /// when written, else the database name. Several matches resolve to the first declared.
     pub fn column_by_key(&self, key: &str) -> Option<&Column> {
-        self.all_columns()
-            .find(|c| c.table_key.as_deref().unwrap_or_else(|| c.db_name()) == key)
+        self.first_declared(|c| c.table_key.as_deref().unwrap_or_else(|| c.db_name()) == key)
+    }
+
+    /// The matching column declared first (position, then attribute name); the model's own
+    /// columns before inherited ones.
+    fn first_declared(&self, pred: impl Fn(&Column) -> bool) -> Option<&Column> {
+        let earliest = |a: &&Column, b: &&Column| {
+            let pos = |c: &Column| (c.name_range.start_line, c.name_range.start_col);
+            (pos(a), &a.name).cmp(&(pos(b), &b.name))
+        };
+        self.columns
+            .values()
+            .filter(|c| pred(c))
+            .min_by(earliest)
+            .or_else(|| {
+                self.inherited
+                    .columns
+                    .values()
+                    .filter(|c| pred(c))
+                    .min_by(earliest)
+            })
     }
 
     /// A relationship declared on the model or inherited from any base.
