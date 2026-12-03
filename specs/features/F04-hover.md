@@ -435,21 +435,21 @@ Every load-bearing requirement maps to a test — this table is the proof.
 
 | Requirement | Covered by |
 |---|---|
-| REQ-HOV-01 | `req_hov_01_hit_test_innermost`, `req_hov_01_range_both_encodings` |
-| REQ-HOV-02 | `req_hov_02_column_card_facts` |
-| REQ-HOV-03 | `req_hov_03_column_card_cross_refs`, `req_hov_03_used_by_populated_capped` |
-| REQ-HOV-04 | `req_hov_04_fk_string_resolves`, `req_hov_04_fk_string_unresolved` |
+| REQ-HOV-01 | `req_hov_01_no_model_returns_none`, `req_hov_01_fk_string_more_specific_than_col_name`, `req_hov_01_02_two_models_same_file_dispatch_returns_correct_card`, `req_hov_01_03_attribute_fk_hover_shows_column_card`, `req_hov_08_range_is_byte_columns_and_converts_to_utf16` |
+| REQ-HOV-02 | `req_hov_02_column_card_basic_facts`, `req_hov_02_aliased_column_shows_db_name`, `req_hov_02_sa_prefixed_column_shows_sql_type_and_index_by_db_name`, `req_hov_02_03_attribute_expr_in_order_by_shows_column_card`, `req_hov_02_04_column_card_rows_comment_server_default_uselist` |
+| REQ-HOV-03 | `req_hov_03_used_by_empty_state_for_any_column`, `req_hov_03_used_by_caps_at_six_with_more_line`, `req_hov_03_01_used_by_includes_self_reference_without_duplicates` |
+| REQ-HOV-04 | `req_hov_04_fk_string_card_resolved`, `req_hov_04_fk_string_unresolved`, `req_hov_04_03_fk_target_resolved_attribute_not_flagged`, `req_hov_04_04_fk_string_hover_per_half` |
 | REQ-HOV-05 | `req_hov_05_relationship_card` |
-| REQ-HOV-06 | `req_hov_06_cascade_tokens` |
-| REQ-HOV-07 | `req_hov_07_back_populates_counterpart`, `req_hov_07_back_populates_missing` |
-| REQ-HOV-08 | `req_hov_08_sa_prefixed_forms` |
-| REQ-HOV-09 | `req_hov_09_non_sa_returns_null` |
-| REQ-HOV-10 | `req_hov_10_model_card_summary_capped`, `req_hov_10_model_card_no_tablename` |
-| REQ-HOV-11 | `req_hov_11_revision_card` ([F17](../features/F17-alembic-navigation.md) REQ-ARN-04) |
-| REQ-HOV-12 | `req_hov_12_op_string_cards` ([F17](../features/F17-alembic-navigation.md) REQ-ARN-05/06) |
-| REQ-HOV-13 | `req_hov_13_string_kwarg_mention_cards` ([F21](../features/F21-relationship-string-expressions.md) REQ-SEK-05) |
-| REQ-HOV-14 | `req_hov_14_inherited_from_row` |
-| REQ-HOV-15 | `req_hov_15_mixin_used_by_models` |
+| REQ-HOV-06 | `req_hov_06_cascade_card_known_tokens`, `req_hov_06_cascade_card_unknown_token` |
+| REQ-HOV-07 | `req_hov_07_back_populates_card`, `req_hov_07_back_populates_missing_counterpart`, `req_hov_07_03_back_populates_counterpart_inherited_with_secondary` |
+| REQ-HOV-08 | — (none) |
+| REQ-HOV-09 | `req_hov_09_non_sa_position_returns_none`, `req_hov_09_02_non_model_identifier_in_router_file_returns_none`, `req_hov_09_03_word_in_comment_or_string_does_not_hover` |
+| REQ-HOV-10 | `req_hov_10_model_card_shows_table`, `req_hov_10_model_card_no_tablename`, `req_hov_10_03_model_name_in_router_file_returns_card`, `req_hov_10_04_model_name_in_model_file_returns_card`, `req_hov_10_05_model_card_bases_order_cap_and_inherited` |
+| REQ-HOV-11 | `req_arn_04_revision_card_roles_parents_children_dependents`, `req_arn_04_message_falls_back_to_filename_slug_and_children_truncate` ([F17](../features/F17-alembic-navigation.md) REQ-ARN-04) |
+| REQ-HOV-12 | `req_arn_06_op_column_string_renders_column_card_or_explains` ([F17](../features/F17-alembic-navigation.md) REQ-ARN-05/06) |
+| REQ-HOV-13 | `req_sek_05_secondary_renders_core_table_or_owning_model` ([F21](../features/F21-relationship-string-expressions.md) REQ-SEK-05; `secondary` only, no `foreign_keys` mention test) |
+| REQ-HOV-14 | `req_hov_14_01_inherited_column_card_names_the_declaring_base`, `req_hov_14_02_same_file_mixin_column_is_inherited_and_counts_its_users`, `req_hov_14_04_diamond_inherited_from_names_the_c3_winner`, `req_hov_14_05_same_file_diamond_inherited_from_names_the_c3_winner`, `req_hov_14_snapshot_inherited_from_card` (`tests/snapshots.rs`) |
+| REQ-HOV-15 | `req_hov_15_01_mixin_column_card_counts_inheriting_models`, `req_hov_15_02_mixin_card_has_no_table_row_and_inherited_from_comes_first`, `req_hov_15_03_diamond_mixin_used_by_counts_only_the_c3_winner`, `req_hov_15_04_same_file_diamond_mixin_used_by_counts_only_the_c3_winner`, `req_hov_15_snapshot_mixin_card` (`tests/snapshots.rs`) |
 
 ## 12. End-to-End Test Plan
 
@@ -516,6 +516,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-03** — §11.4 traceability: every cited test name now matches an existing test in `src/features/hover.rs` or `tests/snapshots.rs`; REQ-HOV-11/12/13 cite the existing `req_arn_04_*`, `req_arn_06_*` and `req_sek_05_*` tests; REQ-HOV-08 has no test asserting identical bare and `sa.` cards → `— (none)`.
 - **2026-12-03** — v0.4: added §5.11. Column and relationship cards of an inherited attribute show `` | inherited from | `Base` · path:line | `` (REQ-HOV-14). Hover on a mixin's own column or relationship renders its card with `| used by | N models |` (REQ-HOV-15). Bead `sqlalchemy-lsp-4mm`.
 - **2026-12-03** — REQ-HOV-04: FK-string hover is per half — the table half shows the target model card, the column half the target column card; the FK-string card remains the fallback for unresolved halves and unsplittable literals.
 - **2026-12-01** — REQ-HOV-02: a column without `doc=` takes the `# comment` trailing its statement as its doc row (`# noqa` and `# type:` pragmas excluded).

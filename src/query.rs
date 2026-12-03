@@ -388,7 +388,8 @@ pub fn file_sites(uri: &Uri, state: &WorkspaceState) -> Vec<RefSite> {
         .get(uri)
         .map(|f| f.core_tables.clone())
         .unwrap_or_default();
-    let migration = state.migration_files.get(uri).map(|m| m.value().clone());
+    // Held, not cloned: resolving never re-locks `migration_files`.
+    let migration = state.migration_files.get(uri);
     // Tree scans only find sites in model, mixin and Core-table files.
     let tree = if models.is_empty() && mixins.is_empty() && core.is_empty() {
         None
@@ -406,7 +407,7 @@ pub fn file_sites(uri: &Uri, state: &WorkspaceState) -> Vec<RefSite> {
     }
     c.core_table_sites(&r, &core);
     if let Some(mf) = &migration {
-        c.migration_sites(&r, mf);
+        c.migration_sites(&r, mf.value());
     }
     if let Some(tree) = &tree {
         c.tree_sites(&r, tree, &models, &mixins, &core);
@@ -456,6 +457,20 @@ struct FkHit {
 type ClassRanges = HashMap<Uri, Rc<Vec<(Range, String)>>>;
 /// (table, column, attribute form) → the FK resolution, memoised per call.
 type FkCache = HashMap<(String, String, bool), Option<Rc<FkHit>>>;
+/// Table name → the model a string-form FK to it lands on, memoised per call.
+type FkOwners = HashMap<String, Option<Rc<FkOwner>>>;
+
+/// The model a string-form FK to a table lands on.
+struct FkOwner {
+    uri: Uri,
+    name: String,
+    /// Position in the file's model list.
+    at: Option<usize>,
+    /// Class ranges of the owner's file.
+    classes: Rc<Vec<(Range, String)>>,
+    /// Table-less subclasses, found on the first column the model lacks.
+    subs: OnceCell<Vec<(Uri, String)>>,
+}
 
 /// Resolves names against the workspace index. Holds no guard between calls; the Core-table
 /// catalogue, per-file model positions and class ranges and foreign-key resolutions are built
@@ -471,6 +486,9 @@ struct Resolver<'a> {
     /// File → (range, name) of every model and mixin, sorted by start.
     classes: RefCell<ClassRanges>,
     fks: RefCell<FkCache>,
+    fk_owners: RefCell<FkOwners>,
+    /// The last table asked for: a migration op names one table for all its columns.
+    last_owner: RefCell<Option<(String, Option<Rc<FkOwner>>)>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -482,6 +500,8 @@ impl<'a> Resolver<'a> {
             positions: RefCell::new(HashMap::new()),
             classes: RefCell::new(HashMap::new()),
             fks: RefCell::new(HashMap::new()),
+            fk_owners: RefCell::new(HashMap::new()),
+            last_owner: RefCell::new(None),
         }
     }
 
@@ -542,13 +562,7 @@ impl<'a> Resolver<'a> {
     /// (`origin` when copied from another file, else the model's own) holding that range; the
     /// model itself when none does.
     fn declarer(&self, model_uri: &Uri, model: &str, origin: Option<&Uri>, at: Range) -> String {
-        let classes = self.classes(origin.unwrap_or(model_uri));
-        let i = classes.partition_point(|(r, _)| start(*r) <= start(at));
-        classes[..i]
-            .iter()
-            .rev()
-            .find(|(r, _)| contains(*r, at))
-            .map_or_else(|| model.to_string(), |(_, n)| n.clone())
+        declarer_in(&self.classes(origin.unwrap_or(model_uri)), model, at)
     }
 
     fn found_target(&self, uri: &Uri, model: &str, f: Found) -> (SiteKind, SiteTarget) {
@@ -648,33 +662,94 @@ impl<'a> Resolver<'a> {
         cur
     }
 
+    /// [`WorkspaceState::fk_table_owner`], memoised: every column of a table shares it.
+    fn fk_owner(&self, table: &str) -> Option<Rc<FkOwner>> {
+        if let Some((t, owner)) = &*self.last_owner.borrow() {
+            if t == table {
+                return owner.clone();
+            }
+        }
+        let owner = self.fk_owner_slow(table);
+        *self.last_owner.borrow_mut() = Some((table.to_string(), owner.clone()));
+        owner
+    }
+
+    fn fk_owner_slow(&self, table: &str) -> Option<Rc<FkOwner>> {
+        if let Some(owner) = self.fk_owners.borrow().get(table) {
+            return owner.clone();
+        }
+        let owner = self.state.fk_table_owner(table).map(|(uri, name)| {
+            let at = self.positions(&uri).and_then(|p| p.get(&name).copied());
+            let classes = self.classes(&uri);
+            Rc::new(FkOwner {
+                uri,
+                name,
+                at,
+                classes,
+                subs: OnceCell::new(),
+            })
+        });
+        self.fk_owners
+            .borrow_mut()
+            .insert(table.to_string(), owner.clone());
+        owner
+    }
+
+    /// [`WorkspaceState::resolve_fk_in`] for a memoised owner.
+    fn resolve_in<R>(
+        &self,
+        owner: &FkOwner,
+        column: &str,
+        f: impl FnOnce(&Uri, &Model, Option<&Column>) -> R,
+    ) -> Option<R> {
+        let subs = || {
+            owner
+                .subs
+                .get_or_init(|| self.state.sti_subclasses(&owner.name))
+        };
+        self.state
+            .resolve_fk_in(&owner.uri, &owner.name, owner.at, column, subs, f)
+    }
+
     /// [`WorkspaceState::resolve_fk`], the single source of truth for FK targets, memoised.
     fn resolve_fk(&self, table: &str, column: &str, attribute: bool) -> Option<Rc<FkHit>> {
         let key = (table.to_string(), column.to_string(), attribute);
         if let Some(hit) = self.fks.borrow().get(&key) {
             return hit.clone();
         }
-        let hit = self
-            .state
-            .resolve_fk(table, column, attribute)
-            .map(|(uri, model, col)| {
-                let table_model = if attribute || model.table_name.is_some() {
-                    model.name.clone()
-                } else {
-                    self.table_owner(&model.name)
-                };
-                Rc::new(FkHit {
-                    uri,
-                    table_model,
-                    column: col.map(|c| Found {
-                        kind: SiteKind::Column,
-                        name: c.name,
-                        origin: c.origin,
-                        at: c.name_range,
-                    }),
-                    model: model.name,
-                })
+        let pick = |uri: &Uri, model: &Model, col: Option<&Column>| {
+            let column = col.map(|c| Found {
+                kind: SiteKind::Column,
+                name: c.name.clone(),
+                origin: c.origin.clone(),
+                at: c.name_range,
             });
+            (
+                uri.clone(),
+                model.name.clone(),
+                model.table_name.is_some(),
+                column,
+            )
+        };
+        let found = if attribute {
+            self.state.resolve_fk_with(table, column, true, pick)
+        } else {
+            self.fk_owner(table)
+                .and_then(|owner| self.resolve_in(&owner, column, pick))
+        };
+        let hit = found.map(|(uri, model, has_table, column)| {
+            let table_model = if attribute || has_table {
+                model.clone()
+            } else {
+                self.table_owner(&model)
+            };
+            Rc::new(FkHit {
+                uri,
+                table_model,
+                column,
+                model,
+            })
+        });
         self.fks.borrow_mut().insert(key, hit.clone());
         hit
     }
@@ -691,8 +766,26 @@ impl<'a> Resolver<'a> {
 
     /// Column with DB name `column` of the table `table` (its model, else its Core table).
     fn table_column(&self, table: &str, column: &str) -> Option<SiteTarget> {
-        if let Some(hit) = self.resolve_fk(table, column, false) {
-            return self.hit_column(&hit);
+        // Not through the memoised `resolve_fk`: most (table, column) pairs are asked once, and
+        // only the target's own names are copied out of the model.
+        let resolved = self.fk_owner(table).and_then(|owner| {
+            self.resolve_in(&owner, column, |uri, model, col| {
+                // A table-less subclass declaring the column lives elsewhere than the owner.
+                let sub = (*uri != owner.uri || model.name != owner.name)
+                    .then(|| (uri.clone(), model.name.clone()));
+                let col = col.map(|c| (c.name.clone(), c.origin.clone(), c.name_range));
+                (sub, col)
+            })
+            .map(|(sub, col)| (owner, sub, col))
+        });
+        if let Some((owner, sub, col)) = resolved {
+            let (name, origin, at) = col?;
+            let model = match (&sub, &origin) {
+                (None, None) => declarer_in(&owner.classes, &owner.name, at),
+                (Some((uri, model)), _) => self.declarer(uri, model, origin.as_ref(), at),
+                (None, Some(_)) => self.declarer(&owner.uri, &owner.name, origin.as_ref(), at),
+            };
+            return Some(SiteTarget::Column { model, attr: name });
         }
         let t = short_name(table);
         self.core()
@@ -737,6 +830,16 @@ impl<'a> Resolver<'a> {
 /// A member hit as (kind, target); a miss is an unresolved column site.
 fn unpack(hit: Option<(SiteKind, SiteTarget)>) -> (SiteKind, Option<SiteTarget>) {
     hit.map_or((SiteKind::Column, None), |(k, t)| (k, Some(t)))
+}
+
+/// [`Resolver::declarer`] over the class ranges of the file the attribute was declared in.
+fn declarer_in(classes: &[(Range, String)], model: &str, at: Range) -> String {
+    let i = classes.partition_point(|(r, _)| start(*r) <= start(at));
+    classes[..i]
+        .iter()
+        .rev()
+        .find(|(r, _)| contains(*r, at))
+        .map_or_else(|| model.to_string(), |(_, n)| n.clone())
 }
 
 fn start(r: Range) -> (u32, u32) {
@@ -787,12 +890,16 @@ fn last_dotted(r: Range, text: &str) -> Range {
     }
 }
 
-/// Depth-first pre-order walk of `root`'s subtree.
-fn walk<'t>(root: Node<'t>, mut f: impl FnMut(Node<'t>)) {
+/// Depth-first pre-order walk of `root`'s subtree; `f` gets each node with its ancestors,
+/// outermost first (`Node::parent` re-descends from the root, so it is not used per node).
+fn walk<'t>(root: Node<'t>, mut f: impl FnMut(Node<'t>, &[Node<'t>])) {
     let mut cursor = root.walk();
+    let mut ancestors: Vec<Node<'t>> = Vec::new();
     loop {
-        f(cursor.node());
+        let node = cursor.node();
+        f(node, &ancestors);
         if cursor.goto_first_child() {
+            ancestors.push(node);
             continue;
         }
         loop {
@@ -802,6 +909,7 @@ fn walk<'t>(root: Node<'t>, mut f: impl FnMut(Node<'t>)) {
             if !cursor.goto_parent() {
                 return;
             }
+            ancestors.pop();
         }
     }
 }
@@ -840,6 +948,76 @@ const SCANNED_CALLS: &[&str] = &[
     "association_proxy",
     "validates",
 ];
+
+/// What one walk of a file's parse tree finds, kept by [`WorkspaceState::tree_scan`] while the
+/// source is unchanged: it depends on the source alone.
+pub struct TreeScan {
+    /// Forward-reference strings in annotations.
+    strings: Vec<Range>,
+    /// `__tablename__ = "..."` values.
+    tablenames: Vec<Range>,
+    /// Scanned calls: canonical callee name and pre-order index of the call node in the tree.
+    calls: Vec<(&'static str, usize)>,
+}
+
+impl TreeScan {
+    fn of(tree: &Tree, src: &[u8]) -> Self {
+        // Import aliases (`mapped_column as mc`, `sqlalchemy.orm.relationship`) resolve to the
+        // canonical callee name before matching.
+        let sym = build_symbol_table(tree.root_node(), src);
+        let mut scan = Self {
+            strings: Vec::new(),
+            tablenames: Vec::new(),
+            calls: Vec::new(),
+        };
+        // Kind ids compare as integers; matching `kind()` text on every node is the hot cost.
+        let lang = tree.language();
+        let string_id = lang.id_for_node_kind("string", true);
+        let call_id = lang.id_for_node_kind("call", true);
+        let assignment_id = lang.id_for_node_kind("assignment", true);
+        let field = |name: &str| lang.field_id_for_name(name).map(|id| id.get());
+        let (function_f, left_f, right_f) = (field("function"), field("left"), field("right"));
+        let mut index = 0usize;
+        walk(tree.root_node(), |n, ancestors| {
+            let at = index;
+            index += 1;
+            let id = n.kind_id();
+            if id == string_id {
+                if is_forward_ref(n, ancestors, src) {
+                    scan.strings.push(ts_range(n));
+                }
+            } else if id == call_id {
+                let callee = function_f
+                    .and_then(|id| n.child_by_field_id(id))
+                    .map_or("", |f| node_text(f, src));
+                let resolved = sym.resolve(callee);
+                let name = short_name(resolved.as_deref().unwrap_or(callee));
+                if let Some(scanned) = SCANNED_CALLS.iter().find(|c| **c == name) {
+                    // The column and relationship scans read string arguments only, and most
+                    // calls have none: skip those without a quote anywhere in their text.
+                    let reads_strings_only = matches!(
+                        *scanned,
+                        "mapped_column" | "Column" | "relationship" | "relation"
+                    );
+                    if !reads_strings_only || call_has_quote(n, src) {
+                        scan.calls.push((*scanned, at));
+                    }
+                }
+            } else if id == assignment_id {
+                let is_tablename = left_f
+                    .and_then(|id| n.child_by_field_id(id))
+                    .is_some_and(|l| node_text(l, src) == "__tablename__");
+                if let Some(rhs) = right_f
+                    .and_then(|id| n.child_by_field_id(id))
+                    .filter(|v| is_tablename && v.kind_id() == string_id)
+                {
+                    scan.tablenames.push(ts_range(rhs));
+                }
+            }
+        });
+        scan
+    }
+}
 
 /// Accumulates the sites of one file.
 struct Collector<'s> {
@@ -1231,41 +1409,11 @@ impl<'s> Collector<'s> {
         core: &[CoreTable],
     ) {
         let src: &'s [u8] = self.src.as_bytes();
-        // Import aliases (`mapped_column as mc`, `sqlalchemy.orm.relationship`) resolve to the
-        // canonical callee name before matching.
-        let sym = build_symbol_table(tree.root_node(), src);
-        let mut strings: Vec<Range> = Vec::new();
-        let mut calls: Vec<(&str, Node)> = Vec::new();
-        let mut tablenames: Vec<Range> = Vec::new();
-        walk(tree.root_node(), |n| match n.kind() {
-            "string" if is_forward_ref(n, src) => strings.push(ts_range(n)),
-            "call" => {
-                let callee = n
-                    .child_by_field_name("function")
-                    .map_or("", |f| node_text(f, src));
-                let name = sym.resolve(callee).map_or_else(
-                    || short_name(callee).to_string(),
-                    |c| short_name(&c).to_string(),
-                );
-                if let Some(scanned) = SCANNED_CALLS.iter().find(|c| **c == name) {
-                    calls.push((*scanned, n));
-                }
-            }
-            "assignment" => {
-                let is_tablename = n
-                    .child_by_field_name("left")
-                    .is_some_and(|l| node_text(l, src) == "__tablename__");
-                if let Some(rhs) = n
-                    .child_by_field_name("right")
-                    .filter(|v| is_tablename && v.kind() == "string")
-                {
-                    tablenames.push(ts_range(rhs));
-                }
-            }
-            _ => {}
-        });
-
-        let strings: Vec<Range> = strings.into_iter().filter_map(|s| self.lit(s)).collect();
+        let scan = r.state.tree_scan(r.file, || TreeScan::of(tree, src));
+        let Some(scan) = scan else {
+            return;
+        };
+        let strings: Vec<Range> = scan.strings.iter().filter_map(|s| self.lit(*s)).collect();
         for lit in strings {
             let Some(text) = self.text(lit).filter(|t| is_dotted_ident(t)) else {
                 continue;
@@ -1283,7 +1431,11 @@ impl<'s> Collector<'s> {
             }
         }
 
-        let tablenames: Vec<Range> = tablenames.into_iter().filter_map(|t| self.lit(t)).collect();
+        let tablenames: Vec<Range> = scan
+            .tablenames
+            .iter()
+            .filter_map(|t| self.lit(*t))
+            .collect();
         let mut by_start: Vec<&Model> = models.iter().collect();
         by_start.sort_by_key(|m| start(m.full_range));
         for lit in tablenames {
@@ -1300,7 +1452,13 @@ impl<'s> Collector<'s> {
         }
 
         let index = CallIndex::new(models, mixins, core);
-        for (name, call) in calls {
+        let mut cursor = tree.walk();
+        for &(name, at) in &scan.calls {
+            cursor.goto_descendant(at);
+            let call = cursor.node();
+            if call.kind() != "call" {
+                continue;
+            }
             match name {
                 "mapped_column" | "Column" => self.column_call_sites(call, &index),
                 "relationship" | "relation" => self.lazy_site(call),
@@ -1412,13 +1570,19 @@ impl<'s> Collector<'s> {
     }
 }
 
+/// Whether the source of `call` holds a quote, so it can have a string argument.
+fn call_has_quote(call: Node, src: &[u8]) -> bool {
+    src.get(call.start_byte()..call.end_byte())
+        .is_some_and(|text| text.iter().any(|b| matches!(b, b'"' | b'\'')))
+}
+
 /// Whether the string `n` sits in an annotation as a forward reference: a class-body or local
 /// annotation (`x: Mapped["User"]`), not a `Literal[...]` value and not part of a function
 /// signature (parameter or return annotation).
-fn is_forward_ref(n: Node, src: &[u8]) -> bool {
+fn is_forward_ref(n: Node, ancestors: &[Node], src: &[u8]) -> bool {
     let mut in_type = false;
     let mut cur = n;
-    while let Some(p) = cur.parent() {
+    for &p in ancestors.iter().rev() {
         match p.kind() {
             "type" => in_type = true,
             "subscript" => {

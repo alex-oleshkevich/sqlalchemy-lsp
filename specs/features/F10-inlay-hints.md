@@ -313,16 +313,16 @@ Every load-bearing requirement maps to a test — this table is the proof.
 
 | Requirement | Covered by |
 |---|---|
-| REQ-HINT-01 | `req_hint_01_in_range_resolved`, `req_hint_01_unresolved_no_hint` |
-| REQ-HINT-02 | `req_hint_02_fk_label` |
-| REQ-HINT-03 | `req_hint_03_cardinality_labels` |
-| REQ-HINT-04 | `req_hint_04_position_kind_tooltip`, `req_hint_04_position_both_encodings` |
-| REQ-HINT-05 | `req_hint_05_refresh_after_relink`, `req_hint_05_no_refresh_without_support` |
+| REQ-HINT-01 | `req_hint_01_only_in_range`, `req_hint_01_unresolved_fk_no_hint` |
+| REQ-HINT-02 | `req_hint_02_fk_label`, `req_hint_02_plain_column_no_hint` |
+| REQ-HINT-03 | `req_hint_03_cardinality_labels`, `req_hint_03_unresolved_rel_target_no_hint` |
+| REQ-HINT-04 | `req_hint_04_position_kind_tooltip`; UTF-8/UTF-16 position case — (none) |
+| REQ-HINT-05 | `test_relink_sends_inlay_lens_and_diagnostic_refresh`, `test_no_progress_or_refresh_requests_without_client_support` (`tests/e2e/test_lifecycle.py`) |
 | REQ-HINT-06 | `req_hint_06_db_name_hint`, `req_hint_06_no_hint_equal_or_dynamic` |
-| REQ-HINT-07 | `req_hint_07_op_table_model_hint`, `req_hint_07_unresolved_and_non_migration` |
-| REQ-HINT-08 | `req_hint_08_fk_beyond_model_columns`, `req_hint_08_unresolved_no_hint` |
-| REQ-HINT-09 | `req_hint_09_create_foreign_key_columns` |
-| REQ-HINT-10 | `req_hint_10_association_proxy` |
+| REQ-HINT-07 | `req_hint_07_op_table_model_hint`, `req_hint_07_create_foreign_key_hints_both_tables`, `req_hint_07_unresolved_and_non_migration` |
+| REQ-HINT-08 | `req_hint_08_mixin_columns_get_fk_and_db_name_hints`, `req_hint_08_table_args_foreign_key_constraint_referred_columns`, `req_hint_08_core_table_column_foreign_keys`, `req_hint_08_attribute_fk_gets_hint`, `req_hint_08_no_hint_when_target_column_missing` |
+| REQ-HINT-09 | `req_hint_09_migration_fk_remote_and_renamed_column_hints`, `req_hint_09_triple_quoted_column_hint_after_delimiter` |
+| REQ-HINT-10 | `req_hint_10_association_proxy_hints_resolve_through_the_relationship` |
 
 ## 12. End-to-End Test Plan
 
@@ -389,6 +389,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-03** — §11.4 traceability: test names corrected to match existing tests; REQ-HINT-05 cites the e2e refresh journeys in `tests/e2e/test_lifecycle.py`; the UTF-8/UTF-16 position case of REQ-HINT-04 has no test.
 - **2026-12-03** — v0.3: FK hints on `ForeignKeyConstraint` referred columns, Core `Table` column FKs, mixin columns (plus their `→ db:` hint), and migration `OpCall.foreign_keys` (REQ-HINT-08). `op.create_foreign_key` column hints (REQ-HINT-09): remote columns `→ Model.col`, local columns `→ Model.attr` when the attribute differs from the DB name. Association-proxy hint `→ Target.attr` (REQ-HINT-10). All hints appear only when the target resolves. Bead `sqlalchemy-lsp-4mm`.
 - **2026-12-03** — REQ-HINT-07 and REQ-HINT-09 widened to every `column_refs` source (`create_index`, `create_unique_constraint`, `create_primary_key`, `create_foreign_key` `local_cols`, `create_table` constraint columns); the local-column tooltip reads ``Database column `x` → attribute `Model.attr` ``; the association-proxy tooltip reads ``Proxy through `Model.rel` to `Target.attr` ``; a triple-quoted column string gets its hint after the closing triple quote, and a multi-line one none.
 - **2026-12-01** — REQ-HINT-07: the extractor records the referent table of `op.create_foreign_key` (`referent_table`: third positional, second in a batch call, or `referent_table=`) in `OpCall.referent_table`, so both table strings can resolve to a `→ Model` hint.

@@ -243,5 +243,6 @@ Target: **100%**. Every `REQ-SEM-NN` and every §10 case is covered ([E17](../fo
 
 ## 16. Changelog
 
+- **2026-12-03** — Test traceability re-checked against `src/features/semantic_tokens.rs` and `src/server.rs`; §11.4 cites no test names (rows map to §11.2), so no mapping change.
 - **2026-12-03** — REQ-SEM-07 added: `workspace/semanticTokens/refresh` after pass 1 and relink when the client advertises `workspace.semanticTokens.refreshSupport` and `semanticTokens` is on. The refresh non-goal is removed and OQ-SEM-1 resolved.
 - **2026-12-03** — Initial draft (REQ-SEM-01..06). Bead `sqlalchemy-lsp-4mm`.

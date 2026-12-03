@@ -11,6 +11,7 @@ use crate::model::types::{
     Attributes, Column, FileFacts, ForeignKeyRef, Mixin, Model, ModelLocation, Range, c3_order,
 };
 use crate::parsing::extractor::AliasDef;
+use crate::query::TreeScan;
 
 pub type FileModels = Vec<Model>;
 
@@ -30,6 +31,11 @@ pub struct WorkspaceState {
     /// Parse trees of files open in the editor only (REQ-ARCH-05 memory bound). A closed file's
     /// tree is dropped after pass 1; use [`WorkspaceState::tree_for`] to get one for any file.
     pub parse_trees: DashMap<Uri, Tree>,
+    /// The tree of the closed file [`WorkspaceState::tree_for`] parsed last, with its source.
+    closed_tree: std::sync::Mutex<Option<(Uri, String, Tree)>>,
+    /// The tree scan of the file [`WorkspaceState::tree_scan`] served last, with the source it
+    /// was made from.
+    scan_cache: std::sync::Mutex<Option<(Uri, String, std::sync::Arc<TreeScan>)>>,
     pub migration_files: DashMap<Uri, MigrationFile>,
     pub revision_index: DashMap<String, Uri>,
     /// Published diagnostics, keyed by URI. Cleared on file delete; empty vec on no findings.
@@ -62,6 +68,8 @@ impl WorkspaceState {
             tables_index: DashMap::new(),
             file_sources: DashMap::new(),
             parse_trees: DashMap::new(),
+            closed_tree: std::sync::Mutex::new(None),
+            scan_cache: std::sync::Mutex::new(None),
             migration_files: DashMap::new(),
             revision_index: DashMap::new(),
             diagnostics: DashMap::new(),
@@ -285,21 +293,57 @@ impl WorkspaceState {
         self.find_model(&name)
     }
 
-    /// Every model mapping ORM table `table`, whatever its schema.
-    fn table_models(&self, table: &str) -> Vec<(Uri, Model)> {
-        let owners = self
-            .tables_index
+    /// (Uri, class name) of every model mapping ORM table `table`, whatever its schema.
+    fn table_owners(&self, table: &str) -> Vec<(Uri, String)> {
+        self.tables_index
             .get(table)
             .map(|e| e.value().clone())
-            .unwrap_or_default();
-        owners
+            .unwrap_or_default()
+    }
+
+    /// Whether `uri` holds a model `name`, with `f` applied to it. Holds one `file_models`
+    /// guard for the duration of `f` only.
+    fn with_named<R>(&self, uri: &Uri, name: &str, f: impl FnOnce(&Model) -> R) -> Option<R> {
+        self.with_named_at(uri, name, None, f)
+    }
+
+    /// [`Self::with_named`] trying position `hint` in the file's model list before searching.
+    fn with_named_at<R>(
+        &self,
+        uri: &Uri,
+        name: &str,
+        hint: Option<usize>,
+        f: impl FnOnce(&Model) -> R,
+    ) -> Option<R> {
+        let models = self.file_models.get(uri)?;
+        let hit = hint
+            .and_then(|i| models.get(i))
+            .filter(|m| m.name == name)
+            .or_else(|| models.iter().find(|m| m.name == name));
+        hit.map(f)
+    }
+
+    /// (Uri, class name) of the model mapping `table` in `schema` (None = unqualified), exact
+    /// match only. When several classes map the same (schema, table), the one `table_index`
+    /// names wins.
+    fn qualified_table_owner(&self, schema: Option<&str>, table: &str) -> Option<(Uri, String)> {
+        let mut exact: Vec<(Uri, String)> = self
+            .table_owners(table)
             .into_iter()
-            .filter_map(|(uri, name)| {
-                let models = self.file_models.get(&uri)?;
-                let model = models.iter().find(|m| m.name == name)?.clone();
-                Some((uri.clone(), model))
+            .filter(|(uri, name)| {
+                self.file_models.get(uri).is_some_and(|models| {
+                    models
+                        .iter()
+                        .find(|m| m.name == *name)
+                        .is_some_and(|m| m.schema.as_deref() == schema)
+                })
             })
-            .collect()
+            .collect();
+        let preferred = self.table_index.get(table).map(|n| n.clone());
+        let at = preferred
+            .and_then(|n| exact.iter().position(|(_, m)| *m == n))
+            .unwrap_or(0);
+        (at < exact.len()).then(|| exact.swap_remove(at))
     }
 
     /// Model mapping `table` in `schema` (None = unqualified), exact match only. When several
@@ -309,16 +353,10 @@ impl WorkspaceState {
         schema: Option<&str>,
         table: &str,
     ) -> Option<(Uri, Model)> {
-        let mut exact: Vec<(Uri, Model)> = self
-            .table_models(table)
-            .into_iter()
-            .filter(|(_, m)| m.schema.as_deref() == schema)
-            .collect();
-        let preferred = self.table_index.get(table).map(|n| n.clone());
-        let at = preferred
-            .and_then(|n| exact.iter().position(|(_, m)| m.name == n))
-            .unwrap_or(0);
-        (at < exact.len()).then(|| exact.swap_remove(at))
+        let (uri, name) = self.qualified_table_owner(schema, table)?;
+        let models = self.file_models.get(&uri)?;
+        let model = models.iter().find(|m| m.name == name)?.clone();
+        Some((uri, model))
     }
 
     /// FK target resolution, the single source of truth. `table` may be schema-qualified
@@ -339,44 +377,97 @@ impl WorkspaceState {
         column: &str,
         attribute: bool,
     ) -> Option<(Uri, Model, Option<Column>)> {
+        self.resolve_fk_with(table, column, attribute, |uri, model, col| {
+            (uri.clone(), model.clone(), col.cloned())
+        })
+    }
+
+    /// [`Self::resolve_fk`] without copying the model: `f` sees the resolved model and column
+    /// while one `file_models` guard is held, so it must not touch the workspace maps.
+    pub fn resolve_fk_with<R>(
+        &self,
+        table: &str,
+        column: &str,
+        attribute: bool,
+        f: impl FnOnce(&Uri, &Model, Option<&Column>) -> R,
+    ) -> Option<R> {
         if attribute {
             let class = short_name(table.strip_suffix(".c").unwrap_or(table));
-            let (uri, model) = self
-                .find_model(class)
-                .or_else(|| self.model_for_table(class))?;
-            let col = model
-                .column(column)
-                .or_else(|| model.column_by_db_name(column))
-                .cloned();
-            return Some((uri, model, col));
+            let (uri, name) = self
+                .model_index
+                .get(class)
+                .map(|e| (e.uri.clone(), class.to_string()))
+                .filter(|(uri, name)| self.with_named(uri, name, |_| ()).is_some())
+                .or_else(|| {
+                    let name = self.table_index.get(class)?.clone();
+                    let uri = self.model_index.get(&name)?.uri.clone();
+                    Some((uri, name))
+                })?;
+            return self.with_named(&uri, &name, |model| {
+                let col = model
+                    .column(column)
+                    .or_else(|| model.column_by_db_name(column));
+                f(&uri, model, col)
+            });
         }
+        let (uri, name) = self.fk_table_owner(table)?;
+        self.resolve_fk_in(&uri, &name, None, column, || self.sti_subclasses(&name), f)
+    }
+
+    /// (file, class name) of the model a string-form FK to `table` (maybe `schema.table`)
+    /// lands on: the one whose (schema, table) matches exactly, else the only one mapping the
+    /// bare table name.
+    pub fn fk_table_owner(&self, table: &str) -> Option<(Uri, String)> {
         let (schema, bare) = match table.rsplit_once('.') {
             Some((s, t)) => (Some(s), t),
             None => (None, table),
         };
-        let (uri, model) = match self.model_for_qualified_table(schema, bare) {
-            Some(found) => found,
-            None => {
-                let mut all = self.table_models(bare);
-                if all.len() != 1 {
-                    return None;
-                }
-                all.remove(0)
-            }
-        };
-        if let Some(col) = model.column_by_key(column).cloned() {
-            return Some((uri, model, Some(col)));
+        if let Some(found) = self.qualified_table_owner(schema, bare) {
+            return Some(found);
         }
-        if let Some((sub_uri, sub, col)) = self.sti_subclass_column(&model, column) {
-            return Some((sub_uri, sub, Some(col)));
-        }
-        Some((uri, model, None))
+        let mut all = self.table_owners(bare);
+        (all.len() == 1).then(|| all.remove(0))
     }
 
-    /// A table-less subclass (transitively) of `model` declaring a column with key `column`.
-    fn sti_subclass_column(&self, model: &Model, column: &str) -> Option<(Uri, Model, Column)> {
-        let mut names = vec![model.name.clone()];
-        let mut subs: Vec<(Uri, Model)> = Vec::new();
+    /// The string-form column step of [`Self::resolve_fk_with`] for the table owner `name` in
+    /// `uri` found by [`Self::fk_table_owner`], at position `hint` of its file when known. When
+    /// the owner lacks the column, the first of `subs` (its [`Self::sti_subclasses`]) declaring
+    /// it is returned instead.
+    pub fn resolve_fk_in<R, S: AsRef<[(Uri, String)]>>(
+        &self,
+        uri: &Uri,
+        name: &str,
+        hint: Option<usize>,
+        column: &str,
+        subs: impl FnOnce() -> S,
+        f: impl FnOnce(&Uri, &Model, Option<&Column>) -> R,
+    ) -> Option<R> {
+        // The table's own model, when it holds the column (or the lookup fails outright).
+        let mut f = Some(f);
+        let own = self.with_named_at(uri, name, hint, |model| {
+            let col = model.column_by_key(column)?;
+            f.take().map(|f| f(uri, model, Some(col)))
+        })?;
+        if own.is_some() {
+            return own;
+        }
+        for (sub_uri, sub) in subs().as_ref() {
+            let hit = self.with_named(sub_uri, sub, |m| {
+                let col = m.column_by_key(column)?;
+                f.take().map(|f| f(sub_uri, m, Some(col)))
+            });
+            if let Some(Some(r)) = hit {
+                return Some(r);
+            }
+        }
+        let f = f.take()?;
+        self.with_named_at(uri, name, hint, |model| f(uri, model, None))
+    }
+
+    /// Table-less subclasses (transitively) of model `model`, as (file, class name) sorted.
+    pub fn sti_subclasses(&self, model: &str) -> Vec<(Uri, String)> {
+        let mut names = vec![model.to_string()];
+        let mut subs: Vec<(Uri, String)> = Vec::new();
         loop {
             let before = names.len();
             for entry in self.file_models.iter() {
@@ -388,7 +479,7 @@ impl WorkspaceState {
                             .any(|b| names.iter().any(|n| n == short_name(b)))
                     {
                         names.push(m.name.clone());
-                        subs.push((entry.key().clone(), m.clone()));
+                        subs.push((entry.key().clone(), m.name.clone()));
                     }
                 }
             }
@@ -396,11 +487,8 @@ impl WorkspaceState {
                 break;
             }
         }
-        subs.sort_by(|a, b| (a.0.as_str(), &a.1.name).cmp(&(b.0.as_str(), &b.1.name)));
-        subs.into_iter().find_map(|(u, m)| {
-            let col = m.column_by_key(column).cloned()?;
-            Some((u, m, col))
-        })
+        subs.sort_by(|a, b| (a.0.as_str(), &a.1).cmp(&(b.0.as_str(), &b.1)));
+        subs
     }
 
     /// Resolve a ForeignKeyRef to its target model and column (see [`Self::resolve_fk`]).
@@ -678,11 +766,48 @@ impl WorkspaceState {
             return Some(t.clone());
         }
         let source = self.file_sources.get(uri)?;
+        // One closed file's tree is kept (the one last asked for), so repeated requests on it
+        // do not reparse; it is reused only while the stored source is unchanged.
+        let mut cache = self
+            .closed_tree
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hit = cache
+            .as_ref()
+            .filter(|(u, src, _)| u == uri && src == source.value());
+        if let Some((_, _, tree)) = hit {
+            return Some(tree.clone());
+        }
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_python::LANGUAGE.into())
             .ok()?;
-        parser.parse(source.as_str(), None)
+        let tree = parser.parse(source.as_str(), None)?;
+        *cache = Some((uri.clone(), source.value().clone(), tree.clone()));
+        Some(tree)
+    }
+
+    /// The [`TreeScan`] of `uri`, from `build` unless the last one served was made from the
+    /// stored source as it is now. `None` when no source is stored.
+    pub fn tree_scan(
+        &self,
+        uri: &Uri,
+        build: impl FnOnce() -> TreeScan,
+    ) -> Option<std::sync::Arc<TreeScan>> {
+        let source = self.file_sources.get(uri)?;
+        let mut cache = self
+            .scan_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hit = cache
+            .as_ref()
+            .filter(|(u, src, _)| u == uri && src == source.value());
+        if let Some((_, _, scan)) = hit {
+            return Some(scan.clone());
+        }
+        let scan = std::sync::Arc::new(build());
+        *cache = Some((uri.clone(), source.value().clone(), scan.clone()));
+        Some(scan)
     }
 
     /// Drop the retained tree of `uri` unless the file is open in the editor.

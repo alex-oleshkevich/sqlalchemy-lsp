@@ -205,6 +205,16 @@ fn is_init(file: &Uri) -> bool {
         .is_some_and(|p| p.file_name().is_some_and(|f| f == "__init__.py"))
 }
 
+/// `module` (dotted) ends the module path `file` (segments).
+fn ends_with_module(file: &[String], module: &str) -> bool {
+    let segs: Vec<&str> = module.split('.').collect();
+    file.len() >= segs.len()
+        && file[file.len() - segs.len()..]
+            .iter()
+            .zip(&segs)
+            .all(|(a, b)| a == b)
+}
+
 /// The module `from <module> import ...` written in `importer` is the file `target`. `module`
 /// keeps its leading dots. Absolute modules match a path suffix (source roots are unknown).
 fn module_is(importer: &Uri, module: &str, target: &Uri) -> bool {
@@ -381,32 +391,44 @@ impl Toggles<'_> {
     }
 
     /// The one model a string class path (`User`, `app.models.User`) names, as SQLAlchemy's
-    /// registry would resolve it: a name several models share needs a module path matching the
-    /// end of exactly one of their files. A path with a module over a name held by a single
-    /// model resolves to that model, as it always has here.
+    /// registry would resolve it: a path with a module must match the end of the model's file
+    /// path (a model outside the index never resolves to another), and exactly one model may
+    /// remain.
     fn model_for_path(&self, path: &str) -> Option<(Uri, Model)> {
         let (module, class) = path.rsplit_once('.').unwrap_or(("", path));
         let mut found = self.models_named(class);
-        if found.len() > 1 && !module.is_empty() {
-            let segs: Vec<&str> = module.split('.').collect();
-            found.retain(|(file, _)| {
-                let file = query::file_module_segments(file);
-                file.len() >= segs.len()
-                    && file[file.len() - segs.len()..]
-                        .iter()
-                        .zip(&segs)
-                        .all(|(a, b)| a == b)
-            });
+        if !module.is_empty() {
+            found.retain(|(file, _)| ends_with_module(&query::file_module_segments(file), module));
         }
         (found.len() == 1).then(|| found.remove(0))
     }
 
-    /// The model an expression head (`User`, `models.User`) written at `at` names: the only
-    /// model of that class name, or, when several share it, the one a plain name is bound to.
+    /// The model an expression head (`User`, `models.User`) written at `at` names. A plain name
+    /// must be bound to that model's class (or be a class of this file defined further down,
+    /// which nothing else binds yet); a dotted head must start with a `from pkg import mod`
+    /// whose module is the model's file. Exactly one model may remain.
     fn model_for_head(&self, head: &str, at: Pt) -> Option<(Uri, Model)> {
         let mut found = self.models_named(last_segment(head));
-        if found.len() > 1 && !head.contains('.') {
-            found.retain(|(file, m)| self.bound_model(file, m, at));
+        if let Some((module, _)) = head.rsplit_once('.') {
+            let (first, rest) = module.split_once('.').unwrap_or((module, ""));
+            let Some(Origin::Import { module: from, name }) = self.bindings.latest(first, at)
+            else {
+                return None;
+            };
+            let mut full = if from.ends_with('.') {
+                format!("{from}{name}")
+            } else {
+                format!("{from}.{name}")
+            };
+            if !rest.is_empty() {
+                full = format!("{full}.{rest}");
+            }
+            found.retain(|(file, _)| module_is(self.uri, &full, file));
+        } else {
+            found.retain(|(file, m)| {
+                self.bound_model(file, m, at)
+                    || (file == self.uri && self.bindings.latest(&m.name, at).is_none())
+            });
         }
         (found.len() == 1).then(|| found.remove(0))
     }
@@ -431,11 +453,39 @@ impl Toggles<'_> {
         }
     }
 
-    /// The attribute `col` is mapped to: for an imperative `__table__` column its `table.c` key
-    /// (`Column("code", key="kode")` is `Model.kode`), else the declared attribute name.
-    fn attribute_of(&self, owner: &Uri, col: &Column) -> String {
+    /// The class-body attribute of `model` (declared in `owner`) assigned `__table__.c.<key>`
+    /// (`the_code = __table__.c.code`), which maps that column under its own name.
+    fn renamed_in_body(&self, owner: &Uri, model: &Model, key: &str) -> Option<String> {
+        let find = |src: &str| {
+            let want = format!("__table__.c.{key}");
+            src.lines()
+                .skip(model.full_range.start_line as usize)
+                .take((model.full_range.end_line - model.full_range.start_line) as usize + 1)
+                .find_map(|l| {
+                    let (lhs, rhs) = l.split_once('=')?;
+                    let lhs = lhs.trim();
+                    (rhs.trim() == want && is_dotted_name(lhs) && !lhs.contains('.'))
+                        .then(|| lhs.to_string())
+                })
+        };
+        if owner == self.uri {
+            find(self.source)
+        } else {
+            self.state
+                .file_sources
+                .get(owner)
+                .and_then(|s| find(s.as_str()))
+        }
+    }
+
+    /// The attribute `col` is mapped to: for an imperative `__table__` column the class-body
+    /// attribute assigned its `table.c` entry, else that key (`Column("code", key="kode")` is
+    /// `Model.kode`); otherwise the declared attribute name.
+    fn attribute_of(&self, owner: &Uri, model: &Model, col: &Column) -> String {
         if self.is_imperative(owner, col) {
-            col.table_key.clone().unwrap_or_else(|| col.name.clone())
+            let key = col.table_key.as_deref().unwrap_or(&col.name);
+            self.renamed_in_body(owner, model, key)
+                .unwrap_or_else(|| key.to_string())
         } else {
             col.name.clone()
         }
@@ -445,7 +495,7 @@ impl Toggles<'_> {
     fn column_for_attribute(&self, owner: &Uri, model: &Model, attr: &str) -> Option<Column> {
         model
             .all_columns()
-            .find(|c| self.attribute_of(owner, c) == attr)
+            .find(|c| self.attribute_of(owner, model, c) == attr)
             .or_else(|| {
                 model
                     .column_by_db_name(attr)
@@ -608,7 +658,8 @@ impl Toggles<'_> {
                 if !self.bound_model(&model_uri, &model, at) {
                     return;
                 }
-                let expr = format!("{}.{}", model.name, self.attribute_of(&model_uri, &col));
+                let attr = self.attribute_of(&model_uri, &model, &col);
+                let expr = format!("{}.{attr}", model.name);
                 self.push(node, title(&expr), &expr);
             }
             "attribute" => {
@@ -700,19 +751,26 @@ impl Toggles<'_> {
                 }
             }
             "identifier" | "attribute" => {
-                let name = rel.target_model.as_str();
-                let lit = match self.model_count(name) {
-                    0 => return,
-                    1 => self.string_lit(name),
+                let head = text(node, source);
+                if !is_dotted_name(head) {
+                    return;
+                }
+                let Some((model_uri, model)) = self.model_for_head(head, at) else {
+                    return;
+                };
+                if model.name != rel.target_model {
+                    return;
+                }
+                let lit = if self.model_count(&model.name) == 1 {
+                    self.string_lit(&model.name)
+                } else {
                     // Several models share the name: the string must be module-qualified, which
                     // is only known for a plain name imported by absolute path from the file
                     // declaring the model it is bound to.
-                    _ => {
-                        let Some(path) = self.qualified_path(node, name, at) else {
-                            return;
-                        };
-                        self.string_lit(&path)
-                    }
+                    let Some(path) = self.qualified_path(node, &model_uri, &model.name, at) else {
+                        return;
+                    };
+                    self.string_lit(&path)
                 };
                 self.push(node, format!("Convert to `relationship({lit})`"), &lit);
             }
@@ -721,8 +779,9 @@ impl Toggles<'_> {
     }
 
     /// `module.name` for the plain identifier `node`, bound at `at` by `from module import
-    /// name` (absolute `module`, being the file of the model `name` is bound to).
-    fn qualified_path(&self, node: Node, name: &str, at: Pt) -> Option<String> {
+    /// name` (absolute `module`) to the model `name` of `model_uri`, when SQLAlchemy resolves
+    /// that path to exactly that model.
+    fn qualified_path(&self, node: Node, model_uri: &Uri, name: &str, at: Pt) -> Option<String> {
         if node.kind() != "identifier" {
             return None;
         }
@@ -733,14 +792,13 @@ impl Toggles<'_> {
         else {
             return None;
         };
-        if imported != name || module.starts_with('.') {
+        if imported != name || module.starts_with('.') || !module_is(self.uri, module, model_uri) {
             return None;
         }
-        let bound = self
-            .models_named(name)
-            .iter()
-            .any(|(file, m)| module_is(self.uri, module, file) && self.bound_model(file, m, at));
-        bound.then(|| format!("{module}.{name}"))
+        let path = format!("{module}.{name}");
+        self.model_for_path(&path)
+            .is_some_and(|(file, _)| file == *model_uri)
+            .then_some(path)
     }
 
     /// `secondary="post_tags"` ⇄ `secondary=post_tags` for a top-level `Table` variable.
@@ -821,6 +879,11 @@ impl Toggles<'_> {
         if !self.string_safe_expr(value, owner, &mut bare) {
             return;
         }
+        // A bare attribute is written `Owner.attr`; with two models called `Owner` that is
+        // ambiguous in the registry and the owner's module path is not known here.
+        if !bare.is_empty() && owner.is_some_and(|o| self.model_count(&o.name) > 1) {
+            return;
+        }
         let expr = text(value, self.source);
         let mut qualified = String::with_capacity(expr.len());
         let mut done = 0;
@@ -853,12 +916,17 @@ impl Toggles<'_> {
         match node.kind() {
             "identifier" => {
                 let name = text(node, source);
-                match self.model_count(name) {
-                    1 => return true,
-                    // Two models share the name: the string would be ambiguous, and there is
-                    // no module-qualified form of an expression.
-                    n if n > 1 => return false,
-                    _ => {}
+                let found = self.models_named(name);
+                if !found.is_empty() {
+                    // Two models share the name: the string would be ambiguous, and the module
+                    // path of a model is not known here to qualify it.
+                    let [(file, m)] = found.as_slice() else {
+                        return false;
+                    };
+                    // The owner's own name is not bound in its body yet (the expression would
+                    // not run there); any other model must be bound to that model's class.
+                    let own = owner.is_some_and(|o| o.name == m.name) && file == self.uri;
+                    return own || self.bound_model(file, m, pt(node.start_position()));
                 }
                 let owned = owner
                     .is_some_and(|o| o.column(name).is_some() || o.relationship(name).is_some());
@@ -1250,7 +1318,8 @@ mod tests {
     fn req_ca_27_02_relationship_target_toggles_per_binding_rule() {
         let post = "class Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    author: Mapped[\"User\"] = relationship(\"User\")\n    editor: Mapped[\"User\"] = relationship(User)\n    owner: Mapped[\"User\"] = relationship(\"app.models.User\")\n";
         let src = format!("{TOGGLE_HDR}{USER}{post}");
-        let (state, u) = index_src(&src);
+        let state = WorkspaceState::new();
+        let u = index_into(&state, "file:///app/models.py", &src);
         assert_eq!(
             toggles_at(&state, &u, "(\"User\")"),
             one(
@@ -1541,7 +1610,7 @@ mod tests {
                     src.replace("relationship(User)", "relationship(\"app.a.User\")")
                 )
             );
-            // An expression has no module-qualified string form.
+            // An expression has no module-qualified string form: its module path is not known.
             assert!(toggles_at(&state, &u, "=User.name").is_empty());
         }
     }
@@ -1603,5 +1672,117 @@ mod tests {
                 src.replace("ForeignKey(Legacy.kode)", "ForeignKey(\"legacy.kode\")")
             )
         );
+    }
+
+    #[test]
+    fn req_ca_27_10_string_path_needs_its_module_to_match_the_model_file() {
+        let state = WorkspaceState::new();
+        index_into(
+            &state,
+            "file:///app/models.py",
+            &format!("{TOGGLE_HDR}{USER}"),
+        );
+        let post = "class Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    a: Mapped[\"User\"] = relationship(\"lib.auth.User\")\n    b: Mapped[\"User\"] = relationship(\"app.models.User\")\n";
+        let src = format!("{TOGGLE_HDR}from app.models import User\n\n\n{post}");
+        let u = index_into(&state, "file:///app/post.py", &src);
+        // `lib.auth.User` is not indexed: it is not `app.models.User`.
+        assert!(toggles_at(&state, &u, "(\"lib.auth.User\")").is_empty());
+        assert_eq!(toggles_at(&state, &u, "(\"app.models.User\")").len(), 1);
+    }
+
+    #[test]
+    fn req_ca_27_11_expression_head_must_be_bound_to_the_indexed_model() {
+        let state = WorkspaceState::new();
+        index_into(
+            &state,
+            "file:///app/models.py",
+            &format!("{TOGGLE_HDR}{USER}"),
+        );
+        let post = "class Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    author_id: Mapped[int] = mapped_column(ForeignKey(User.id))\n    author: Mapped[\"User\"] = relationship(User)\n    tags: Mapped[list[\"User\"]] = relationship(\"User\", order_by=User.name)\n";
+        let offered = |import: &str| {
+            let src = format!("{TOGGLE_HDR}{import}\n\n\n{post}");
+            let u = index_into(&state, "file:///app/post.py", &src);
+            [
+                toggles_at(&state, &u, "User.id)").len(),
+                toggles_at(&state, &u, "(User)").len(),
+            ]
+        };
+        // `User` there is a class outside the index, not the model.
+        assert_eq!(offered("from lib.auth import User"), [0, 0]);
+        assert_eq!(offered("from app.models import User"), [1, 1]);
+        // A module-qualified head resolves only through its import.
+        let dotted = post.replace("(User.id)", "(models.User.id)");
+        let src = format!("{TOGGLE_HDR}from app import models\n\n\n{dotted}");
+        let u = index_into(&state, "file:///app/post.py", &src);
+        assert_eq!(toggles_at(&state, &u, "User.id)").len(), 1);
+        let src = format!("{TOGGLE_HDR}from lib import models\n\n\n{dotted}");
+        let u = index_into(&state, "file:///app/post.py", &src);
+        assert!(toggles_at(&state, &u, "User.id)").is_empty());
+    }
+
+    #[test]
+    fn req_ca_27_12_bare_owner_attribute_is_refused_when_the_owner_name_is_shared() {
+        let post = "class Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    author_id: Mapped[int] = mapped_column()\n    author: Mapped[\"User\"] = relationship(\"User\", foreign_keys=[author_id])\n";
+        let src = format!("{TOGGLE_HDR}{post}");
+        let state = WorkspaceState::new();
+        let u = index_into(&state, "file:///app/a.py", &src);
+        assert_eq!(toggles_at(&state, &u, "[author_id]").len(), 1);
+        // A second `Post`: `"[Post.author_id]"` would raise "Multiple classes found".
+        index_into(
+            &state,
+            "file:///app/b.py",
+            &src.replace("\"posts\"", "\"posts_b\""),
+        );
+        let u = index_into(&state, "file:///app/a.py", &src);
+        assert!(toggles_at(&state, &u, "[author_id]").is_empty());
+    }
+
+    #[test]
+    fn req_ca_27_13_qualified_path_must_resolve_to_exactly_the_bound_model() {
+        let user = format!("{TOGGLE_HDR}{USER}");
+        let state = WorkspaceState::new();
+        index_into(&state, "file:///app/models/user.py", &user);
+        index_into(&state, "file:///x/models/user.py", &user);
+        let post = "class Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    author: Mapped[\"User\"] = relationship(User)\n";
+        // `models.user.User` ends both files' module paths.
+        let src = format!("{TOGGLE_HDR}from models.user import User\n\n\n{post}");
+        let u = index_into(&state, "file:///app/post.py", &src);
+        assert!(toggles_at(&state, &u, "(User)").is_empty());
+        let src = format!("{TOGGLE_HDR}from app.models.user import User\n\n\n{post}");
+        let u = index_into(&state, "file:///app/post.py", &src);
+        assert_eq!(
+            toggles_at(&state, &u, "(User)"),
+            one(
+                "Convert to `relationship(\"app.models.user.User\")`",
+                src.replace(
+                    "relationship(User)",
+                    "relationship(\"app.models.user.User\")"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn req_ca_26_06_imperative_column_renamed_in_the_class_body_uses_that_attribute() {
+        let old = "class Old(Base):\n    __table__ = Table(\"old\", Base.metadata, Column(\"code\", Integer, primary_key=True))\n    the_code = __table__.c.code\n\n\n";
+        let post = "class Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    a_id: Mapped[int] = mapped_column(ForeignKey(\"old.code\"))\n    b_id: Mapped[int] = mapped_column(ForeignKey(Old.the_code))\n    c_id: Mapped[int] = mapped_column(ForeignKey(Old.code))\n";
+        let src = format!("{TOGGLE_HDR}{old}{post}");
+        let (state, u) = index_src(&src);
+        assert_eq!(
+            toggles_at(&state, &u, "\"old.code\""),
+            one(
+                "Convert to `ForeignKey(Old.the_code)`",
+                src.replace("ForeignKey(\"old.code\")", "ForeignKey(Old.the_code)")
+            )
+        );
+        assert_eq!(
+            toggles_at(&state, &u, "Old.the_code)"),
+            one(
+                "Convert to `ForeignKey(\"old.code\")`",
+                src.replace("ForeignKey(Old.the_code)", "ForeignKey(\"old.code\")")
+            )
+        );
+        // `Old.code` is not an attribute of the mapped class.
+        assert!(toggles_at(&state, &u, "Old.code)").is_empty());
     }
 }

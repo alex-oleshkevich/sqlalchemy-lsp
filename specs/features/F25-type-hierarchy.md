@@ -200,5 +200,6 @@ Target: **100%** of `REQ-THI-NN` and §10 ([E17](../foundations/E17-testing.md#2
 
 ## 16. Changelog
 
+- **2026-12-03** — Test traceability re-checked against `src/features/type_hierarchy.rs` and `src/server.rs`; §11.4 cites no test names (rows map to §11.2), so no mapping change.
 - **2026-12-03** — Initial draft (REQ-THI-01..06). Bead `sqlalchemy-lsp-4mm`.
 - **2026-12-03** — Aligned with the implementation: prepare order incl. header base, item identity `{name, uri}`, base resolution (same file, then unique in workspace), actual `detail` strings, supertypes in written order, `null` when empty.

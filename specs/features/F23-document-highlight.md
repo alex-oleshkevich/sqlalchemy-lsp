@@ -169,4 +169,5 @@ Reuses [string-sites](F22-semantic-tokens.md#113-fixtures).
 
 ## 16. Changelog
 
+- **2026-12-03** — Test traceability re-checked against `src/features/document_highlight.rs`; §11.4 cites no test names (rows map to §11.2), so no mapping change.
 - **2026-12-03** — Initial draft (REQ-HLT-01..04). Bead `sqlalchemy-lsp-4mm`.
