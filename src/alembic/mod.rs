@@ -1,6 +1,6 @@
 pub mod extractor;
 
-use crate::model::types::Range;
+use crate::model::types::{ForeignKeyRef, Range};
 
 /// All facts extracted from one Alembic migration file.
 #[derive(Clone, Debug)]
@@ -62,6 +62,17 @@ pub struct OpCall {
     /// Literal `new_column_name=` of `alter_column`.
     #[allow(dead_code)] // read by spec-reserved consumers (F13/F20) not landed yet
     pub new_column_name: Option<ColumnRef>,
+    /// Column-name strings naming columns of `table_name`: `create_index` /
+    /// `create_unique_constraint` / `create_primary_key` column lists, `create_foreign_key`
+    /// `local_cols`; inside `create_table`: `ForeignKeyConstraint` local column lists and
+    /// `UniqueConstraint` / `PrimaryKeyConstraint` / `Index` column strings.
+    pub column_refs: Vec<OpColumn>,
+    /// `create_foreign_key` `remote_cols`: columns of `referent_table`.
+    pub remote_columns: Vec<OpColumn>,
+    /// FK references inside the op: `ForeignKey("t.c")` in a `Column(...)` of `create_table` /
+    /// `add_column` (incl. batch), and `ForeignKeyConstraint` refcolumns inside `create_table`.
+    /// Same shape as model FKs (`halves` set).
+    pub foreign_keys: Vec<ForeignKeyRef>,
 }
 
 /// A column declared inside an op call, with the range of its name string's content.

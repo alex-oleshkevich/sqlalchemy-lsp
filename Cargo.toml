@@ -13,6 +13,7 @@ authors = ["Alex Oleshkevich <techsupport@investerra.ch>"]
 
 [dependencies]
 tower-lsp-server = "0.23"
+tower-service = "0.3"
 tokio = { version = "1", features = ["full"] }
 dashmap = "6"
 tree-sitter = "0.25"

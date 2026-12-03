@@ -2,7 +2,7 @@
 
 > **Status:** Living (continuously maintained)
 >
-> **Last updated:** 2026-12-01
+> **Last updated:** 2026-12-03
 >
 > **Purpose:** The order we build in — milestones, foundation-first, each linked to the spec that defines it.
 
@@ -75,6 +75,21 @@ Eleven capabilities layered on the finished M0–M9 surface (beads `sqlalchemy-l
 - [ ] [E01-architecture](foundations/E01-architecture.md) — `workspace/diagnostic` pull with `previousResultIds` (`njq.10`).
 - [ ] [F20-model-migration-consistency](features/F20-model-migration-consistency.md) — opt-in `SQLA-I705`/`I706` ([ADR-011](decisions/ADR-011-default-off-migration-history-consistency.md)) (`njq.11`); depends on the `create_table` extraction above.
 
+## M11 — String intelligence
+
+SQLAlchemy and Alembic strings get the editor features identifiers already have (bead `sqlalchemy-lsp-4mm`). Shared contracts come first: migration extraction and the `query::file_sites` read model. The features that read them follow.
+
+- [ ] [E07](foundations/E07-data-model.md) — `OpCall.column_refs` / `remote_columns` / `foreign_keys` (REQ-DATA-09b); the `query::file_sites` reference-site read model (REQ-DATA-16).
+- [ ] [F22-semantic-tokens](features/F22-semantic-tokens.md) — opt-in tokens for resolved names inside strings.
+- [ ] [F23-document-highlight](features/F23-document-highlight.md) — same-target highlights from a string site.
+- [ ] [F24-selection-range](features/F24-selection-range.md) — expand-selection through string structure.
+- [ ] [F25-type-hierarchy](features/F25-type-hierarchy.md) — opt-in model/mixin/declarative-base hierarchy.
+- [ ] [F03-completions](features/F03-completions.md) — `ForeignKeyConstraint`, `op.create_foreign_key` / index / constraint column lists, `association_proxy`, `@validates`, `Mapped["…"]`, dotted relationship targets (REQ-CMP-18..24).
+- [ ] [F04-hover](features/F04-hover.md) — `inherited from` and mixin `used by N models` rows (REQ-HOV-14/15).
+- [ ] [F10-inlay-hints](features/F10-inlay-hints.md) — FK hints on constraints, Core tables, mixins, migrations; `create_foreign_key` columns; `association_proxy` (REQ-HINT-08..10).
+- [ ] [F11-code-actions](features/F11-code-actions.md) — `Convert to attribute form` / `Convert to string form` (REQ-CA-25..27).
+- [ ] [F15-editor-integration](features/F15-editor-integration.md) — `initializationOptions` `semanticTokens` / `typeHierarchy` per editor (REQ-EDIT-08).
+
 ## Future / out of current scope
 
 Parked deliberately, not forgotten:
@@ -87,6 +102,7 @@ Parked deliberately, not forgotten:
 
 ## Changelog
 
+- **2026-12-03** — Added M11 (F22–F25 plus amendments to F03, F04, F10, F11, F15, E07). Bead `sqlalchemy-lsp-4mm`.
 - **2026-12-01** — Added M10 (F17–F21 plus amendments to F03–F07, F10–F13, F15, E01, E07, E30). Code Lens and Document Links moved out of the parked list into [F18](features/F18-code-lens.md) and [F19](features/F19-document-links.md).
 - **2026-06-18** — Moved [F08-symbols](features/F08-symbols.md) from M2 (navigation/hover/symbols) to M6 (Alembic): it is now an Alembic-revision navigation feature (find a migration by id or message), not a model-symbol feature.
 - **2026-06-17** — Initial roadmap (M0–M9 + future scope).

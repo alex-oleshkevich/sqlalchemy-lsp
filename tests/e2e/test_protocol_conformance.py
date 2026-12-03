@@ -7,12 +7,22 @@ specs/foundations/E29-e2e-testing.md §5 for the full requirement text.
 
 import asyncio
 import pathlib
+import shutil
 
 import pytest
+import pytest_lsp
 from lsprotocol import types
-from pytest_lsp import LanguageClient
+from pytest_lsp import ClientServerConfig, LanguageClient
 
-from conftest import read_fixture, wait_for_uri_diagnostics, wait_until, workspace_uri
+from conftest import (
+    _FIXTURES_DIR,
+    _SERVER_BIN,
+    _capabilities,
+    read_fixture,
+    wait_for_uri_diagnostics,
+    wait_until,
+    workspace_uri,
+)
 
 
 def _pub_future(client: LanguageClient):
@@ -304,3 +314,53 @@ async def test_initialize_result_capabilities(client: LanguageClient):
         "sqlalchemy.showMigrationGraph",
     }
     assert caps.workspace.workspace_folders.supported is True
+    assert caps.document_highlight_provider
+    assert caps.selection_range_provider
+    # Opt-in only: VS Code asks a single provider for these, so a default-on
+    # companion server would replace the Python LSP's answer.
+    assert caps.semantic_tokens_provider is None
+    assert caps.type_hierarchy_provider is None
+
+
+@pytest_lsp.fixture(
+    config=ClientServerConfig(server_command=[str(_SERVER_BIN), "lsp"]),
+)
+async def opt_in_client(lsp_client: LanguageClient, tmp_path: pathlib.Path):
+    """A session initialized with every opt-in feature enabled through
+    ``initializationOptions``; the InitializeResult is kept on
+    ``client.init_result``."""
+    workspace = tmp_path / "workspace"
+    shutil.copytree(_FIXTURES_DIR / "clean_blog", workspace)
+    root_uri = workspace.as_uri()
+    lsp_client.init_result = await lsp_client.initialize_session(
+        types.InitializeParams(
+            capabilities=_capabilities(),
+            root_uri=root_uri,
+            workspace_folders=[types.WorkspaceFolder(uri=root_uri, name="workspace")],
+            initialization_options={"semanticTokens": True, "typeHierarchy": True},
+        )
+    )
+
+    yield
+
+    await lsp_client.shutdown_session()
+
+
+async def test_initialize_advertises_opt_in_features(opt_in_client: LanguageClient):
+    """``initializationOptions`` ``semanticTokens`` / ``typeHierarchy`` turn on
+    the semantic-token and type-hierarchy providers."""
+    caps = opt_in_client.init_result.capabilities
+
+    tokens = caps.semantic_tokens_provider
+    assert tokens is not None
+    assert tokens.full is True
+    assert list(tokens.legend.token_types) == [
+        "class",
+        "type",
+        "property",
+        "variable",
+        "enumMember",
+    ]
+    assert caps.type_hierarchy_provider is True
+    assert caps.document_highlight_provider
+    assert caps.selection_range_provider

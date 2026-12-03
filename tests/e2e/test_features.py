@@ -928,6 +928,44 @@ async def test_op_completion_after_dot_returns_items(
     )
 
 
+# ── Completion — dotted relationship target (REQ-CMP-24) ──────────────────────
+
+
+async def test_dotted_relationship_target_completes_module_path(
+    client: LanguageClient, tmp_path: pathlib.Path
+):
+    """`relationship("models.` offers module segments relative to the workspace root."""
+    await _open_all_models(client, tmp_path)
+
+    async def complete(name: str, target: str) -> list[str]:
+        text = (
+            "from sqlalchemy.orm import relationship\n"
+            "\n"
+            "class Extra:\n"
+            f'    author = relationship("{target}'
+        )
+        uri = workspace_uri(tmp_path, name)
+        await _open_and_wait(client, uri, text)
+        result = await client.text_document_completion_async(
+            types.CompletionParams(
+                text_document=types.TextDocumentIdentifier(uri=uri),
+                position=types.Position(
+                    line=text.count("\n"), character=len(text.split("\n")[-1])
+                ),
+            )
+        )
+        if result is None:
+            return []
+        items = result if isinstance(result, list) else result.items
+        return [item.label for item in items]
+
+    labels = await complete("extra1.py", "models.")
+    assert {"user", "post", "comment", "tag"} <= set(labels), labels
+    assert "User" in await complete("extra2.py", "models.user.")
+    # Absolute-path segments (the temp directory) are not module paths.
+    assert await complete("extra3.py", "workspace.") == []
+
+
 # ── noqa suppression (LSP path) ──────────────────────────────────────────────
 
 

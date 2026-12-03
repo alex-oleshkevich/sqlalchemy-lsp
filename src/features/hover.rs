@@ -95,7 +95,124 @@ fn ordered_relationships(model: &Model) -> Vec<&Relationship> {
     inherited
 }
 
-fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String {
+/// True when `inner` lies within `outer`.
+fn range_within(inner: crate::model::types::Range, outer: crate::model::types::Range) -> bool {
+    (inner.start_line, inner.start_col) >= (outer.start_line, outer.start_col)
+        && (inner.end_line, inner.end_col) <= (outer.end_line, outer.end_col)
+}
+
+/// The class an attribute card describes: a mapped model, or a mixin / abstract base with the
+/// number of models inheriting the attribute from it.
+#[derive(Clone, Copy)]
+enum Owner {
+    Model,
+    Mixin { users: usize },
+}
+
+/// The class in `file` whose body declares attribute `attr` at `name_range`: a model declaring
+/// it as its own column / relationship, else a mixin / abstract base.
+fn declaring_class(
+    file: &Uri,
+    attr: &str,
+    name_range: crate::model::types::Range,
+    state: &WorkspaceState,
+) -> Option<String> {
+    let model = state.file_models.get(file).and_then(|ms| {
+        ms.iter()
+            .find(|m| {
+                range_within(name_range, m.full_range)
+                    && (m.columns.contains_key(attr) || m.relationships.contains_key(attr))
+            })
+            .map(|m| m.name.clone())
+    });
+    model.or_else(|| {
+        state.file_mixins.get(file).and_then(|ms| {
+            ms.iter()
+                .find(|m| {
+                    range_within(name_range, m.full_range)
+                        && (m.attributes.columns.contains_key(attr)
+                            || m.attributes.relationships.contains_key(attr))
+                })
+                .map(|m| m.name.clone())
+        })
+    })
+}
+
+/// `| inherited from |` row for attribute `attr` of `model` (indexed in `uri`) when the model
+/// does not declare it itself: it carries an `origin` file, is only in `model.inherited`
+/// (`own` false), or was merged from a same-file base (its name lies outside the class body).
+/// The row names the declaring class; when that class cannot be found there is no row.
+fn inherited_row(
+    uri: &Uri,
+    model: &Model,
+    attr: &str,
+    name_range: crate::model::types::Range,
+    origin: Option<&Uri>,
+    own: bool,
+    state: &WorkspaceState,
+) -> Option<String> {
+    if origin.is_none() && own && range_within(name_range, model.full_range) {
+        return None;
+    }
+    let file = origin.unwrap_or(uri);
+    let class = declaring_class(file, attr, name_range, state)?;
+    if file == uri && class == model.name {
+        return None;
+    }
+    Some(format!(
+        "| inherited from | `{class}` · {}:{} |\n",
+        file_label(file),
+        name_range.start_line + 1
+    ))
+}
+
+/// Models inheriting `attr` as declared at `name_range` in `file` (directly or through
+/// subclasses, in any file). The model promoted from the declaring class itself
+/// (`class_range`) is not a user.
+fn mixin_users(
+    file: &Uri,
+    class_range: crate::model::types::Range,
+    attr: &str,
+    name_range: crate::model::types::Range,
+    column: bool,
+    state: &WorkspaceState,
+) -> usize {
+    state
+        .file_models
+        .iter()
+        .map(|e| {
+            let model_uri = e.key();
+            e.value()
+                .iter()
+                .filter(|m| !(model_uri == file && m.full_range == class_range))
+                .filter(|m| {
+                    let found = if column {
+                        m.column(attr).map(|c| (c.name_range, c.origin.as_ref()))
+                    } else {
+                        m.relationship(attr)
+                            .map(|r| (r.name_range, r.origin.as_ref()))
+                    };
+                    found.is_some_and(|(r, origin)| {
+                        r == name_range && origin.unwrap_or(model_uri) == file
+                    })
+                })
+                .count()
+        })
+        .sum()
+}
+
+fn used_by_models_row(users: usize) -> String {
+    let noun = if users == 1 { "model" } else { "models" };
+    format!("| used by | {users} {noun} |\n")
+}
+
+fn column_card(
+    uri: &Uri,
+    model: &Model,
+    owner: Owner,
+    col_name: &str,
+    state: &WorkspaceState,
+) -> String {
     let col = match model.column(col_name) {
         Some(c) => c,
         None => return String::new(),
@@ -113,7 +230,20 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
     md.push_str(pk_flag);
     md.push_str("\n\n---\n");
     md.push_str("| | |\n|---|---|\n");
-    md.push_str(&format!("| table | `{}` |\n", table));
+    if let Some(row) = inherited_row(
+        uri,
+        model,
+        col_name,
+        col.name_range,
+        col.origin.as_ref(),
+        model.columns.contains_key(col_name),
+        state,
+    ) {
+        md.push_str(&row);
+    }
+    if let Owner::Model = owner {
+        md.push_str(&format!("| table | `{}` |\n", table));
+    }
 
     // DB-column alias (`Column.key` is the database name when it differs from the attribute)
     if let Some(alias) = &col.key {
@@ -190,7 +320,7 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
         md.push_str(&format!("| foreign | {} |\n", target_line));
 
         // Relationships that ride on this FK
-        if let Some((_, tm, _)) = &resolved {
+        if let (Owner::Model, Some((_, tm, _))) = (owner, &resolved) {
             let backing: Vec<String> = ordered_relationships(model)
                 .into_iter()
                 .filter(|rel| rel.target_model == tm.name)
@@ -206,6 +336,12 @@ fn column_card(model: &Model, col_name: &str, state: &WorkspaceState) -> String 
                 md.push_str(&format!("| backs | {} |\n", backing.join(", ")));
             }
         }
+    }
+
+    // A mixin's column is used by the models inheriting it; FKs name tables, not mixins.
+    if let Owner::Mixin { users } = owner {
+        md.push_str(&used_by_models_row(users));
+        return md;
     }
 
     // Used-by: FKs from models (including this one) pointing at this column, plus the
@@ -321,7 +457,10 @@ fn fk_hover(fk: &ForeignKeyRef, pos: Position, state: &WorkspaceState) -> Hover 
         if pos_in(pos, column) {
             let md = target
                 .as_ref()
-                .and_then(|(_, m, c)| c.as_ref().map(|c| column_card(m, &c.name, state)))
+                .and_then(|(u, m, c)| {
+                    c.as_ref()
+                        .map(|c| column_card(u, m, Owner::Model, &c.name, state))
+                })
                 .filter(|md| !md.is_empty())
                 .unwrap_or_else(|| fk_string_card(fk, state));
             return hover_response(md, column);
@@ -340,7 +479,13 @@ fn cardinality(rel: &Relationship) -> String {
     }
 }
 
-fn relationship_card(model: &Model, rel_name: &str, state: &WorkspaceState) -> String {
+fn relationship_card(
+    uri: &Uri,
+    model: &Model,
+    owner: Owner,
+    rel_name: &str,
+    state: &WorkspaceState,
+) -> String {
     let rel = match model.relationship(rel_name) {
         Some(r) => r,
         None => return String::new(),
@@ -348,6 +493,17 @@ fn relationship_card(model: &Model, rel_name: &str, state: &WorkspaceState) -> S
 
     let mut md = format!("**{}.{}** *(relationship)*\n\n---\n", model.name, rel_name);
     md.push_str("| | |\n|---|---|\n");
+    if let Some(row) = inherited_row(
+        uri,
+        model,
+        rel_name,
+        rel.name_range,
+        rel.origin.as_ref(),
+        model.relationships.contains_key(rel_name),
+        state,
+    ) {
+        md.push_str(&row);
+    }
 
     // Target + cardinality
     let cardinality = cardinality(rel);
@@ -375,6 +531,9 @@ fn relationship_card(model: &Model, rel_name: &str, state: &WorkspaceState) -> S
     }
     if rel.viewonly == Some(true) {
         md.push_str("| viewonly | true |\n");
+    }
+    if let Owner::Mixin { users } = owner {
+        md.push_str(&used_by_models_row(users));
     }
 
     md
@@ -912,9 +1071,9 @@ fn migration_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<H
             creates,
         } => {
             let table = table?;
-            with_table_model(state, &table, |_, m| {
+            with_table_model(state, &table, |mu, m| {
                 match m.column(&name).or_else(|| m.column_by_db_name(&name)) {
-                    Some(col) => column_card(m, &col.name, state),
+                    Some(col) => column_card(mu, m, Owner::Model, &col.name, state),
                     None => format!(
                         "No column `{name}` on model `{}` (it may be new, dropped, or renamed).",
                         m.name
@@ -966,11 +1125,11 @@ fn string_kwarg_hover(rel: &Relationship, pos: Position, state: &WorkspaceState)
             }
             if let (Some(attr), Some(attr_range)) = (&m.attr, m.attr_range) {
                 if pos_in(pos, attr_range) {
-                    let md = with_model(state, &m.model, |_, model| {
+                    let md = with_model(state, &m.model, |mu, model| {
                         if model.column(attr).is_some() {
-                            column_card(model, attr, state)
+                            column_card(mu, model, Owner::Model, attr, state)
                         } else if model.relationship(attr).is_some() {
-                            relationship_card(model, attr, state)
+                            relationship_card(mu, model, Owner::Model, attr, state)
                         } else {
                             format!("No column `{attr}` on model `{}`.", model.name)
                         }
@@ -983,6 +1142,62 @@ fn string_kwarg_hover(rel: &Relationship, pos: Position, state: &WorkspaceState)
         }
     }
     None
+}
+
+// ── Mixin / abstract-base attributes ──────────────────────────────────────────
+
+/// Card for a column / relationship name declared in a mixin or abstract base of `uri`
+/// (`file_mixins`): the attribute card without a table, and how many models inherit it.
+fn mixin_attribute_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<Hover> {
+    // Clone the hit out of the guard: the card walks `file_models` / `file_mixins` again.
+    let (mixin, attr, column, range) = {
+        let mixins = state.file_mixins.get(uri)?;
+        mixins.iter().find_map(|m| {
+            // Own attributes only: `attributes` also holds those of same-file ancestors.
+            let on =
+                |r: crate::model::types::Range| range_within(r, m.full_range) && pos_in(pos, r);
+            let hit = m
+                .attributes
+                .columns
+                .values()
+                .find(|c| on(c.name_range))
+                .map(|c| (c.name.clone(), true, c.name_range))
+                .or_else(|| {
+                    m.attributes
+                        .relationships
+                        .values()
+                        .find(|r| on(r.name_range))
+                        .map(|r| (r.name.clone(), false, r.name_range))
+                });
+            hit.map(|(attr, column, range)| (m.clone(), attr, column, range))
+        })?
+    };
+    let users = mixin_users(uri, mixin.full_range, &attr, range, column, state);
+    let owner = Model {
+        name: mixin.name,
+        table_name: None,
+        bases: mixin.bases,
+        columns: mixin.attributes.columns,
+        relationships: mixin.attributes.relationships,
+        inherited: Default::default(),
+        table_args: Vec::new(),
+        duplicate_columns: Vec::new(),
+        docstring: None,
+        name_range: mixin.name_range,
+        full_range: mixin.full_range,
+        schema: None,
+        declarative_root: None,
+        has_repr: mixin.has_repr,
+        methods: Vec::new(),
+        association_proxies: Vec::new(),
+    };
+    let owner_kind = Owner::Mixin { users };
+    let md = if column {
+        column_card(uri, &owner, owner_kind, &attr, state)
+    } else {
+        relationship_card(uri, &owner, owner_kind, &attr, state)
+    };
+    Some(hover_response(md, range))
 }
 
 /// Return a hover card for the construct at `pos`, or `None` (REQ-HOV-09).
@@ -1036,10 +1251,11 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
                 }
             }
 
-            // 3. Test column name ranges
+            // 3. Test column name ranges. An attribute merged in from a same-file base is left
+            //    to the class declaring it (a model below, or the mixin dispatch).
             for (col_name, col) in &model.columns {
-                if pos_in(pos, col.name_range) {
-                    let md = column_card(model, col_name, state);
+                if pos_in(pos, col.name_range) && range_within(col.name_range, model.full_range) {
+                    let md = column_card(uri, model, Owner::Model, col_name, state);
                     if md.is_empty() {
                         continue;
                     }
@@ -1049,8 +1265,8 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
 
             // 4. Test relationship name ranges
             for (rel_name, rel) in &model.relationships {
-                if pos_in(pos, rel.name_range) {
-                    let md = relationship_card(model, rel_name, state);
+                if pos_in(pos, rel.name_range) && range_within(rel.name_range, model.full_range) {
+                    let md = relationship_card(uri, model, Owner::Model, rel_name, state);
                     if md.is_empty() {
                         continue;
                     }
@@ -1063,6 +1279,11 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
                 return Some(hover_response(model_card(model, state), model.name_range));
             }
         }
+    }
+
+    // ── Mixin / abstract-base attribute names: their own card ────────────────
+    if let Some(hover) = mixin_attribute_hover(uri, pos, state) {
+        return Some(hover);
     }
 
     // ── Fallback: identifier at cursor → model / attribute card ──────────────
@@ -1090,11 +1311,11 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
             .unwrap_or(0);
         let owner = &owner_prefix[owner_start..];
         if !owner.is_empty() {
-            let card = with_model(state, owner, |_, owner_model| {
+            let card = with_model(state, owner, |mu, owner_model| {
                 if owner_model.column(&ident).is_some() {
-                    column_card(owner_model, &ident, state)
+                    column_card(mu, owner_model, Owner::Model, &ident, state)
                 } else {
-                    relationship_card(owner_model, &ident, state)
+                    relationship_card(mu, owner_model, Owner::Model, &ident, state)
                 }
             });
             if let Some(md) = card {
@@ -1923,7 +2144,8 @@ mod tests {
             range: rng(0, 15, 0, 22),
             halves: None,
         });
-        let md = column_card(&post, "author_id", &state);
+        let u = uri("file:///post.py");
+        let md = column_card(&u, &post, Owner::Model, "author_id", &state);
         assert!(!md.contains("not in workspace"), "{md}");
         assert!(md.contains("User.id"), "{md}");
     }
@@ -1985,7 +2207,7 @@ mod tests {
         node.relationships.insert("children".into(), rel);
         let state = WorkspaceState::new();
         state.update_file(&uri("file:///node.py"), vec![node.clone()]);
-        let md = column_card(&node, "id", &state);
+        let md = column_card(&uri("file:///node.py"), &node, Owner::Model, "id", &state);
         assert!(md.contains("`nodes.parent_id` → `nodes.id`"), "{md}");
         assert!(md.contains("`nodes.alt_id` → `nodes.id`"), "{md}");
         assert_eq!(md.matches("rel `Node.children`").count(), 1, "{md}");
@@ -2004,11 +2226,12 @@ mod tests {
         let mut rel = mk_rel("profile", "Profile", 8);
         rel.uselist = Some(false);
         model.relationships.insert("profile".into(), rel);
-        let md = column_card(&model, "email", &state);
+        let u = uri("file:///m.py");
+        let md = column_card(&u, &model, Owner::Model, "email", &state);
         assert!(md.contains("`email_addr` ← aliased"), "{md}");
         assert!(md.contains("| comment | login address |"), "{md}");
         assert!(md.contains("| server_default | `''` |"), "{md}");
-        let md = relationship_card(&model, "profile", &state);
+        let md = relationship_card(&u, &model, Owner::Model, "profile", &state);
         assert!(md.contains("| uselist | `false` |"), "{md}");
     }
 
@@ -2456,5 +2679,180 @@ class Post(Base):
         let missing = provide_hover(&u, at(FK_SRC, "\"users.nope\"", 8), &state).unwrap();
         assert_eq!(hovered(FK_SRC, &missing), "nope");
         assert!(md_of(&missing).contains("not found"), "{}", md_of(&missing));
+    }
+
+    const INH_BASE: &str = r#"from datetime import datetime
+
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class WithTimestamps:
+    created_at: Mapped[datetime] = mapped_column()
+
+
+class Model(WithTimestamps, Base):
+    __abstract__ = True
+    id: Mapped[int] = mapped_column(primary_key=True)
+"#;
+
+    const INH_MODELS: &str = r#"from sqlalchemy import ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.base import Model
+
+
+class Admin(Model):
+    __tablename__ = "admins"
+    name: Mapped[str] = mapped_column()
+
+
+class Note(Model):
+    __tablename__ = "notes"
+    admin_id: Mapped[int] = mapped_column(ForeignKey("admins.id"))
+"#;
+
+    /// 1-based line of the first `needle` in `src`.
+    fn line_of(src: &str, needle: &str) -> u32 {
+        at(src, needle, 0).line + 1
+    }
+
+    #[test]
+    fn inherited_column_card_names_the_declaring_base() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/base.py", INH_BASE);
+        let models = index_py(&state, "file:///app/models.py", INH_MODELS);
+        state.link_inheritance();
+
+        // FK column half `admins.id` → Admin's inherited `id`.
+        let h = provide_hover(&models, at(INH_MODELS, "admins.id", 8), &state).unwrap();
+        let md = md_of(&h);
+        assert!(md.starts_with("**Admin.id**"), "{md}");
+        let row = format!(
+            "| inherited from | `Model` · app/base.py:{} |",
+            line_of(INH_BASE, "id:")
+        );
+        assert!(md.contains(&row), "{md}");
+
+        // `Admin.created_at` from another file: declared by the mixin, not by `Model`.
+        let svc_src = "q = Admin.created_at\n";
+        let svc = uri("file:///app/svc.py");
+        state.file_sources.insert(svc.clone(), svc_src.to_string());
+        let md = hover_md(provide_hover(&svc, at(svc_src, "created_at", 2), &state).unwrap());
+        let row = format!(
+            "| inherited from | `WithTimestamps` · app/base.py:{} |",
+            line_of(INH_BASE, "created_at:")
+        );
+        assert!(md.contains(&row), "{md}");
+
+        // A column the model declares itself has no such row.
+        let md = hover_md(provide_hover(&models, at(INH_MODELS, "name:", 1), &state).unwrap());
+        assert!(md.starts_with("**Admin.name**"), "{md}");
+        assert!(!md.contains("inherited from"), "{md}");
+    }
+
+    #[test]
+    fn same_file_mixin_column_is_inherited_and_counts_its_users() {
+        let src = r#"from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Audit:
+    audited: Mapped[bool] = mapped_column()
+
+
+class User(Audit, Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+"#;
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///app/m.py", src);
+        state.link_inheritance();
+
+        let svc_src = "q = User.audited\n";
+        let svc = uri("file:///app/svc.py");
+        state.file_sources.insert(svc.clone(), svc_src.to_string());
+        let md = hover_md(provide_hover(&svc, at(svc_src, "audited", 1), &state).unwrap());
+        assert!(md.starts_with("**User.audited**"), "{md}");
+        let row = format!(
+            "| inherited from | `Audit` · app/m.py:{} |",
+            line_of(src, "audited:")
+        );
+        assert!(md.contains(&row), "{md}");
+
+        // On the declaration itself: the mixin's card, not the model's merged copy.
+        let h = provide_hover(&u, at(src, "audited:", 1), &state).unwrap();
+        assert_eq!(hovered(src, &h), "audited");
+        let md = md_of(&h);
+        assert!(md.starts_with("**Audit.audited**"), "{md}");
+        assert!(!md.contains("| table |"), "{md}");
+        assert!(md.contains("| used by | 1 model |"), "{md}");
+        assert!(!md.contains("inherited from"), "{md}");
+    }
+
+    #[test]
+    fn mixin_column_card_counts_inheriting_models() {
+        let state = WorkspaceState::new();
+        let base = index_py(&state, "file:///app/base.py", INH_BASE);
+        index_py(&state, "file:///app/models.py", INH_MODELS);
+        state.link_inheritance();
+
+        let h = provide_hover(&base, at(INH_BASE, "id:", 1), &state).unwrap();
+        assert_eq!(hovered(INH_BASE, &h), "id");
+        let md = md_of(&h);
+        assert!(md.starts_with("**Model.id** *(column, pk)*"), "{md}");
+        assert!(!md.contains("| table |"), "{md}");
+        assert!(md.contains("| used by | 2 models |"), "{md}");
+        assert!(!md.contains("inherited from"), "{md}");
+        assert!(!md.contains("FK  `"), "{md}");
+
+        // The mixin's own column, inherited through `Model`.
+        let h = provide_hover(&base, at(INH_BASE, "created_at:", 1), &state).unwrap();
+        let md = md_of(&h);
+        assert!(md.starts_with("**WithTimestamps.created_at**"), "{md}");
+        assert!(md.contains("| used by | 2 models |"), "{md}");
+
+        // With a single inheriting model the noun is singular.
+        let state = WorkspaceState::new();
+        let base = index_py(&state, "file:///app/base.py", INH_BASE);
+        let one =
+            "from app.base import Model\n\n\nclass Admin(Model):\n    __tablename__ = \"admins\"\n";
+        index_py(&state, "file:///app/models.py", one);
+        state.link_inheritance();
+        let h = provide_hover(&base, at(INH_BASE, "id:", 1), &state).unwrap();
+        assert!(md_of(&h).contains("| used by | 1 model |"), "{}", md_of(&h));
+    }
+
+    #[test]
+    fn mixin_card_has_no_table_row_and_inherited_from_comes_first() {
+        let state = WorkspaceState::new();
+        let base = index_py(&state, "file:///app/base.py", INH_BASE);
+        let models = index_py(&state, "file:///app/models.py", INH_MODELS);
+        state.link_inheritance();
+
+        // A mixin's card has no table row; the `used by` row stays.
+        let h = provide_hover(&base, at(INH_BASE, "id:", 1), &state).unwrap();
+        let md = md_of(&h);
+        assert!(!md.contains("| table |"), "{md}");
+        assert!(md.contains("| used by | 2 models |"), "{md}");
+
+        // A model's inherited column: `inherited from` is the first row, before `table`.
+        let h = provide_hover(&models, at(INH_MODELS, "admins.id", 8), &state).unwrap();
+        let md = md_of(&h);
+        let first = md
+            .lines()
+            .find(|l| l.starts_with("| ") && !l.starts_with("| |"))
+            .unwrap_or("");
+        assert!(
+            first.starts_with("| inherited from | `Model` · app/base.py:"),
+            "{md}"
+        );
+        assert!(md.contains("| table | `admins` |"), "{md}");
     }
 }

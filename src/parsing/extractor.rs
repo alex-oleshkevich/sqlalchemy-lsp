@@ -2581,7 +2581,7 @@ fn parse_foreign_key(fk_call: &Node, source: &[u8]) -> Option<ForeignKeyRef> {
 }
 
 /// A `"table.col"` string or `Model.col` attribute node as a reference.
-fn fk_ref(node: Node, source: &[u8]) -> Option<ForeignKeyRef> {
+pub(crate) fn fk_ref(node: Node, source: &[u8]) -> Option<ForeignKeyRef> {
     let raw_text = match node.kind() {
         "string" => plain_string(&node, source)?,
         "attribute" => node_text(node, source).to_string(),

@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.4   ·   **Last updated:** 2026-12-01
+> **Version:** 0.5   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** The quick fixes the server offers to repair a SQLAlchemy finding — generate a `__tablename__`, fix a `back_populates`, add a missing foreign-key column, modernize a `backref` — each tagged Safe or Unsafe, resolved lazily, and byte-identical to what `check --fix` applies.
 >
@@ -24,6 +24,7 @@ This spec covers:
 - The **Safe / Unsafe classification** — every action wears a `FixKind` (defined in [E16](../foundations/E16-conventions.md)) that decides whether `check --fix` applies it on its own or only under `--unsafe`.
 - **Lazy resolution** — `textDocument/codeAction` returns lightweight metadata; the `WorkspaceEdit` is computed on `codeAction/resolve`.
 - The **parity contract** — every edit is byte-identical to the edit `check --fix` ([F14](F14-cli-linter.md)) produces, pinned by [E17 REQ-TST-05](../foundations/E17-testing.md#6-conventions), held per FixKind.
+- The **string ↔ attribute conversions** — `Convert to attribute form` / `Convert to string form` refactors for foreign keys, relationship targets, and relationship string kwargs ([§5.7](#57-string--attribute-form-conversions)).
 
 ## 2. Non-Goals / Out of Scope
 
@@ -106,12 +107,13 @@ This is the authoritative list of every quick fix, the diagnostic it resolves, a
 | REQ-CA-17 | Scaffold a `naming_convention` | `SQLA-H107` | F02 | **Unsafe** | Inserts a `metadata = MetaData(naming_convention=…)` block on the resolved base |
 | REQ-CA-18 | Add `foreign_keys=…` | `SQLA-W304`, `SQLA-W305` | F02 | **Unsafe** | Scaffolds `foreign_keys=[…]` on the relationship with the candidate columns |
 | REQ-CA-19 | Rename the import alias to `sa` | `SQLA-I505` | F02 | **Safe** | Renames `import sqlalchemy as <x>` to `as sa` and every use of `<x>` in the file |
+| REQ-CA-25..27 | Convert to `ForeignKey(User.id)` / `ForeignKey("users.id")`, `relationship(User)` / `relationship("User")`, `Convert <kwarg> to an expression` / `to a string` | *(none — refactor)* | — | **Safe** | Rewrites one FK reference, relationship target, or string kwarg value between its string and expression forms ([§5.7](#57-string--attribute-form-conversions)) |
 
 The "FixKind" column is the contract `check --fix` reads (REQ-CA-1A). The table below restates it as the Safe / Unsafe split, with the *why* for each call:
 
 | FixKind | Fixes | Why |
 |---|---|---|
-| **Safe** | REQ-CA-04 fix `back_populates`, REQ-CA-06 proactive `back_populates`, REQ-CA-07 add `Optional[…]`, REQ-CA-13 wrap mutable default, REQ-CA-14 add `Mapped[…]`, REQ-CA-15 drop contradicting `nullable`, REQ-CA-19 rename import alias | Each is an unambiguous correction with a single right answer that leaves the DB schema and runtime behavior unchanged — wrapping a mutable default in its callable, adding the `Optional`/`Mapped` the annotation already implies, or fixing a `back_populates` to its one correct counterpart. |
+| **Safe** | REQ-CA-04 fix `back_populates`, REQ-CA-06 proactive `back_populates`, REQ-CA-07 add `Optional[…]`, REQ-CA-13 wrap mutable default, REQ-CA-14 add `Mapped[…]`, REQ-CA-15 drop contradicting `nullable`, REQ-CA-19 rename import alias, REQ-CA-25..27 string ↔ attribute conversions | Each is an unambiguous correction with a single right answer that leaves the DB schema and runtime behavior unchanged — wrapping a mutable default in its callable, adding the `Optional`/`Mapped` the annotation already implies, or fixing a `back_populates` to its one correct counterpart. A conversion names the same target in either form and is offered only when both forms resolve the same way at runtime (REQ-CA-27). |
 | **Unsafe** | REQ-CA-03 generate `__tablename__`, REQ-CA-05 add FK column, REQ-CA-08 add `unique=True`, REQ-CA-09 rewrite cascade, REQ-CA-10 backref→`back_populates`, REQ-CA-11 `declarative_base()`→`DeclarativeBase`, REQ-CA-12 add `timezone=True`, REQ-CA-16 name constraint, REQ-CA-17 scaffold `naming_convention`, REQ-CA-18 add `foreign_keys=` | Each changes the DB schema or runtime behavior, or rests on a guess: the table name and the FK column are consequential names; `unique=True`, `timezone=True`, the FK column, and a named constraint move the migration; rewriting the cascade changes delete behavior; the backref rewrite and the `declarative_base()` rewrite restructure code; `foreign_keys=` is a disambiguation guess. |
 
 > **Note:** Many diagnostics deliberately have no fix because the right repair is a judgment call — `SQLA-W104` missing-primary-key (which column?), `SQLA-H206` unbounded-string (what length?), `SQLA-W408` unknown-cascade (which token did you mean?). Those rules guide with their message; this feature stays out of the user's way.
@@ -161,7 +163,7 @@ When `SQLA-H406` flags a `relationship` whose two models share no foreign key, t
 
 **REQ-CA-06 — Proactively suggest a `back_populates` (refactor, no diagnostic).**
 
-This action is offered with no diagnostic attached. When the cursor sits inside a `relationship(...)` that has no `back_populates`, and the target model exposes a counterpart relationship pointing back at this model, the handler offers to wire the pair. The counterpart must be unpaired or already point back at this relationship (a `User.posts` that pairs with `Post.author` is never offered to `Post.editor`); ties break by attribute name. The edit is built from the parse tree after the call's last argument: an empty call gets `back_populates="…"` with no leading comma; an existing trailing comma is not doubled; when the arguments are one per line, the new argument goes on its own line with the same indentation (and a trailing comma is kept if one was there); a comment trailing the last argument stays on its line. Because nothing is *wrong* — a one-sided relationship is valid — this is a `Refactor`, not a `QuickFix`, and it is the only action this feature offers off a cursor rather than a finding. When the counterpart can't be resolved, the action is not offered (P4).
+This action is offered with no diagnostic attached. When the cursor sits inside a `relationship(...)` that has no `back_populates`, and the target model exposes a counterpart relationship pointing back at this model, the handler offers to wire the pair. The counterpart must be unpaired or already point back at this relationship (a `User.posts` that pairs with `Post.author` is never offered to `Post.editor`); ties break by attribute name. The edit is built from the parse tree after the call's last argument: an empty call gets `back_populates="…"` with no leading comma; an existing trailing comma is not doubled; when the arguments are one per line, the new argument goes on its own line with the same indentation (and a trailing comma is kept if one was there); a comment trailing the last argument stays on its line. Because nothing is *wrong* — a one-sided relationship is valid — this is a `Refactor`, not a `QuickFix`. It and the form conversions of [§5.7](#57-string--attribute-form-conversions) are the only actions this feature offers off a cursor rather than a finding. When the counterpart can't be resolved, the action is not offered (P4).
 
 ### 5.4 The new-lint fixes
 
@@ -230,6 +232,36 @@ All collected Safe fixes' text edits are ordered by start offset, then by [catal
   "edit": { "changes": { "file:///clean-blog/models/user.py": [ { "range": { "...": "..." }, "newText": "Optional[str]" } ] } }
 }
 ```
+
+### 5.7 String ↔ attribute form conversions
+
+SQLAlchemy accepts most cross-references in two forms: a string evaluated late (`ForeignKey("users.id")`, `relationship("User")`, `order_by="Post.created_at"`) and a Python expression (`ForeignKey(User.id)`, `relationship(User)`, `order_by=Post.created_at`). These refactors switch one reference between the two forms.
+
+**REQ-CA-25 — Conversions are cursor refactors with descriptive titles, never offered in migrations.**
+
+When the request range touches a convertible reference (REQ-CA-26), the handler offers one `refactor`-kind action with no diagnostic per reference. Titles (`Q` is the quote character of REQ-CA-26): `` Convert to `ForeignKey(User.id)` `` / `` Convert to `ForeignKey(Qusers.idQ)` `` for an FK; `` Convert to `User.id` `` / `` Convert to `Qusers.idQ` `` for a `ForeignKeyConstraint` refcolumn; `` Convert to `relationship(User)` `` / `` Convert to `relationship(QUserQ)` `` for a relationship target; `` Convert `order_by` to an expression `` / `` Convert `order_by` to a string `` (the kwarg's own name) for the expression kwargs; `` Convert `secondary` to the table variable `` / `` Convert `secondary` to a string ``. Each action converts that one reference, not the whole call. The actions follow the quick fixes and the proactive refactor (REQ-CA-20) and carry FixKind `Safe`. The edit is built eagerly and sent with the list response with `data: None`, so `codeAction/resolve` returns them unchanged (an exception to REQ-CA-1B: a conversion is a single local replacement). They have no diagnostic, so `check --fix` and `source.fixAll.sqlalchemy` never apply them (REQ-CA-22). Migration files never offer them, because a migration must not depend on model classes. A reference whose conversion cannot be computed under REQ-CA-26/27 gets no action (P4).
+
+**REQ-CA-26 — The convertible references and their two forms.**
+
+| Reference | String form | Attribute form |
+|---|---|---|
+| `ForeignKey(...)` in `mapped_column(...)` / `Column(...)` of a model or mixin, in a Core `Table(...)` column, and each `ForeignKeyConstraint` refcolumn in `__table_args__` | `"users.id"` — `<table>.<db column>`, `<schema>.` first when the model declares a schema | `User.id` — `<Model>.<attribute>` |
+| `relationship(...)` target (positional or `argument=`) | `"User"` | `User` |
+| `order_by=`, `foreign_keys=`, `remote_side=`, `primaryjoin=`, `secondaryjoin=` | `"<expression text>"` | the expression |
+| `secondary=` | `"post_tags"` — the table name | `post_tags_table` — the module-level variable assigned `Table("post_tags", …)` in this file |
+
+String → attribute: an FK string is resolved with `resolve_fk_target` to a model and attribute, so a target with no model (a Core-only table) or a missing column is not offered. A relationship target or kwarg string becomes its content verbatim. A `secondary` string becomes the name of the module-level variable assigned the Core `Table("t", …)` in this file, and is not offered without one. Attribute → string: the quote character is the file's most common one for non-triple-quoted strings (`"` on a tie). An FK attribute resolves through its model to `<table>.<db column>`; a model with no table name is not offered.
+
+**REQ-CA-27 — String → attribute needs every name bound at runtime to the model's own class (decision 5); attribute → string needs names the string evaluator knows.**
+
+*String → attribute* is offered only when every free name of the resulting expression is bound when the enclosing class body runs, which means bound in this file by one of:
+
+- a module-level `class` statement or assignment that precedes the enclosing class statement, or
+- a top-level `import` / `from … import` that precedes it.
+
+A binding inside `if TYPE_CHECKING:` (or `if typing.TYPE_CHECKING:`) does not count, and the enclosing class never counts inside its own body. A model name must be bound to the model's own class: a same-file `class` statement that is that model, or a `from M import N` (`N` the model's name) where `M` is the model's file (dotted module path, or relative import, resolved against the file's path) or a package whose `__init__.py` itself imports `N` from that file. A same-named class from another module, an alias of another name, and `import a.b` (which binds `a`, not `User`) do not count. Example: `relationship("User")` in `post.py` converts only when `User` is imported from the model's module at the top of `post.py` outside a `TYPE_CHECKING` block. `primaryjoin="and_(User.id == Post.author_id)"` needs `and_`, `User` and `Post` all bound, so it is never offered inside `class Post` itself.
+
+*Attribute → string* is offered for an expression made of dotted names, lists/tuples, comparisons (`==`, `<`, …), boolean operators (`and`, `or`, `not`), and calls to the functions SQLAlchemy's string evaluator provides (`STRING_SAFE_CALLS`: `and_`, `or_`, `not_`, `foreign`, `remote`, `desc`, `asc`, called directly or as a method on a model attribute such as `Post.created_at.desc()`), with no binding check. Any other call (`func.lower(...)`), literal or keyword argument is not offered. The string must name the same target when SQLAlchemy evaluates it against the class registry and metadata, so every chain head must be a model class name as registered (an import alias such as `U.id`, or a module-qualified `models.User.id`, is not offered). A bare attribute of the enclosing model (`foreign_keys=[author_id]`) is qualified with the model name (`"[Post.author_id]"`); a bare name the model lacks is not offered, and mixin attributes are not qualified. A `secondary=` variable becomes the Core table's name.
 
 ## 6. UI Mockups
 
@@ -396,6 +428,14 @@ Finally, your teammate runs the same checks in CI with `sqlalchemy-lsp check --f
 - A half-typed file with `ERROR` nodes around the diagnostic → a fix is offered only when the node it must edit was recovered by extraction; otherwise nothing (constitution P3).
 - A diagnostic the editor reports that the current index no longer produces (a stale squiggle after an edit) → the handler finds no matching fact and offers nothing rather than editing the wrong range.
 - Multi-byte identifiers (the `non-ascii` fixture) → every inserted/replaced range is correct under both negotiated encodings.
+- Cursor on `ForeignKey("users.id")` with `User` imported at the top → `Convert to attribute form` gives `ForeignKey(User.id)`; with `User` imported only under `if TYPE_CHECKING:`, or not at all → not offered (REQ-CA-27).
+- `relationship(User)` → `Convert to string form` gives `relationship("User")`, with no binding check (REQ-CA-27).
+- `remote_side="Node.id"` inside `class Node` → no attribute form: `Node` is not bound in its own body (REQ-CA-27).
+- `secondary=post_tags_table` where `post_tags_table = Table("post_tags", …)` → `secondary="post_tags"`; `secondary=imported_table` with no `Table(...)` in the file → not offered (REQ-CA-26).
+- `foreign_keys=[author_id]` in `Post` → `foreign_keys="[Post.author_id]"`; `remote_side=[id]` in `Node` → `remote_side="[Node.id]"`; `order_by=desc(Post.created_at)` → `order_by="desc(Post.created_at)"`; `order_by=U.name` with `from m import User as U`, `order_by=models.User.name`, `order_by=func.lower(User.name)` → no string form (REQ-CA-27).
+- `ForeignKey("users.id")` in `post.py` with `from app.schemas import User` (a non-model `User`) while the model is in `app/models.py` → not offered; with `from app.models import User` → offered (REQ-CA-27).
+- FK to a Core-only table → no attribute form (REQ-CA-26).
+- Any `ForeignKey(...)` or `sa.Column(...)` inside a migration → no conversion (REQ-CA-25).
 
 ## 11. Testing
 
@@ -438,6 +478,9 @@ Each row is a behavior under test. Computing an edit from the index needs cross-
 | Overlapping and same-offset Safe fixes merge deterministically; skipped fix re-offers after relink; result byte-identical to one `check --fix` pass | integration | [nullable-not-optional](../foundations/E17-testing.md#nullable-not-optional), [import-alias](../foundations/E17-testing.md#import-alias) | REQ-CA-23 |
 | Fix-all list response has no `edit`; `resolve` returns edit + diagnostics; stale resolve → empty edit; clean file no-op | integration | [nullable-not-optional](../foundations/E17-testing.md#nullable-not-optional) | REQ-CA-24 |
 | Edit ranges correct under UTF-8 and UTF-16 | integration | [non-ascii](../foundations/E17-testing.md#non-ascii) | REQ-CA-02 |
+| `Convert to …` offered at cursor as `refactor`, no diagnostic, eager edit with `data: None` (resolve returns it unchanged), after quick fixes; absent in migrations, from fix-all and `check --fix` | integration | [string-sites](F22-semantic-tokens.md#113-fixtures) | REQ-CA-25 |
+| Each row of REQ-CA-26 converts both ways; FK string uses DB column (+ schema), attribute uses attribute name; Core-only FK / no `Table` variable → not offered | unit | [string-sites](F22-semantic-tokens.md#113-fixtures), [column-db-name](F17-alembic-navigation.md#113-fixtures) | REQ-CA-26 |
+| Binding rule: preceding own-class / assignment / top-level import of the model's file counts; later definition, `TYPE_CHECKING`, enclosing class, a same-named class from another module, `import a.b` do not; string form only for names the evaluator knows (model heads, safe calls); alias / module-qualified head not offered; bare attribute qualified | unit | [string-sites](F22-semantic-tokens.md#113-fixtures) | REQ-CA-27 |
 
 ### 11.3 Fixtures
 
@@ -475,6 +518,9 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-CA-22 | `req_ca_22_fixall_safe_only` |
 | REQ-CA-23 | `req_ca_23_fixall_merge_parity_with_check_fix` |
 | REQ-CA-24 | `req_ca_24_fixall_lazy_resolve_idempotent` |
+| REQ-CA-25 | `req_ca_25_conversion_offered_as_refactor`, `req_ca_25_not_in_migrations` |
+| REQ-CA-26 | `req_ca_26_conversion_forms` |
+| REQ-CA-27 | `req_ca_27_binding_rule`, `req_ca_27_dotted_name_only` |
 
 ## 12. End-to-End Test Plan
 
@@ -551,6 +597,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-03** — v0.5: added §5.7: `Convert to attribute form` / `Convert to string form` refactors for `ForeignKey` (in `mapped_column`, `Column`, Core `Table`, and `ForeignKeyConstraint` refcolumns), relationship targets, and the `order_by` / `foreign_keys` / `remote_side` / `primaryjoin` / `secondaryjoin` / `secondary` kwargs (REQ-CA-25..27). String → attribute needs every name bound at runtime in the file (decision 5); never offered in migrations. Bead `sqlalchemy-lsp-4mm`.
+- **2026-12-03** — REQ-CA-25..27 describe what is implemented: descriptive titles (exact formats listed), the edit sent eagerly on the list response with `data: None` (`codeAction/resolve` returns these actions unchanged), the quote character of attribute → string is the file's most common one, and expression → string covers dotted names, `STRING_SAFE_CALLS` calls, comparisons, boolean operators and `not`, under a head rule (a model class name, or a directly called safe function; a bare attribute of the owning model is qualified; import aliases and module-qualified heads are not offered). A name bound by `from M import N` or a same-file `class` counts only when it is the model's own class (REQ-CA-27).
 - **2026-12-01** — Every fix except CA-04 (verified by its plan) is verified with `build_edit` at list time, including CA-03 and CA-09; CA-03 is declined when the model already has `__tablename__` (stale squiggle). `merge_fixes`, `FixGroup` and `catalog_rank` are public so `check --fix` shares the fix-all merge (REQ-CA-23). The handler also offers `refactor`-kind code actions carrying `sqlalchemy.showSchema` (scoped to the model under the range, and full) and, on migration files, `sqlalchemy.showMigrationGraph`, for editors without a command palette ([F15](F15-editor-integration.md) §5.2–5.4).
 
 - **2026-12-01** — v0.4: added the `source.fixAll.sqlalchemy` code-action kind (REQ-CA-21..24): document-wide, Safe fixes only, merged non-overlapping, lazily resolved, byte-identical to a `check --fix` pass; resolved OQ-CA-1. Bead `sqlalchemy-lsp-njq.2`.

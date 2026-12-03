@@ -110,6 +110,6 @@ async fn run_lsp() {
     // saturate the pool and stall the stdin read loop for every other request.
     Server::new(stdin, stdout, socket)
         .concurrency_level(32)
-        .serve(service)
+        .serve(server::with_capability_patch(service))
         .await;
 }

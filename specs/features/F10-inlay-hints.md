@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-12-01
+> **Version:** 0.3   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** The inline hints the server renders at the end of a column or relationship line — `→ User.id` for a foreign key, `list[Comment]` or `→ User` for a relationship — and the refresh it fires after a re-index so those hints never go stale.
 >
@@ -22,6 +22,7 @@ This spec covers:
 - The **relationship hint** — `list[Model]` for a collection, `→ Model` for a scalar, `list[Model] (m2m)` for a many-to-many through a `secondary` table.
 - Where each hint is positioned (end-of-line, after the statement) and how it's labeled.
 - Firing `inlayHint/refresh` after a re-index when the client supports it, so hints re-pull without the server re-parsing.
+- The **FK hint beyond model columns** — `ForeignKeyConstraint` referred columns, Core `Table` column FKs, mixin columns, migration FK strings, and `op.create_foreign_key` column lists — and the **association-proxy hint** `→ Target.attr`.
 - The rule that an unresolved target produces no hint (silence over a guess).
 
 ## 2. Non-Goals / Out of Scope
@@ -118,7 +119,41 @@ The same bridge, pointed the other way: in a migration, a table-name string says
 
 **REQ-HINT-07 — In migrations, the table string of an `op.*` call renders `→ Model` immediately after the literal.**
 
-In an Alembic-candidate file, for each `OpCall` whose `TableRef` falls inside the requested range ([REQ-HINT-01](#51-which-lines-get-a-hint)) and resolves through `table_index → model_index` ([E07 REQ-DATA-10](../foundations/E07-data-model.md)), the handler emits a hint labelled `→ Model` positioned immediately after the closing quote of the table string (not at end-of-line: one call can carry several strings, and the hint must sit beside the one it explains). Tooltip: `` Table `posts` → model `Post` (models/post.py) ``. No hint when the table does not resolve — including `op.create_table` of a table no model owns yet — or when the file is not a migration (P5). Column strings get no hint in v1. After a relink that changes `table_index`, the refresh of [REQ-HINT-05](#55-refresh-after-a-re-index) covers these hints, since they depend on models in other files.
+In an Alembic-candidate file, for each `OpCall` whose `TableRef` falls inside the requested range ([REQ-HINT-01](#51-which-lines-get-a-hint)) and resolves through `table_index → model_index` ([E07 REQ-DATA-10](../foundations/E07-data-model.md)), the handler emits a hint labelled `→ Model` positioned immediately after the closing quote of the table string (not at end-of-line: one call can carry several strings, and the hint must sit beside the one it explains). Tooltip: `` Table `posts` → model `Post` (models/post.py) ``. No hint when the table does not resolve — including `op.create_table` of a table no model owns yet — or when the file is not a migration (P5). Column strings get no hint, except the FK strings of [REQ-HINT-08](#58-foreign-key-hints-beyond-model-columns) and the column lists of [REQ-HINT-09](#59-create_foreign_key-column-hints). After a relink that changes `table_index`, the refresh of [REQ-HINT-05](#55-refresh-after-a-re-index) covers these hints, since they depend on models in other files.
+
+### 5.8 Foreign-key hints beyond model columns
+
+The `→ Model.column` hint follows every FK reference the index records, not only a model column's.
+
+**REQ-HINT-08 — Every resolving FK reference renders `→ Model.column`: constraint referred columns, Core table columns, mixin columns, migration FKs.**
+
+The FK hint of [REQ-HINT-02](#52-the-foreign-key-hint), with the same label (resolved model, column *attribute* name), tooltip (`Foreign key to User.id`), resolver (`resolve_fk_target`), and the target-column rule of [REQ-HINT-01](#51-which-lines-get-a-hint), is also rendered for:
+
+| FK reference | Source fact | Position |
+|---|---|---|
+| Mixin column `ForeignKey(...)` | `Mixin` attributes (`file_mixins`) | end-of-line, as REQ-HINT-04 |
+| `ForeignKeyConstraint` referred column in `__table_args__` | `TableArg.referred_columns` | immediately after each referred column's reference |
+| Core `Table(...)` column `ForeignKey(...)` | `FileFacts.core_tables[*].columns[*].foreign_key` | immediately after the FK reference |
+| `ForeignKey(...)` in a migration `Column(...)` (`create_table`, `add_column`, batch included) and `ForeignKeyConstraint` refcolumns in `create_table` | `OpCall.foreign_keys` | immediately after the FK reference |
+
+"Immediately after the reference" means after the closing quote of a string, or after the expression of an attribute-form FK. One call can hold several references, so each hint sits beside its own. Mixin columns also get the database-column-name hint of [REQ-HINT-06](#56-the-database-column-name-hint) under the same rules. A reference whose table resolves to no model (a Core-only table), or whose column is missing, gets no hint (P4). Migration hints follow REQ-HINT-07's gate: only in Alembic-candidate files.
+
+### 5.9 `create_foreign_key` column hints
+
+**REQ-HINT-09 — `op.create_foreign_key` renders `→ Model.col` after each remote column; every local-column list of a migration op renders `→ Model.attr` after a column whose attribute name differs from its database name.**
+
+For an `op.create_foreign_key` / `batch_op.create_foreign_key` `OpCall` in a migration:
+
+- **Remote columns** (`OpCall.remote_columns`) resolve on the model of `referent_table` by database name. Each resolving string gets `→ <Model>.<attr>` immediately after its closing quote. Tooltip: `Foreign key to User.id`.
+- **Local columns** (`OpCall.column_refs`) resolve on the model of the op's table by database name (the batch table in a batch call). Every `column_refs` source gets this: `create_foreign_key` `local_cols`, the `create_index`, `create_unique_constraint` and `create_primary_key` column lists, and the constraint column strings inside `create_table`. A resolving string gets `→ <Model>.<attr>` immediately after its closing delimiter, **only** when the attribute name differs from the database name. Tooltip: `` Database column `author_ref` → attribute `Post.author_id` ``. When the names are equal the string already says it, so there is no hint.
+
+An unresolved table or column gets no hint (P4).
+
+### 5.10 Association-proxy hint
+
+**REQ-HINT-10 — `association_proxy("rel", "attr")` renders `→ Target.attr` after the call.**
+
+For each `Model.association_proxies` entry, the handler resolves `rel` as a relationship of the model (declared or inherited), the relationship's target model, and `attr` as a column or relationship of that target (declared or inherited). When all three resolve, it emits `→ <Target>.<attr>` immediately after the call's closing parenthesis. Tooltip: `` Proxy through `Post.tags` to `Tag.name` ``. Kind, padding, range filtering, and refresh follow REQ-HINT-01/04/05. If any step is unresolved, there is no hint.
 
 
 ## 6. UI Mockups
@@ -232,6 +267,12 @@ Now a teammate's `git pull` renames `User` to `Account` on disk. The file watche
 - Two table strings in one call (`op.create_foreign_key("fk", "posts", "users", …)`) → each resolving string gets its own hint (REQ-HINT-07).
 - `op.*` text in a non-migration module → no hint (REQ-HINT-07, P5).
 - Multi-byte identifiers (the `non-ascii` fixture) → the end-of-line position is correct under both negotiated encodings.
+- `ForeignKeyConstraint(["author_id"], ["users.id"])` → `→ User.id` right after `"users.id"`; a Core `Table` column `ForeignKey("users.id")` → the same, after the literal; a Core-only target table → none (REQ-HINT-08).
+- A mixin column `mapped_column("created", ForeignKey("users.id"))` on attribute `created_at` → `→ db: created` and `→ User.id` at its end-of-line (REQ-HINT-08).
+- Migration `sa.Column("author_id", sa.ForeignKey("users.id"))` inside `op.create_table` → `→ User.id` after the literal (REQ-HINT-08).
+- `op.create_foreign_key("fk", "posts", "users", ["author_ref"], ["id"])` where `Post.author_id` maps `author_ref` → `→ Post.author_id` after `"author_ref"`, `→ User.id` after `"id"`; a local column whose attribute equals its DB name → no hint (REQ-HINT-09).
+- A migration column string written as a triple-quoted literal (`'''author_ref'''`, `"""user_id"""`) → its hint follows the closing triple quote, not the first delimiter character; a column string spanning lines → no hint (REQ-HINT-09).
+- `tag_names = association_proxy("tags", "name")` → `→ Tag.name` after the call; `"tagz"` or a missing `name` → none (REQ-HINT-10).
 
 ## 11. Testing
 
@@ -258,6 +299,9 @@ Each row is a behavior under test. Label resolution needs the cross-file index, 
 | `→ db: <name>` when alias differs; none when equal, absent, or non-literal; coexists with FK hint (order) | integration | [column-db-name](F17-alembic-navigation.md#113-fixtures), [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-HINT-06 |
 | `→ Model` after `op.*` table strings: resolved, unresolved, `create_table`, multiple strings per call, range filtering, non-migration file | integration | [clean-blog](../foundations/E17-testing.md#clean-blog), [unknown-migration-table](../foundations/E17-testing.md#unknown-migration-table) | REQ-HINT-07 |
 | Migration hints refresh after a relink that renames a table | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-HINT-07, REQ-HINT-05 |
+| FK hint on `ForeignKeyConstraint` referred columns, Core table FKs, mixin columns (+ mixin `→ db:`), migration `OpCall.foreign_keys`; Core-only / missing column → none | integration | [string-sites](F22-semantic-tokens.md#113-fixtures), [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-HINT-08 |
+| `create_foreign_key` remote cols `→ Model.col`; local cols only when attribute ≠ DB name; batch form; unresolved → none | integration | [string-sites](F22-semantic-tokens.md#113-fixtures), [column-db-name](F17-alembic-navigation.md#113-fixtures) | REQ-HINT-09 |
+| `association_proxy` `→ Target.attr` after the call; unresolved rel/target/attr → none | unit | [string-sites](F22-semantic-tokens.md#113-fixtures) | REQ-HINT-10 |
 
 ### 11.3 Fixtures
 
@@ -276,6 +320,9 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-HINT-05 | `req_hint_05_refresh_after_relink`, `req_hint_05_no_refresh_without_support` |
 | REQ-HINT-06 | `req_hint_06_db_name_hint`, `req_hint_06_no_hint_equal_or_dynamic` |
 | REQ-HINT-07 | `req_hint_07_op_table_model_hint`, `req_hint_07_unresolved_and_non_migration` |
+| REQ-HINT-08 | `req_hint_08_fk_beyond_model_columns`, `req_hint_08_unresolved_no_hint` |
+| REQ-HINT-09 | `req_hint_09_create_foreign_key_columns` |
+| REQ-HINT-10 | `req_hint_10_association_proxy` |
 
 ## 12. End-to-End Test Plan
 
@@ -342,6 +389,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-03** — v0.3: FK hints on `ForeignKeyConstraint` referred columns, Core `Table` column FKs, mixin columns (plus their `→ db:` hint), and migration `OpCall.foreign_keys` (REQ-HINT-08). `op.create_foreign_key` column hints (REQ-HINT-09): remote columns `→ Model.col`, local columns `→ Model.attr` when the attribute differs from the DB name. Association-proxy hint `→ Target.attr` (REQ-HINT-10). All hints appear only when the target resolves. Bead `sqlalchemy-lsp-4mm`.
+- **2026-12-03** — REQ-HINT-07 and REQ-HINT-09 widened to every `column_refs` source (`create_index`, `create_unique_constraint`, `create_primary_key`, `create_foreign_key` `local_cols`, `create_table` constraint columns); the local-column tooltip reads ``Database column `x` → attribute `Model.attr` ``; the association-proxy tooltip reads ``Proxy through `Model.rel` to `Target.attr` ``; a triple-quoted column string gets its hint after the closing triple quote, and a multi-line one none.
 - **2026-12-01** — REQ-HINT-07: the extractor records the referent table of `op.create_foreign_key` (`referent_table`: third positional, second in a batch call, or `referent_table=`) in `OpCall.referent_table`, so both table strings can resolve to a `→ Model` hint.
 - **2026-12-01** — v0.2: added the database-column-name hint `→ db: <name>` (REQ-HINT-06) and the `→ Model` hint after table strings of `op.*` calls in migrations (REQ-HINT-07). Bead `sqlalchemy-lsp-njq.9`.
 

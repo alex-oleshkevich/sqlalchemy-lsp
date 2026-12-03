@@ -1,5 +1,7 @@
 use tree_sitter::{Node, Tree};
 
+use crate::model::types::ForeignKeyRef;
+use crate::parsing::extractor::fk_ref;
 use crate::parsing::python::{node_text, strip_string_quotes, ts_range, unwrap_expr_stmt};
 
 use super::{ColumnRef, DownRevision, MigrationFile, OpCall, OpColumn, RevisionRef, TableRef};
@@ -328,17 +330,40 @@ fn try_parse_op_call(
         None
     };
 
+    let batch = batch_table.is_some();
     let mut columns = Vec::new();
     let mut opaque_columns = false;
     let mut new_column_name = None;
-    match (operation.as_str(), batch_table.is_some()) {
+    let mut column_refs = Vec::new();
+    let mut remote_columns = Vec::new();
+    let mut foreign_keys = Vec::new();
+    // String members of the list at positional `idx` (one less for a batch call) or `kw=`.
+    let list_arg = |idx: usize, kw: &str| {
+        let idx = if batch { idx - 1 } else { idx };
+        arg_or_kw(&args_node, source, idx, kw)
+            .map(|n| string_items(&n, source))
+            .unwrap_or_default()
+    };
+    match (operation.as_str(), batch) {
         ("create_table", false) => {
-            (columns, opaque_columns) = create_table_columns(&args_node, source, aliases);
+            (columns, opaque_columns) = create_table_columns(
+                &args_node,
+                source,
+                aliases,
+                &mut column_refs,
+                &mut foreign_keys,
+            );
         }
-        ("add_column", true) => {
-            let first = positional_args(&args_node).into_iter().next();
-            if let Some(col) = first.and_then(|n| column_decl(&n, source, aliases)) {
-                columns.push(col);
+        ("add_column", _) => {
+            let idx = usize::from(!batch);
+            let first = positional_args(&args_node).get(idx).copied();
+            if batch {
+                if let Some(col) = first.and_then(|n| column_decl(&n, source, aliases)) {
+                    columns.push(col);
+                }
+            }
+            if let Some(col) = first.or_else(|| keyword_arg(&args_node, source, "column")) {
+                column_foreign_keys(&col, source, aliases, &mut foreign_keys);
             }
         }
         ("alter_column", _) => {
@@ -348,6 +373,13 @@ fn try_parse_op_call(
                     name: strip_string_quotes(node_text(n, source)).to_string(),
                     range: ts_range(n),
                 });
+        }
+        ("create_index" | "create_unique_constraint" | "create_primary_key", _) => {
+            column_refs = list_arg(2, "columns");
+        }
+        ("create_foreign_key", _) => {
+            column_refs = list_arg(3, "local_cols");
+            remote_columns = list_arg(4, "remote_cols");
         }
         _ => {}
     }
@@ -362,6 +394,9 @@ fn try_parse_op_call(
         columns,
         opaque_columns,
         new_column_name,
+        column_refs,
+        remote_columns,
+        foreign_keys,
     })
 }
 
@@ -499,6 +534,34 @@ fn keyword_arg<'a>(args: &Node<'a>, source: &[u8], name: &str) -> Option<Node<'a
         .and_then(|n| n.child_by_field_name("value"))
 }
 
+/// Positional argument `idx`, else the value of `kw=`.
+fn arg_or_kw<'a>(args: &Node<'a>, source: &[u8], idx: usize, kw: &str) -> Option<Node<'a>> {
+    positional_args(args)
+        .get(idx)
+        .copied()
+        .or_else(|| keyword_arg(args, source, kw))
+}
+
+/// A plain string node as a column name with its content range.
+fn op_column(n: Node, source: &[u8]) -> OpColumn {
+    OpColumn {
+        name: strip_string_quotes(node_text(n, source)).to_string(),
+        range: string_content_range(&n),
+    }
+}
+
+/// Plain-string members of a list / tuple literal; anything else yields none.
+fn string_items(n: &Node, source: &[u8]) -> Vec<OpColumn> {
+    if !matches!(n.kind(), "list" | "tuple") {
+        return Vec::new();
+    }
+    let mut c = n.walk();
+    n.named_children(&mut c)
+        .filter(plain_string)
+        .map(|s| op_column(s, source))
+        .collect()
+}
+
 /// `Column("name", ...)` with a plain-string first argument → that name and content range.
 fn column_decl(n: &Node, source: &[u8], aliases: &[(String, String)]) -> Option<OpColumn> {
     if n.kind() != "call" || callee_name(n, source, aliases)? != "Column" {
@@ -506,17 +569,89 @@ fn column_decl(n: &Node, source: &[u8], aliases: &[(String, String)]) -> Option<
     }
     let args = n.child_by_field_name("arguments")?;
     let first = positional_args(&args).into_iter().next()?;
-    plain_string(&first).then(|| OpColumn {
-        name: strip_string_quotes(node_text(first, source)).to_string(),
-        range: string_content_range(&first),
-    })
+    plain_string(&first).then(|| op_column(first, source))
 }
 
-/// Columns declared by `op.create_table("t", ...)` and whether any argument was unreadable.
+/// `ForeignKey("t.c")` positional arguments of a `Column(...)` call → their references.
+fn column_foreign_keys(
+    col: &Node,
+    source: &[u8],
+    aliases: &[(String, String)],
+    out: &mut Vec<ForeignKeyRef>,
+) {
+    if col.kind() != "call" || callee_name(col, source, aliases).as_deref() != Some("Column") {
+        return;
+    }
+    let Some(args) = col.child_by_field_name("arguments") else {
+        return;
+    };
+    for arg in positional_args(&args) {
+        if arg.kind() != "call"
+            || callee_name(&arg, source, aliases).as_deref() != Some("ForeignKey")
+        {
+            continue;
+        }
+        if let Some(fk) = arg
+            .child_by_field_name("arguments")
+            .and_then(|a| arg_or_kw(&a, source, 0, "column"))
+            .and_then(|n| fk_ref(n, source))
+        {
+            out.push(fk);
+        }
+    }
+}
+
+/// Column strings and FK references of a table-level constraint or index (`constructor`, the
+/// resolved callee name) inside `create_table`.
+fn constraint_refs(
+    call: &Node,
+    constructor: &str,
+    source: &[u8],
+    column_refs: &mut Vec<OpColumn>,
+    foreign_keys: &mut Vec<ForeignKeyRef>,
+) {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return;
+    };
+    match constructor {
+        "ForeignKeyConstraint" => {
+            if let Some(local) = arg_or_kw(&args, source, 0, "columns") {
+                column_refs.extend(string_items(&local, source));
+            }
+            if let Some(remote) = arg_or_kw(&args, source, 1, "refcolumns")
+                .filter(|n| matches!(n.kind(), "list" | "tuple"))
+            {
+                let mut c = remote.walk();
+                foreign_keys.extend(
+                    remote
+                        .named_children(&mut c)
+                        .filter_map(|n| fk_ref(n, source)),
+                );
+            }
+        }
+        "UniqueConstraint" | "PrimaryKeyConstraint" | "Index" => {
+            // `Index("ix_name", "a", ...)`: the first positional is the index name.
+            let skip = usize::from(constructor == "Index");
+            column_refs.extend(
+                positional_args(&args)
+                    .into_iter()
+                    .skip(skip)
+                    .filter(plain_string)
+                    .map(|n| op_column(n, source)),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Columns declared by `op.create_table("t", ...)` and whether any argument was unreadable;
+/// constraint column strings go to `column_refs`, FK references to `foreign_keys`.
 fn create_table_columns(
     args: &Node,
     source: &[u8],
     aliases: &[(String, String)],
+    column_refs: &mut Vec<OpColumn>,
+    foreign_keys: &mut Vec<ForeignKeyRef>,
 ) -> (Vec<OpColumn>, bool) {
     let mut columns = Vec::new();
     let mut opaque = false;
@@ -527,11 +662,16 @@ fn create_table_columns(
             None
         };
         match name.as_deref() {
-            Some("Column") => match column_decl(&arg, source, aliases) {
-                Some(col) => columns.push(col),
-                None => opaque = true,
-            },
-            Some(n) if TABLE_CONSTRAINTS.contains(&n) => {}
+            Some("Column") => {
+                column_foreign_keys(&arg, source, aliases, foreign_keys);
+                match column_decl(&arg, source, aliases) {
+                    Some(col) => columns.push(col),
+                    None => opaque = true,
+                }
+            }
+            Some(n) if TABLE_CONSTRAINTS.contains(&n) => {
+                constraint_refs(&arg, n, source, column_refs, foreign_keys);
+            }
             _ => opaque = true,
         }
     }
@@ -548,17 +688,9 @@ const CONSTRAINT_OPS: &[&str] = &[
     "create_exclude_constraint",
 ];
 
-/// Ops with no meaningful table reference (raw SQL, index-first, or non-DDL utility calls).
+/// Ops with no meaningful table reference (raw SQL or non-DDL utility calls).
 /// Skip table extraction entirely for these.
-const NO_TABLE_OPS: &[&str] = &[
-    "execute",
-    "create_index",
-    "drop_index",
-    "get_bind",
-    "get_context",
-    "run_async",
-    "invoke",
-];
+const NO_TABLE_OPS: &[&str] = &["execute", "get_bind", "get_context", "run_async", "invoke"];
 
 /// Extract table, column, and null-constraint-name info from an op call's argument list.
 ///
@@ -614,12 +746,15 @@ fn extract_op_args(
 
     let is_constraint_op = CONSTRAINT_OPS.contains(&operation);
 
-    // For constraint ops the first positional is the constraint name, second is the table.
-    // For all other ops the first positional is the table. Batch calls have no table argument.
-    let table_idx = match (batch, is_constraint_op) {
+    // For constraint ops, `create_index` and `drop_index` the first positional is the constraint /
+    // index name, second is the table (`table_name=` also works). For all other ops the first
+    // positional is the table. Batch calls have no table argument.
+    let table_idx = match (batch, operation) {
         (true, _) => None,
-        (false, true) => Some(1),
-        (false, false) => Some(0),
+        (false, "create_index") => Some(1),
+        (false, "drop_index") => Some(1),
+        (false, _) if is_constraint_op => Some(1),
+        (false, _) => Some(0),
     };
 
     let table = match batch_table {
@@ -862,24 +997,37 @@ def downgrade() -> None:
     }
 
     #[test]
-    fn create_index_op_has_no_table_name() {
+    fn index_ops_record_their_table() {
         let src = r#"
 from alembic import op
 revision = "bcd23456"
 down_revision = None
 def upgrade() -> None:
     op.create_index("ix_users_email", "users", ["email"])
+    op.drop_index("ix_posts_slug", "posts")
 def downgrade() -> None:
-    pass
+    op.create_index("ix_a", table_name="accounts", columns=["a"])
+    op.drop_index("ix_kw", table_name="accounts")
+    op.drop_index("ix_bare")
 "#;
         let tree = parse(src);
         let mf = extract_migration(src, &tree, None).unwrap();
-        let idx = mf.op_calls.iter().find(|o| o.operation == "create_index");
-        assert!(idx.is_some(), "create_index op should be recorded");
-        assert!(
-            idx.unwrap().table_name.is_none(),
-            "op.create_index table_name must be None — first arg is index name not table"
+        let tables: Vec<(&str, Option<&str>)> = mf
+            .op_calls
+            .iter()
+            .map(|o| (o.operation.as_str(), table_of(o)))
+            .collect();
+        assert_eq!(
+            tables,
+            [
+                ("create_index", Some("users")),
+                ("drop_index", Some("posts")),
+                ("create_index", Some("accounts")),
+                ("drop_index", Some("accounts")),
+                ("drop_index", None),
+            ]
         );
+        assert_eq!(ref_names(&mf.op_calls[2].column_refs), ["a"]);
     }
 
     fn ext(body: &str) -> MigrationFile {
@@ -1232,5 +1380,131 @@ def downgrade() -> None:
 
         let mf = ext_raw("revision = \"r1\"\ndepends_on = None\n");
         assert!(mf.depends_on_refs.is_empty());
+    }
+
+    // ── Column-list strings and FK references inside ops ─────────────────────
+
+    fn ref_names(cols: &[OpColumn]) -> Vec<&str> {
+        cols.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    fn src_of(body: &str) -> String {
+        format!("from alembic import op\nimport sqlalchemy as sa\nrevision = \"r1\"\n{body}")
+    }
+
+    #[test]
+    fn create_foreign_key_records_local_and_remote_columns() {
+        let src = src_of(
+            "def upgrade():\n    op.create_foreign_key(None, \"mobile_profiles\", \"proxies\", [\"proxy_id\"], [\"id\"])\n",
+        );
+        let mf = ext_raw(&src);
+        let fk = find(&mf, "create_foreign_key");
+        assert_eq!(table_of(fk), Some("mobile_profiles"));
+        assert_eq!(ref_names(&fk.column_refs), ["proxy_id"]);
+        assert_eq!(ref_names(&fk.remote_columns), ["id"]);
+        assert_eq!(slice(&src, fk.column_refs[0].range), "proxy_id");
+        assert_eq!(slice(&src, fk.remote_columns[0].range), "id");
+    }
+
+    #[test]
+    fn create_foreign_key_keyword_and_batch_forms_record_columns() {
+        let src = src_of(
+            "def upgrade():\n    op.create_foreign_key(\"fk\", \"posts\", \"users\", local_cols=[\"a\"], remote_cols=[\"b\"])\n    with op.batch_alter_table(\"posts\") as batch_op:\n        batch_op.create_foreign_key(\"fk\", \"users\", [\"uid\"], [\"id\"])\n",
+        );
+        let mf = ext_raw(&src);
+        let fks: Vec<(Vec<&str>, Vec<&str>)> = mf
+            .op_calls
+            .iter()
+            .filter(|o| o.operation == "create_foreign_key")
+            .map(|o| (ref_names(&o.column_refs), ref_names(&o.remote_columns)))
+            .collect();
+        assert_eq!(fks, [(vec!["a"], vec!["b"]), (vec!["uid"], vec!["id"])]);
+        let batch = mf
+            .op_calls
+            .iter()
+            .rfind(|o| o.operation == "create_foreign_key")
+            .expect("batch fk");
+        assert_eq!(table_of(batch), Some("posts"));
+        assert_eq!(slice(&src, batch.column_refs[0].range), "uid");
+    }
+
+    #[test]
+    fn index_unique_and_primary_key_ops_record_column_refs() {
+        let src = src_of(
+            "def upgrade():\n    op.create_index(\"ix_t_a\", \"t\", [\"a\", \"b\"])\n    op.create_unique_constraint(\"uq\", \"t\", [\"a\"])\n    op.create_primary_key(\"pk\", \"t\", columns=(\"id\",))\n    with op.batch_alter_table(\"bt\") as batch_op:\n        batch_op.create_index(\"ix_bt_c\", [\"c\"])\n        batch_op.create_unique_constraint(\"uq_bt\", [\"d\", sa.text(\"lower(e)\")])\n",
+        );
+        let mf = ext_raw(&src);
+        let got: Vec<(&str, Option<&str>, Vec<&str>)> = mf
+            .op_calls
+            .iter()
+            .filter(|o| o.operation != "batch_alter_table")
+            .map(|o| (o.operation.as_str(), table_of(o), ref_names(&o.column_refs)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("create_index", Some("t"), vec!["a", "b"]),
+                ("create_unique_constraint", Some("t"), vec!["a"]),
+                ("create_primary_key", Some("t"), vec!["id"]),
+                ("create_index", Some("bt"), vec!["c"]),
+                ("create_unique_constraint", Some("bt"), vec!["d"]),
+            ]
+        );
+        let ix = find(&mf, "create_index");
+        assert_eq!(slice(&src, ix.column_refs[1].range), "b");
+        assert!(ix.remote_columns.is_empty() && ix.foreign_keys.is_empty());
+    }
+
+    #[test]
+    fn create_table_records_constraint_columns_and_foreign_keys() {
+        let src = src_of(
+            "def upgrade():\n    op.create_table(\"posts\", sa.Column(\"author_id\", sa.Integer(), sa.ForeignKey(\"users.id\")), sa.ForeignKeyConstraint([\"editor_id\"], [\"users.id\"]), sa.UniqueConstraint(\"slug\"))\n",
+        );
+        let mf = ext_raw(&src);
+        let op = find(&mf, "create_table");
+        assert_eq!(col_names(op), ["author_id"]);
+        assert!(!op.opaque_columns);
+        assert_eq!(ref_names(&op.column_refs), ["editor_id", "slug"]);
+        assert_eq!(slice(&src, op.column_refs[0].range), "editor_id");
+        assert_eq!(op.foreign_keys.len(), 2);
+        for fk in &op.foreign_keys {
+            assert_eq!((fk.table.as_str(), fk.column.as_str()), ("users", "id"));
+            let (t, c) = fk.halves.expect("verbatim halves");
+            assert_eq!((slice(&src, t), slice(&src, c)), ("users", "id"));
+        }
+    }
+
+    #[test]
+    fn create_table_constraint_keywords_index_name_and_aliases() {
+        let src = "from alembic import op\nfrom sqlalchemy import Column as C, ForeignKey as FKey, ForeignKeyConstraint, Index, PrimaryKeyConstraint\nrevision = \"r1\"\ndef upgrade():\n    op.create_table(\"t\", C(\"a\", FKey(\"u.id\")), ForeignKeyConstraint(columns=[\"b\"], refcolumns=[\"v.id\"]), PrimaryKeyConstraint(\"a\", \"b\"), Index(\"ix_t_c\", \"c\"), sa.CheckConstraint(\"a > 0\"))\n";
+        let mf = ext_raw(src);
+        let op = find(&mf, "create_table");
+        assert!(!op.opaque_columns);
+        assert_eq!(ref_names(&op.column_refs), ["b", "a", "b", "c"]);
+        let fks: Vec<(&str, &str)> = op
+            .foreign_keys
+            .iter()
+            .map(|f| (f.table.as_str(), f.column.as_str()))
+            .collect();
+        assert_eq!(fks, [("u", "id"), ("v", "id")]);
+    }
+
+    #[test]
+    fn add_column_records_foreign_keys() {
+        let src = src_of(
+            "def upgrade():\n    op.add_column(\"posts\", sa.Column(\"author_id\", sa.Integer, sa.ForeignKey(\"users.id\")))\n    with op.batch_alter_table(\"posts\") as batch_op:\n        batch_op.add_column(sa.Column(\"editor_id\", sa.ForeignKey(\"accounts.uid\")))\n",
+        );
+        let mf = ext_raw(&src);
+        let fks: Vec<(&str, &str)> = mf
+            .op_calls
+            .iter()
+            .flat_map(|o| &o.foreign_keys)
+            .map(|f| (f.table.as_str(), f.column.as_str()))
+            .collect();
+        assert_eq!(fks, [("users", "id"), ("accounts", "uid")]);
+        let fk = &find(&mf, "add_column").foreign_keys[0];
+        let (t, c) = fk.halves.expect("verbatim halves");
+        assert_eq!((slice(&src, t), slice(&src, c)), ("users", "id"));
+        assert!(find(&mf, "add_column").column_refs.is_empty());
     }
 }

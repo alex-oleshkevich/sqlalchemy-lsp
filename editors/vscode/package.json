@@ -22,6 +22,16 @@
           "type": "string",
           "default": "sqlalchemy-lsp",
           "description": "Path to the sqlalchemy-lsp binary (defaults to resolving from PATH)"
+        },
+        "sqlalchemy-lsp.semanticTokens": {
+          "type": "boolean",
+          "default": false,
+          "description": "Return semantic tokens for Python files. When on, these replace Pylance's semantic coloring in files where the server returns tokens, because VS Code asks only one provider for semantic tokens."
+        },
+        "sqlalchemy-lsp.typeHierarchy": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable type hierarchy for Python files. When on, this replaces Pylance's type hierarchy, because VS Code asks only one provider for type hierarchy."
         }
       }
     }

@@ -2,15 +2,54 @@
 //!
 //! Features never import each other; helpers two features need live here, below `features/`.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::OnceCell,
+    collections::{HashMap, HashSet},
+};
 
 use tower_lsp_server::ls_types::{Position, Uri};
+use tree_sitter::{Node, Tree};
 
 use crate::{
-    alembic::{DownRevision, MigrationFile, OpCall},
-    model::types::{Model, Range},
+    alembic::{DownRevision, MigrationFile, OpCall, TableRef},
+    model::types::{
+        AssociationProxy, Column, CoreTable, CoreTableColumn, ForeignKeyRef, Mixin, Model, Range,
+        Relationship,
+    },
+    parsing::python::{content_range, node_text, ts_range},
     state::WorkspaceState,
 };
+
+// ── Closed vocabularies ───────────────────────────────────────────────────────
+
+/// `relationship(lazy=...)` loading strategies with their descriptions.
+pub const LAZY_VALUES: &[(&str, &str)] = &[
+    ("select", "Load on first access (default)"),
+    ("joined", "Eager load via JOIN"),
+    ("subquery", "Eager load via subquery"),
+    ("selectin", "Eager load via SELECT IN"),
+    ("raise", "Raise on access"),
+    ("raise_on_sql", "Raise only when SQL is emitted"),
+    ("write_only", "Write-only collection (SA 2.0)"),
+    ("dynamic", "Dynamic query (SA 1.x legacy)"),
+    ("noload", "Never load"),
+];
+
+/// `relationship(cascade=...)` tokens (and common combinations) with their descriptions.
+pub const CASCADE_TOKENS: &[(&str, &str)] = &[
+    ("save-update", "Cascade save/update"),
+    ("merge", "Cascade merge"),
+    ("expunge", "Cascade expunge"),
+    ("delete", "Cascade delete"),
+    ("delete-orphan", "Cascade delete orphans"),
+    ("refresh-expire", "Cascade refresh/expire"),
+    ("all", "All standard cascades"),
+    (
+        "all, delete-orphan",
+        "All + orphan deletion (common combination)",
+    ),
+    ("save-update, merge", "Default subset"),
+];
 
 // ── Borrowing lookups (shared with hover / references) ────────────────────────
 
@@ -191,4 +230,1370 @@ pub fn compute_head_set(state: &WorkspaceState) -> HashMap<String, Vec<String>> 
         }
     }
     heads
+}
+
+// ── Reference sites (string intelligence) ─────────────────────────────────────
+
+/// What a reference site names, resolved against the live index.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SiteTarget {
+    /// ORM class name.
+    Model(String),
+    /// A table with no ORM model (Core `Table(...)`).
+    Table(String),
+    /// Attribute name on the model the site resolves to.
+    Column {
+        model: String,
+        attr: String,
+    },
+    Relationship {
+        model: String,
+        attr: String,
+    },
+    CoreColumn {
+        table: String,
+        column: String,
+    },
+    Revision(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteKind {
+    Model,
+    Table,
+    Column,
+    Relationship,
+    Revision,
+    Keyword,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefSite {
+    /// Byte columns: exactly the name (`users` half, `id` half, `User`).
+    pub range: Range,
+    pub kind: SiteKind,
+    /// `None` = unresolved (Keyword sites are always `None`).
+    pub target: Option<SiteTarget>,
+    /// The whole dotted reference holding the site (`users.id`, `Post.created_at`), when larger
+    /// than `range`.
+    pub chain: Option<Range>,
+    /// Content range (no quotes) of the enclosing string literal; `None` for identifier sites.
+    pub literal: Option<Range>,
+    /// Class/column/relationship name, `__tablename__` value, `mapped_column("db")` name, Core
+    /// `Table("t")`/`Column("c")` name, the migration's own `revision`.
+    pub declaration: bool,
+}
+
+/// Every reference site in `uri` (model, mixin, Core-table and migration facts plus on-demand tree
+/// scans), sorted by range start, non-overlapping. Empty when the file is not indexed.
+pub fn file_sites(uri: &Uri, state: &WorkspaceState) -> Vec<RefSite> {
+    // Clone this file's facts and release every guard first: resolving a site re-locks the same
+    // maps (`with_model`), which deadlocks against a waiting writer if a guard is still held.
+    let Some(source) = state.file_sources.get(uri).map(|s| s.value().clone()) else {
+        return Vec::new();
+    };
+    let models = state
+        .file_models
+        .get(uri)
+        .map(|m| m.value().clone())
+        .unwrap_or_default();
+    let mixins = state
+        .file_mixins
+        .get(uri)
+        .map(|m| m.value().clone())
+        .unwrap_or_default();
+    let core = state
+        .file_facts
+        .get(uri)
+        .map(|f| f.core_tables.clone())
+        .unwrap_or_default();
+    let migration = state.migration_files.get(uri).map(|m| m.value().clone());
+    // Tree scans only find sites in model, mixin and Core-table files.
+    let tree = if models.is_empty() && mixins.is_empty() && core.is_empty() {
+        None
+    } else {
+        state.tree_for(uri)
+    };
+
+    let r = Resolver {
+        state,
+        core: OnceCell::new(),
+    };
+    let mut c = Collector::new(&source);
+    for m in &models {
+        c.model_sites(&r, m);
+    }
+    for m in &mixins {
+        c.mixin_sites(&r, m);
+    }
+    c.core_table_sites(&r, &core);
+    if let Some(mf) = &migration {
+        c.migration_sites(&r, mf);
+    }
+    if let Some(tree) = &tree {
+        c.tree_sites(&r, tree, &models, &mixins, &core);
+    }
+    c.finish()
+}
+
+/// Resolves names against the workspace index without cloning models. Holds no guard between
+/// calls; the Core-table catalogue is built once, on first use.
+struct Resolver<'a> {
+    state: &'a WorkspaceState,
+    /// Core table name → its column names, over every indexed file.
+    core: OnceCell<HashMap<String, HashSet<String>>>,
+}
+
+impl Resolver<'_> {
+    fn core(&self) -> &HashMap<String, HashSet<String>> {
+        self.core.get_or_init(|| {
+            let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+            for facts in self.state.file_facts.iter() {
+                for t in &facts.core_tables {
+                    map.entry(t.name.clone())
+                        .or_default()
+                        .extend(t.columns.iter().map(|c| c.name.clone()));
+                }
+            }
+            map
+        })
+    }
+
+    fn model(&self, name: &str) -> Option<SiteTarget> {
+        self.state
+            .model_index
+            .contains_key(name)
+            .then(|| SiteTarget::Model(name.to_string()))
+    }
+
+    /// The ORM model mapping `table`, else the Core table of that name.
+    fn table(&self, table: &str) -> Option<SiteTarget> {
+        let t = short_name(table);
+        let model = self.state.table_index.get(t).map(|m| m.value().clone());
+        match model {
+            Some(m) => Some(SiteTarget::Model(m)),
+            None => self
+                .core()
+                .contains_key(t)
+                .then(|| SiteTarget::Table(t.to_string())),
+        }
+    }
+
+    /// Column `attr` (attribute or DB name) or relationship `attr` of model `model`.
+    fn member(&self, model: &str, attr: &str) -> (SiteKind, Option<SiteTarget>) {
+        unpack(with_model(self.state, model, |_, m| member_of(m, attr)).flatten())
+    }
+
+    /// Column with DB name `column` of the table `table` (its model, else its Core table).
+    fn table_column(&self, table: &str, column: &str) -> Option<SiteTarget> {
+        let t = short_name(table);
+        if let Some(hit) = with_table_model(self.state, t, |_, m| {
+            m.column_by_db_name(column).map(|c| SiteTarget::Column {
+                model: m.name.clone(),
+                attr: c.name.clone(),
+            })
+        }) {
+            return hit;
+        }
+        self.core()
+            .get(t)
+            .is_some_and(|cols| cols.contains(column))
+            .then(|| SiteTarget::CoreColumn {
+                table: t.to_string(),
+                column: column.to_string(),
+            })
+    }
+
+    /// Targets of a foreign key's table and column halves, resolved like
+    /// [`WorkspaceState::resolve_fk_target`] (model by table, else by class name), falling back to
+    /// a Core table.
+    fn fk(&self, fk: &ForeignKeyRef) -> (Option<SiteTarget>, Option<SiteTarget>) {
+        let t = short_name(&fk.table);
+        let hit = with_table_model(self.state, t, |_, m| {
+            (
+                m.name.clone(),
+                m.column_by_db_name(&fk.column).map(|c| c.name.clone()),
+            )
+        })
+        .or_else(|| {
+            with_model(self.state, t, |_, m| {
+                (
+                    m.name.clone(),
+                    m.column_by_db_name(&fk.column)
+                        .or_else(|| m.column(&fk.column))
+                        .map(|c| c.name.clone()),
+                )
+            })
+        });
+        if let Some((model, attr)) = hit {
+            let column = attr.map(|attr| SiteTarget::Column {
+                model: model.clone(),
+                attr,
+            });
+            return (Some(SiteTarget::Model(model)), column);
+        }
+        match self.core().get(t) {
+            Some(cols) => (
+                Some(SiteTarget::Table(t.to_string())),
+                cols.contains(&fk.column).then(|| SiteTarget::CoreColumn {
+                    table: t.to_string(),
+                    column: fk.column.clone(),
+                }),
+            ),
+            None => (None, None),
+        }
+    }
+
+    fn revision(&self, id: &str) -> Option<SiteTarget> {
+        self.state
+            .revision_index
+            .contains_key(id)
+            .then(|| SiteTarget::Revision(id.to_string()))
+    }
+}
+
+/// A member hit as (kind, target); a miss is an unresolved column site.
+fn unpack(hit: Option<(SiteKind, SiteTarget)>) -> (SiteKind, Option<SiteTarget>) {
+    hit.map_or((SiteKind::Column, None), |(k, t)| (k, Some(t)))
+}
+
+/// A column (attribute or DB name) or relationship named `attr` on `m`, declared or inherited.
+fn member_of(m: &Model, attr: &str) -> Option<(SiteKind, SiteTarget)> {
+    if let Some(c) = m.column(attr).or_else(|| m.column_by_db_name(attr)) {
+        return Some((
+            SiteKind::Column,
+            SiteTarget::Column {
+                model: m.name.clone(),
+                attr: c.name.clone(),
+            },
+        ));
+    }
+    m.relationship(attr).map(|_| {
+        (
+            SiteKind::Relationship,
+            SiteTarget::Relationship {
+                model: m.name.clone(),
+                attr: attr.to_string(),
+            },
+        )
+    })
+}
+
+/// The table of a possibly schema-qualified name (`s.users` → `users`).
+fn short_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+fn start(r: Range) -> (u32, u32) {
+    (r.start_line, r.start_col)
+}
+
+fn end(r: Range) -> (u32, u32) {
+    (r.end_line, r.end_col)
+}
+
+fn contains(outer: Range, inner: Range) -> bool {
+    start(outer) <= start(inner) && end(inner) <= end(outer)
+}
+
+/// From the start of `a` to the end of `b`.
+fn span(a: Range, b: Range) -> Range {
+    Range {
+        start_line: a.start_line,
+        start_col: a.start_col,
+        end_line: b.end_line,
+        end_col: b.end_col,
+    }
+}
+
+/// Columns a single-line range covers; a multi-line range is wider than any single-line one.
+fn width(r: Range) -> u32 {
+    if r.start_line == r.end_line {
+        r.end_col.saturating_sub(r.start_col)
+    } else {
+        u32::MAX
+    }
+}
+
+/// `pkg.mod.User`-style text: dot-separated Python identifiers.
+fn is_dotted_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|seg| {
+            let mut cs = seg.chars();
+            cs.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+                && cs.all(|c| c == '_' || c.is_alphanumeric())
+        })
+}
+
+/// `r` (holding `text`) narrowed to the segment after the last dot.
+fn last_dotted(r: Range, text: &str) -> Range {
+    match text.rfind('.') {
+        Some(d) => Range {
+            start_col: r.start_col + d as u32 + 1,
+            ..r
+        },
+        None => r,
+    }
+}
+
+/// Depth-first pre-order walk of `root`'s subtree.
+fn walk<'t>(root: Node<'t>, mut f: impl FnMut(Node<'t>)) {
+    let mut cursor = root.walk();
+    loop {
+        f(cursor.node());
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
+    }
+}
+
+/// Positional arguments of a call node.
+fn positional(call: Node<'_>) -> Vec<Node<'_>> {
+    let Some(args) = call.child_by_field_name("arguments") else {
+        return Vec::new();
+    };
+    let mut c = args.walk();
+    args.named_children(&mut c)
+        .filter(|a| !matches!(a.kind(), "keyword_argument" | "comment"))
+        .collect()
+}
+
+/// The value of keyword argument `name` of a call node.
+fn kwarg<'t>(call: Node<'t>, name: &str, src: &[u8]) -> Option<Node<'t>> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    let found = args
+        .named_children(&mut c)
+        .filter(|a| a.kind() == "keyword_argument")
+        .find(|a| {
+            a.child_by_field_name("name")
+                .is_some_and(|n| node_text(n, src) == name)
+        });
+    found.and_then(|a| a.child_by_field_name("value"))
+}
+
+/// Call names whose arguments the tree scan reads.
+const SCANNED_CALLS: &[&str] = &[
+    "mapped_column",
+    "Column",
+    "relationship",
+    "relation",
+    "association_proxy",
+    "validates",
+];
+
+/// Accumulates the sites of one file.
+struct Collector<'s> {
+    src: &'s str,
+    /// Byte offset of every line start.
+    starts: Vec<usize>,
+    out: Vec<RefSite>,
+}
+
+impl<'s> Collector<'s> {
+    fn new(src: &'s str) -> Self {
+        let starts = std::iter::once(0)
+            .chain(src.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        Self {
+            src,
+            starts,
+            out: Vec::new(),
+        }
+    }
+
+    fn line(&self, n: u32) -> Option<&'s str> {
+        let n = n as usize;
+        let start = *self.starts.get(n)?;
+        let end = self.starts.get(n + 1).map_or(self.src.len(), |e| e - 1);
+        let line = self.src.get(start..end)?;
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    }
+
+    /// Source text of a single-line range.
+    fn text(&self, r: Range) -> Option<&'s str> {
+        if r.start_line != r.end_line {
+            return None;
+        }
+        self.line(r.start_line)?
+            .get(r.start_col as usize..r.end_col as usize)
+    }
+
+    /// Content range of the plain string literal `r` covers (node or content range), as
+    /// [`content_range`] decides it.
+    fn lit(&self, r: Range) -> Option<Range> {
+        if r.start_line != r.end_line {
+            return None;
+        }
+        let line = self.line(r.start_line)?;
+        let on_line = Range {
+            start_line: 0,
+            end_line: 0,
+            ..r
+        };
+        content_range(line, on_line).map(|c| Range {
+            start_line: r.start_line,
+            end_line: r.start_line,
+            ..c
+        })
+    }
+
+    fn push(
+        &mut self,
+        range: Range,
+        kind: SiteKind,
+        target: Option<SiteTarget>,
+        literal: Option<Range>,
+        chain: Option<Range>,
+        declaration: bool,
+    ) {
+        if start(range) >= end(range) {
+            return;
+        }
+        self.out.push(RefSite {
+            range,
+            kind,
+            target,
+            chain: chain.filter(|c| *c != range),
+            literal,
+            declaration,
+        });
+    }
+
+    /// Sorted by start (narrowest first), resolved before unresolved on equal ranges; a site
+    /// overlapping the previous kept one replaces it only when narrower.
+    fn finish(mut self) -> Vec<RefSite> {
+        self.out
+            .sort_by_key(|s| (start(s.range), end(s.range), s.target.is_none()));
+        let mut kept: Vec<RefSite> = Vec::with_capacity(self.out.len());
+        for s in self.out {
+            match kept.last_mut() {
+                Some(last) if start(s.range) < end(last.range) => {
+                    if width(s.range) < width(last.range) {
+                        *last = s;
+                    }
+                }
+                _ => kept.push(s),
+            }
+        }
+        kept
+    }
+
+    // ── Fact-backed sites ────────────────────────────────────────────────────
+
+    /// A class name declaration (model or mixin).
+    fn class_sites(&mut self, name: &str, name_range: Range) {
+        self.push(
+            name_range,
+            SiteKind::Model,
+            Some(SiteTarget::Model(name.to_string())),
+            None,
+            None,
+            true,
+        );
+    }
+
+    fn model_sites(&mut self, r: &Resolver, m: &Model) {
+        self.class_sites(&m.name, m.name_range);
+        self.attribute_sites(
+            r,
+            &m.name,
+            m.full_range,
+            m.columns.values(),
+            m.relationships.values(),
+        );
+        for ta in &m.table_args {
+            for (name, &cr) in ta.columns.iter().zip(&ta.column_ranges) {
+                let Some(lit) = self.lit(cr) else {
+                    continue;
+                };
+                let target = m
+                    .column(name)
+                    .or_else(|| m.column_by_db_name(name))
+                    .map(|c| SiteTarget::Column {
+                        model: m.name.clone(),
+                        attr: c.name.clone(),
+                    });
+                self.push(lit, SiteKind::Column, target, Some(lit), None, false);
+            }
+            for fk in &ta.referred_columns {
+                self.fk_sites(r, fk);
+            }
+        }
+    }
+
+    fn mixin_sites(&mut self, r: &Resolver, m: &Mixin) {
+        self.class_sites(&m.name, m.name_range);
+        self.attribute_sites(
+            r,
+            &m.name,
+            m.full_range,
+            m.attributes.columns.values(),
+            m.attributes.relationships.values(),
+        );
+    }
+
+    /// Columns and relationships declared inside `own` (the class body): attributes copied
+    /// from same-file bases are the base's sites.
+    fn attribute_sites<'m>(
+        &mut self,
+        r: &Resolver,
+        owner: &str,
+        own: Range,
+        columns: impl Iterator<Item = &'m Column>,
+        relationships: impl Iterator<Item = &'m Relationship>,
+    ) {
+        for col in columns.filter(|c| contains(own, c.name_range)) {
+            // An imperative `__table__` column is named by a string.
+            let literal = self.lit(col.name_range);
+            let target = SiteTarget::Column {
+                model: owner.to_string(),
+                attr: col.name.clone(),
+            };
+            let range = literal.unwrap_or(col.name_range);
+            self.push(range, SiteKind::Column, Some(target), literal, None, true);
+            if let Some(fk) = &col.foreign_key {
+                self.fk_sites(r, fk);
+            }
+        }
+        for rel in relationships.filter(|rel| contains(own, rel.name_range)) {
+            let target = SiteTarget::Relationship {
+                model: owner.to_string(),
+                attr: rel.name.clone(),
+            };
+            self.push(
+                rel.name_range,
+                SiteKind::Relationship,
+                Some(target),
+                None,
+                None,
+                true,
+            );
+            self.relationship_sites(r, rel);
+        }
+    }
+
+    /// Both halves of a verbatim FK reference; a string FK names a table, an attribute FK
+    /// (`ForeignKey(User.id)`) a class.
+    fn fk_sites(&mut self, r: &Resolver, fk: &ForeignKeyRef) {
+        let Some((table_half, column_half)) = fk.halves else {
+            return;
+        };
+        let literal = self.lit(fk.range);
+        let (table, column) = r.fk(fk);
+        let chain = Some(span(table_half, column_half));
+        // `s.users.id`: the table half names `users`; the schema is not a site.
+        let table_half = self
+            .text(table_half)
+            .map_or(table_half, |t| last_dotted(table_half, t));
+        let table_kind = if literal.is_some() {
+            SiteKind::Table
+        } else {
+            SiteKind::Model
+        };
+        self.push(table_half, table_kind, table, literal, chain, false);
+        self.push(column_half, SiteKind::Column, column, literal, chain, false);
+    }
+
+    fn relationship_sites(&mut self, r: &Resolver, rel: &Relationship) {
+        // Only a string target is a site; `relationship(User)` is the Python LSP's.
+        if let Some(lit) = rel.target_range.and_then(|tr| self.lit(tr)) {
+            if let Some(text) = self.text(lit).filter(|t| is_dotted_ident(t)) {
+                let target = r
+                    .model(&rel.target_model)
+                    .or_else(|| r.model(short_name(text)));
+                let range = last_dotted(lit, text);
+                self.push(range, SiteKind::Model, target, Some(lit), Some(lit), false);
+            }
+        }
+        if let (Some(bp), Some(br)) = (&rel.back_populates, rel.back_populates_range) {
+            if let Some(lit) = self.lit(br) {
+                let target = with_model(r.state, &rel.target_model, |_, m| {
+                    m.relationship(bp).is_some()
+                })
+                .unwrap_or(false)
+                .then(|| SiteTarget::Relationship {
+                    model: rel.target_model.clone(),
+                    attr: bp.clone(),
+                });
+                self.push(lit, SiteKind::Relationship, target, Some(lit), None, false);
+            }
+        }
+        if let Some(lit) = rel.cascade_range.and_then(|cr| self.lit(cr)) {
+            self.cascade_sites(lit);
+        }
+        for sk in &rel.string_kwargs {
+            let lit = sk.content_range;
+            if sk.kwarg == "secondary" {
+                if is_dotted_ident(&sk.text) {
+                    let target = r.table(&sk.text);
+                    let range = last_dotted(lit, &sk.text);
+                    self.push(range, SiteKind::Table, target, Some(lit), Some(lit), false);
+                }
+                continue;
+            }
+            // Only chains headed by a model are references (`and_`, `func`, `remote` are not).
+            for mn in &sk.mentions {
+                let Some(model) = r.model(&mn.model) else {
+                    continue;
+                };
+                let chain = mn.attr_range.map(|a| span(mn.model_range, a));
+                self.push(
+                    mn.model_range,
+                    SiteKind::Model,
+                    Some(model),
+                    Some(lit),
+                    chain,
+                    false,
+                );
+                if let (Some(attr), Some(ar)) = (&mn.attr, mn.attr_range) {
+                    let (kind, target) = r.member(&mn.model, attr);
+                    self.push(ar, kind, target, Some(lit), chain, false);
+                }
+            }
+        }
+        for fr in &rel.string_fk_refs {
+            let Some(lit) = rel
+                .string_kwargs
+                .iter()
+                .find(|sk| sk.kwarg == "foreign_keys" && contains(sk.content_range, fr.model_range))
+                .map(|sk| sk.content_range)
+            else {
+                continue;
+            };
+            let chain = Some(span(fr.model_range, fr.column_range));
+            let model = r.model(&fr.model);
+            self.push(
+                fr.model_range,
+                SiteKind::Model,
+                model,
+                Some(lit),
+                chain,
+                false,
+            );
+            let (kind, target) = r.member(&fr.model, &fr.column);
+            self.push(fr.column_range, kind, target, Some(lit), chain, false);
+        }
+    }
+
+    /// One Keyword site per comma-separated cascade token that is a known one.
+    fn cascade_sites(&mut self, lit: Range) {
+        let Some(text) = self.text(lit) else {
+            return;
+        };
+        let mut offset = 0usize;
+        for part in text.split(',') {
+            let token = part.trim();
+            if CASCADE_TOKENS.iter().any(|(t, _)| *t == token) {
+                let lead = part.len() - part.trim_start().len();
+                let start_col = lit.start_col + (offset + lead) as u32;
+                let range = Range {
+                    start_col,
+                    end_col: start_col + token.len() as u32,
+                    ..lit
+                };
+                self.push(range, SiteKind::Keyword, None, Some(lit), None, false);
+            }
+            offset += part.len() + 1;
+        }
+    }
+
+    fn core_table_sites(&mut self, r: &Resolver, tables: &[CoreTable]) {
+        for t in tables {
+            if let Some(lit) = self.lit(t.name_range) {
+                let target = r
+                    .table(&t.name)
+                    .unwrap_or_else(|| SiteTarget::Table(t.name.clone()));
+                self.push(lit, SiteKind::Table, Some(target), Some(lit), None, true);
+            }
+            for fk in t.columns.iter().filter_map(|c| c.foreign_key.as_ref()) {
+                self.fk_sites(r, fk);
+            }
+        }
+    }
+
+    fn migration_sites(&mut self, r: &Resolver, mf: &MigrationFile) {
+        if let (Some(id), Some(lit)) = (&mf.revision, mf.revision_range.and_then(|rr| self.lit(rr)))
+        {
+            let target = Some(SiteTarget::Revision(id.clone()));
+            self.push(lit, SiteKind::Revision, target, Some(lit), None, true);
+        }
+        for rf in mf.down_revision_refs.iter().chain(&mf.depends_on_refs) {
+            if let Some(lit) = self.lit(rf.range) {
+                let target = r.revision(&rf.id);
+                self.push(lit, SiteKind::Revision, target, Some(lit), None, false);
+            }
+        }
+        for op in &mf.op_calls {
+            self.op_sites(r, op);
+        }
+    }
+
+    fn op_sites(&mut self, r: &Resolver, op: &OpCall) {
+        for t in op.table_name.iter().chain(&op.referent_table) {
+            self.op_table_site(r, t);
+        }
+        let table = op.table_name.as_ref().map(|t| t.name.as_str());
+        let own = op_column_mentions(op)
+            .chain(op.column_refs.iter().map(|c| (c.name.as_str(), c.range)))
+            .map(|c| (table, c));
+        let referent = op.referent_table.as_ref().map(|t| t.name.as_str());
+        let remote = op
+            .remote_columns
+            .iter()
+            .map(|c| (referent, (c.name.as_str(), c.range)));
+        for (table, (name, range)) in own.chain(remote) {
+            let Some(lit) = self.lit(range) else {
+                continue;
+            };
+            let target = table.and_then(|t| r.table_column(t, name));
+            self.push(lit, SiteKind::Column, target, Some(lit), None, false);
+        }
+        for fk in &op.foreign_keys {
+            self.fk_sites(r, fk);
+        }
+    }
+
+    fn op_table_site(&mut self, r: &Resolver, t: &TableRef) {
+        if let Some(lit) = self.lit(t.range) {
+            let target = r.table(&t.name);
+            self.push(lit, SiteKind::Table, target, Some(lit), None, false);
+        }
+    }
+
+    // ── Tree scans ───────────────────────────────────────────────────────────
+
+    /// Sites the facts carry no range for: `__tablename__` values, column name strings,
+    /// `lazy=` values, annotation strings, `association_proxy` / `@validates` arguments and Core
+    /// `Column("c")` names. One walk collects the candidate nodes.
+    fn tree_sites(
+        &mut self,
+        r: &Resolver,
+        tree: &Tree,
+        models: &[Model],
+        mixins: &[Mixin],
+        core: &[CoreTable],
+    ) {
+        let src: &'s [u8] = self.src.as_bytes();
+        let mut types: Vec<Node> = Vec::new();
+        let mut calls: Vec<(&str, Node)> = Vec::new();
+        let mut tablenames: Vec<Range> = Vec::new();
+        walk(tree.root_node(), |n| match n.kind() {
+            "type" => types.push(n),
+            "call" => {
+                let name = n
+                    .child_by_field_name("function")
+                    .map(|f| short_name(node_text(f, src)))
+                    .unwrap_or("");
+                if SCANNED_CALLS.contains(&name) {
+                    calls.push((name, n));
+                }
+            }
+            "assignment" => {
+                let is_tablename = n
+                    .child_by_field_name("left")
+                    .is_some_and(|l| node_text(l, src) == "__tablename__");
+                if let Some(rhs) = n
+                    .child_by_field_name("right")
+                    .filter(|v| is_tablename && v.kind() == "string")
+                {
+                    tablenames.push(ts_range(rhs));
+                }
+            }
+            _ => {}
+        });
+
+        let mut strings: Vec<Range> = Vec::new();
+        for ty in types {
+            walk(ty, |n| {
+                if n.kind() == "string" {
+                    strings.push(ts_range(n));
+                }
+            });
+        }
+        let strings: Vec<Range> = strings.into_iter().filter_map(|s| self.lit(s)).collect();
+        for lit in strings {
+            let Some(text) = self.text(lit).filter(|t| is_dotted_ident(t)) else {
+                continue;
+            };
+            if let Some(target) = r.model(short_name(text)) {
+                let range = last_dotted(lit, text);
+                self.push(
+                    range,
+                    SiteKind::Model,
+                    Some(target),
+                    Some(lit),
+                    Some(lit),
+                    false,
+                );
+            }
+        }
+
+        let tablenames: Vec<Range> = tablenames.into_iter().filter_map(|t| self.lit(t)).collect();
+        for lit in tablenames {
+            // The innermost class holding the assignment owns it.
+            let owner = models
+                .iter()
+                .filter(|m| contains(m.full_range, lit))
+                .max_by_key(|m| start(m.full_range));
+            if let Some(m) = owner {
+                let target = Some(SiteTarget::Model(m.name.clone()));
+                self.push(lit, SiteKind::Table, target, Some(lit), None, true);
+            }
+        }
+
+        let index = CallIndex::new(models, mixins, core);
+        for (name, call) in calls {
+            match name {
+                "mapped_column" | "Column" => self.column_call_sites(call, &index),
+                "relationship" | "relation" => self.lazy_site(call),
+                "association_proxy" => self.proxy_sites(r, call, &index),
+                _ => self.validates_sites(call, &index),
+            }
+        }
+    }
+
+    /// `mapped_column("db")` / `Column("db")` / `name="db"` of a model or mixin column, and the
+    /// name of a Core table's `Column("c")`.
+    fn column_call_sites(&mut self, call: Node, index: &CallIndex) {
+        let cr = ts_range(call);
+        let first = positional(call)
+            .into_iter()
+            .next()
+            .filter(|a| a.kind() == "string");
+        if let Some((owner, col)) = enclosing(&index.columns, cr).copied() {
+            let named = kwarg(call, "name", self.src.as_bytes()).filter(|v| v.kind() == "string");
+            let lits: Vec<Range> = first
+                .iter()
+                .chain(&named)
+                .filter_map(|n| self.lit(ts_range(*n)))
+                .collect();
+            for lit in lits {
+                let target = SiteTarget::Column {
+                    model: owner.to_string(),
+                    attr: col.name.clone(),
+                };
+                self.push(lit, SiteKind::Column, Some(target), Some(lit), None, true);
+            }
+            return;
+        }
+        let hit = index.core.get(&range_key(cr)).copied();
+        let Some((table, column)) = hit else {
+            return;
+        };
+        let name = positional(call).into_iter().find(|a| a.kind() == "string");
+        if let Some(lit) = name.and_then(|n| self.lit(ts_range(n))) {
+            let target = SiteTarget::CoreColumn {
+                table: table.name.clone(),
+                column: column.name.clone(),
+            };
+            self.push(lit, SiteKind::Column, Some(target), Some(lit), None, true);
+        }
+    }
+
+    /// `lazy="..."` of a relationship call, when it is a known loading strategy.
+    fn lazy_site(&mut self, call: Node) {
+        let value = kwarg(call, "lazy", self.src.as_bytes()).filter(|v| v.kind() == "string");
+        let Some(lit) = value.and_then(|v| self.lit(ts_range(v))) else {
+            return;
+        };
+        if self
+            .text(lit)
+            .is_some_and(|t| LAZY_VALUES.iter().any(|(v, _)| *v == t))
+        {
+            self.push(lit, SiteKind::Keyword, None, Some(lit), None, false);
+        }
+    }
+
+    /// `association_proxy("rel", "attr")`: `rel` on the owning model, `attr` on rel's target.
+    fn proxy_sites(&mut self, r: &Resolver, call: Node, index: &CallIndex) {
+        let Some((m, proxy)) = enclosing(&index.proxies, ts_range(call)).copied() else {
+            return;
+        };
+        let args = positional(call);
+        let lit_at = |i: usize| {
+            args.get(i)
+                .filter(|a| a.kind() == "string")
+                .and_then(|a| self.lit(ts_range(*a)))
+        };
+        let (rel_lit, attr_lit) = (lit_at(0), lit_at(1));
+        let rel = m.relationship(&proxy.relationship);
+        if let Some(lit) = rel_lit {
+            let target = rel.map(|_| SiteTarget::Relationship {
+                model: m.name.clone(),
+                attr: proxy.relationship.clone(),
+            });
+            self.push(lit, SiteKind::Relationship, target, Some(lit), None, false);
+        }
+        if let Some(lit) = attr_lit {
+            let (kind, target) = match rel {
+                Some(rel) => r.member(&rel.target_model, &proxy.attribute),
+                None => (SiteKind::Column, None),
+            };
+            self.push(lit, kind, target, Some(lit), None, false);
+        }
+    }
+
+    /// `@validates("a", "b")` names: columns or relationships of the decorated method's model.
+    fn validates_sites(&mut self, call: Node, index: &CallIndex) {
+        let Some(m) = enclosing(&index.validators, ts_range(call)).copied() else {
+            return;
+        };
+        for arg in positional(call)
+            .into_iter()
+            .filter(|a| a.kind() == "string")
+        {
+            let Some(lit) = self.lit(ts_range(arg)) else {
+                continue;
+            };
+            let Some(text) = self.text(lit) else {
+                continue;
+            };
+            let (kind, target) = unpack(member_of(m, text));
+            self.push(lit, kind, target, Some(lit), None, false);
+        }
+    }
+}
+
+/// Per-file lookup tables for the call scan, built once so each call costs a binary search or a
+/// hash lookup instead of a pass over every column, proxy and method of the file.
+struct CallIndex<'a> {
+    /// Model and mixin columns by `full_range`, sorted by start.
+    columns: Vec<(Range, (&'a str, &'a Column))>,
+    /// Core columns by `range`.
+    core: HashMap<(u32, u32, u32, u32), (&'a CoreTable, &'a CoreTableColumn)>,
+    /// Association proxies by `full_range`, sorted by start.
+    proxies: Vec<(Range, (&'a Model, &'a AssociationProxy))>,
+    /// Models by the `full_range` of each `@validates` method, sorted by start.
+    validators: Vec<(Range, &'a Model)>,
+}
+
+impl<'a> CallIndex<'a> {
+    fn new(models: &'a [Model], mixins: &'a [Mixin], core: &'a [CoreTable]) -> Self {
+        let mut columns: Vec<(Range, (&str, &Column))> = models
+            .iter()
+            .flat_map(|m| {
+                m.columns
+                    .values()
+                    .filter(|c| contains(m.full_range, c.name_range))
+                    .map(|c| (c.full_range, (m.name.as_str(), c)))
+            })
+            .chain(mixins.iter().flat_map(|m| {
+                m.attributes
+                    .columns
+                    .values()
+                    .filter(|c| contains(m.full_range, c.name_range))
+                    .map(|c| (c.full_range, (m.name.as_str(), c)))
+            }))
+            .collect();
+        columns.sort_by_key(|(r, _)| start(*r));
+
+        let mut core_map = HashMap::new();
+        for t in core {
+            for c in &t.columns {
+                core_map.entry(range_key(c.range)).or_insert((t, c));
+            }
+        }
+
+        let mut proxies: Vec<(Range, (&Model, &AssociationProxy))> = models
+            .iter()
+            .flat_map(|m| {
+                m.association_proxies
+                    .iter()
+                    .map(move |p| (p.full_range, (m, p)))
+            })
+            .collect();
+        proxies.sort_by_key(|(r, _)| start(*r));
+
+        let mut validators: Vec<(Range, &Model)> = models
+            .iter()
+            .flat_map(|m| {
+                m.methods
+                    .iter()
+                    .filter(|md| md.decorators.iter().any(|d| d.contains("validates(")))
+                    .map(move |md| (md.full_range, m))
+            })
+            .collect();
+        validators.sort_by_key(|(r, _)| start(*r));
+
+        Self {
+            columns,
+            core: core_map,
+            proxies,
+            validators,
+        }
+    }
+}
+
+fn range_key(r: Range) -> (u32, u32, u32, u32) {
+    (r.start_line, r.start_col, r.end_line, r.end_col)
+}
+
+/// The entry of `sorted` (ordered by range start, ranges not nested) whose range contains `inner`:
+/// the last one starting at or before it.
+fn enclosing<T>(sorted: &[(Range, T)], inner: Range) -> Option<&T> {
+    let i = sorted.partition_point(|(r, _)| start(*r) <= start(inner));
+    let (r, t) = sorted.get(i.checked_sub(1)?)?;
+    contains(*r, inner).then_some(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLOG: &str = r#"from sqlalchemy import ForeignKey, String
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    posts: Mapped[list["Post"]] = relationship(back_populates="author")
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column("post_title", String(50))
+    created_at: Mapped[int] = mapped_column()
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    ghost_id: Mapped[int] = mapped_column(ForeignKey("ghosts.id"))
+    author: Mapped["User"] = relationship(
+        "pkg.mod.User",
+        back_populates="posts",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="Post.created_at.desc()",
+    )
+"#;
+
+    const CORE: &str = r#"from sqlalchemy import Column, ForeignKey, Integer, MetaData, Table
+
+metadata = MetaData()
+
+post_tags = Table(
+    "post_tags",
+    metadata,
+    Column("post_id", Integer, ForeignKey("posts.id")),
+    Column("tag", Integer),
+)
+"#;
+
+    const MIG_R0: &str = "from alembic import op\n\nrevision = \"r0\"\ndown_revision = None\n";
+
+    const MIG_R1: &str = r#"from alembic import op
+
+revision = "r1"
+down_revision = "r0"
+
+
+def upgrade():
+    op.create_foreign_key(None, "posts", "users", ["author_id"], ["id"])
+"#;
+
+    fn parse(src: &str) -> Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        parser.parse(src, None).unwrap()
+    }
+
+    fn index_py(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse(src);
+        let (models, mixins) =
+            crate::parsing::extractor::extract_classes(src, &tree, &dashmap::DashMap::new());
+        let u: Uri = path.parse().unwrap();
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_file(&u, models);
+        state.update_mixins(&u, mixins);
+        state.update_facts(&u, crate::parsing::facts::extract_file_facts(src, &tree));
+        u
+    }
+
+    fn index_mig(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse(src);
+        let mf = crate::alembic::extractor::extract_migration(src, &tree, None).unwrap();
+        let u: Uri = path.parse().unwrap();
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_migration(&u, mf);
+        u
+    }
+
+    /// Range of `word` inside the first occurrence of `ctx` in `src`.
+    fn at(src: &str, ctx: &str, word: &str) -> Range {
+        let idx = src.find(ctx).expect("ctx in source") + ctx.find(word).expect("word in ctx");
+        let line = src[..idx].matches('\n').count() as u32;
+        let col = (idx - src[..idx].rfind('\n').map_or(0, |n| n + 1)) as u32;
+        Range {
+            start_line: line,
+            start_col: col,
+            end_line: line,
+            end_col: col + word.len() as u32,
+        }
+    }
+
+    fn site(sites: &[RefSite], r: Range) -> &RefSite {
+        sites
+            .iter()
+            .find(|s| s.range == r)
+            .unwrap_or_else(|| panic!("no site at {r:?} in {sites:#?}"))
+    }
+
+    fn column(model: &str, attr: &str) -> Option<SiteTarget> {
+        Some(SiteTarget::Column {
+            model: model.into(),
+            attr: attr.into(),
+        })
+    }
+
+    fn model(name: &str) -> Option<SiteTarget> {
+        Some(SiteTarget::Model(name.into()))
+    }
+
+    fn assert_sorted_disjoint(sites: &[RefSite]) {
+        for w in sites.windows(2) {
+            assert!(
+                end(w[0].range) <= start(w[1].range),
+                "overlap or disorder: {:?} then {:?}",
+                w[0],
+                w[1]
+            );
+        }
+    }
+
+    fn blog() -> (WorkspaceState, Uri, Vec<RefSite>) {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///app/models.py", BLOG);
+        let sites = file_sites(&u, &state);
+        (state, u, sites)
+    }
+
+    #[test]
+    fn fk_string_halves_resolve_to_table_model_and_column() {
+        let (_, _, sites) = blog();
+        let lit = at(BLOG, "\"users.id\"", "users.id");
+        let table = site(&sites, at(BLOG, "\"users.id\"", "users"));
+        assert_eq!(table.kind, SiteKind::Table);
+        assert_eq!(table.target, model("User"));
+        assert_eq!(table.chain, Some(lit));
+        assert_eq!(table.literal, Some(lit));
+        assert!(!table.declaration);
+        let col = site(&sites, at(BLOG, "\"users.id\"", "id"));
+        assert_eq!(col.kind, SiteKind::Column);
+        assert_eq!(col.target, column("User", "id"));
+        assert_eq!(col.chain, Some(lit));
+        assert_eq!(col.literal, Some(lit));
+    }
+
+    #[test]
+    fn unresolved_fk_keeps_both_sites_without_target() {
+        let (_, _, sites) = blog();
+        let table = site(&sites, at(BLOG, "\"ghosts.id\"", "ghosts"));
+        assert_eq!((table.kind, table.target.clone()), (SiteKind::Table, None));
+        let col = site(&sites, at(BLOG, "\"ghosts.id\"", "id"));
+        assert_eq!((col.kind, col.target.clone()), (SiteKind::Column, None));
+    }
+
+    #[test]
+    fn relationship_strings_yield_model_member_and_keyword_sites() {
+        let (_, _, sites) = blog();
+        // Dotted target: only the class segment is a site.
+        let target = site(&sites, at(BLOG, "\"pkg.mod.User\"", "User"));
+        assert_eq!(
+            (target.kind, target.target.clone()),
+            (SiteKind::Model, model("User"))
+        );
+        assert_eq!(
+            target.literal,
+            Some(at(BLOG, "\"pkg.mod.User\"", "pkg.mod.User"))
+        );
+        let pkg = at(BLOG, "\"pkg.mod.User\"", "pkg");
+        assert!(sites.iter().all(|s| start(s.range) != start(pkg)));
+
+        let bp = site(&sites, at(BLOG, "back_populates=\"posts\"", "posts"));
+        assert_eq!(bp.kind, SiteKind::Relationship);
+        assert_eq!(
+            bp.target,
+            Some(SiteTarget::Relationship {
+                model: "User".into(),
+                attr: "posts".into()
+            })
+        );
+
+        for token in ["all", "delete-orphan"] {
+            let s = site(&sites, at(BLOG, "\"all, delete-orphan\"", token));
+            assert_eq!(
+                (s.kind, s.target.clone()),
+                (SiteKind::Keyword, None),
+                "{token}"
+            );
+        }
+        let lazy = site(&sites, at(BLOG, "\"selectin\"", "selectin"));
+        assert_eq!((lazy.kind, lazy.target.clone()), (SiteKind::Keyword, None));
+
+        let chain = at(BLOG, "\"Post.created_at", "Post.created_at");
+        let head = site(&sites, at(BLOG, "\"Post.created_at", "Post"));
+        assert_eq!(
+            (head.kind, head.target.clone()),
+            (SiteKind::Model, model("Post"))
+        );
+        assert_eq!(head.chain, Some(chain));
+        let attr = site(&sites, at(BLOG, "\"Post.created_at", "created_at"));
+        assert_eq!(attr.kind, SiteKind::Column);
+        assert_eq!(attr.target, column("Post", "created_at"));
+        assert_eq!(attr.chain, Some(chain));
+        let desc = at(BLOG, "created_at.desc", "desc");
+        assert!(sites.iter().all(|s| start(s.range) != start(desc)));
+    }
+
+    #[test]
+    fn declarations_and_annotation_strings_are_sites() {
+        let (_, _, sites) = blog();
+        let tn = site(&sites, at(BLOG, "__tablename__ = \"users\"", "users"));
+        assert_eq!(
+            (tn.kind, tn.target.clone()),
+            (SiteKind::Table, model("User"))
+        );
+        assert!(tn.declaration);
+        assert_eq!(tn.literal, Some(tn.range));
+
+        let class = site(&sites, at(BLOG, "class User(", "User"));
+        assert_eq!(
+            (class.kind, class.target.clone()),
+            (SiteKind::Model, model("User"))
+        );
+        assert!(class.declaration);
+        assert_eq!(class.literal, None);
+
+        let ann = site(&sites, at(BLOG, "Mapped[\"User\"]", "User"));
+        assert_eq!(
+            (ann.kind, ann.target.clone()),
+            (SiteKind::Model, model("User"))
+        );
+        assert!(ann.literal.is_some() && !ann.declaration);
+        let list = site(&sites, at(BLOG, "list[\"Post\"]", "Post"));
+        assert_eq!(list.target, model("Post"));
+
+        let attr = site(&sites, at(BLOG, "    title:", "title"));
+        assert_eq!(
+            (attr.kind, attr.target.clone()),
+            (SiteKind::Column, column("Post", "title"))
+        );
+        assert!(attr.declaration && attr.literal.is_none());
+        let db = site(&sites, at(BLOG, "\"post_title\"", "post_title"));
+        assert_eq!(
+            (db.kind, db.target.clone()),
+            (SiteKind::Column, column("Post", "title"))
+        );
+        assert!(db.declaration);
+
+        let rel = site(&sites, at(BLOG, "    author:", "author"));
+        assert_eq!(rel.kind, SiteKind::Relationship);
+        assert!(rel.declaration);
+    }
+
+    #[test]
+    fn core_table_names_and_fks_are_sites() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/models.py", BLOG);
+        let u = index_py(&state, "file:///app/tables.py", CORE);
+        let sites = file_sites(&u, &state);
+        assert_sorted_disjoint(&sites);
+        let name = site(&sites, at(CORE, "\"post_tags\"", "post_tags"));
+        assert_eq!(name.kind, SiteKind::Table);
+        assert_eq!(name.target, Some(SiteTarget::Table("post_tags".into())));
+        assert!(name.declaration);
+        let col = site(&sites, at(CORE, "\"tag\"", "tag"));
+        assert_eq!(
+            col.target,
+            Some(SiteTarget::CoreColumn {
+                table: "post_tags".into(),
+                column: "tag".into()
+            })
+        );
+        assert!(col.declaration);
+        let fk = site(&sites, at(CORE, "\"posts.id\"", "posts"));
+        assert_eq!(
+            (fk.kind, fk.target.clone()),
+            (SiteKind::Table, model("Post"))
+        );
+        let fk_col = site(&sites, at(CORE, "\"posts.id\"", "id"));
+        assert_eq!(fk_col.target, column("Post", "id"));
+    }
+
+    #[test]
+    fn migration_revisions_tables_and_columns_are_sites() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/models.py", BLOG);
+        index_mig(&state, "file:///app/versions/r0.py", MIG_R0);
+        let u = index_mig(&state, "file:///app/versions/r1.py", MIG_R1);
+        let sites = file_sites(&u, &state);
+        assert_sorted_disjoint(&sites);
+
+        let own = site(&sites, at(MIG_R1, "\"r1\"", "r1"));
+        assert_eq!(own.kind, SiteKind::Revision);
+        assert_eq!(own.target, Some(SiteTarget::Revision("r1".into())));
+        assert!(own.declaration);
+        let parent = site(&sites, at(MIG_R1, "\"r0\"", "r0"));
+        assert_eq!(parent.target, Some(SiteTarget::Revision("r0".into())));
+        assert!(!parent.declaration);
+
+        let posts = site(&sites, at(MIG_R1, "\"posts\"", "posts"));
+        assert_eq!(
+            (posts.kind, posts.target.clone()),
+            (SiteKind::Table, model("Post"))
+        );
+        let users = site(&sites, at(MIG_R1, "\"users\"", "users"));
+        assert_eq!(
+            (users.kind, users.target.clone()),
+            (SiteKind::Table, model("User"))
+        );
+        let local = site(&sites, at(MIG_R1, "\"author_id\"", "author_id"));
+        assert_eq!(local.kind, SiteKind::Column);
+        assert_eq!(local.target, column("Post", "author_id"));
+        let remote = site(&sites, at(MIG_R1, "[\"id\"]", "id"));
+        assert_eq!(
+            (remote.kind, remote.target.clone()),
+            (SiteKind::Column, column("User", "id"))
+        );
+    }
+
+    #[test]
+    fn unknown_parent_revision_is_unresolved() {
+        let state = WorkspaceState::new();
+        let u = index_mig(&state, "file:///app/versions/r1.py", MIG_R1);
+        let sites = file_sites(&u, &state);
+        let parent = site(&sites, at(MIG_R1, "\"r0\"", "r0"));
+        assert_eq!(
+            (parent.kind, parent.target.clone()),
+            (SiteKind::Revision, None)
+        );
+    }
+
+    #[test]
+    fn sites_are_sorted_and_disjoint() {
+        let (_, _, sites) = blog();
+        assert!(sites.len() > 20, "{sites:#?}");
+        assert_sorted_disjoint(&sites);
+    }
+
+    #[test]
+    fn unindexed_file_has_no_sites() {
+        let state = WorkspaceState::new();
+        let u: Uri = "file:///nowhere.py".parse().unwrap();
+        assert!(file_sites(&u, &state).is_empty());
+    }
 }

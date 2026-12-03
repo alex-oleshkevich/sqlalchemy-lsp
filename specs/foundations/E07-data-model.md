@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.4   ·   **Last updated:** 2026-12-03
+> **Version:** 0.6   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** The in-memory shapes the whole server reads — the model, column, relationship, and Alembic facts, plus the workspace index that joins them. Every feature reads these structures; none re-parses.
 >
@@ -312,6 +312,36 @@ pub struct RevisionRef { pub id: String, pub range: Range }
 
 `down_revision` (the enum) stays the semantic value; `down_revision_refs` is the positional view features navigate. See [F17](../features/F17-alembic-navigation.md), [F20](../features/F20-model-migration-consistency.md).
 
+**REQ-DATA-09b — `OpCall` records the column lists and FK references of constraint and index operations.**
+
+```rust
+// src/alembic/mod.rs — additions (epic sqlalchemy-lsp-4mm)
+pub struct OpCall {
+    // …fields above…
+    /// Column-name strings naming columns of `table_name`: `create_index` / `create_unique_constraint` /
+    /// `create_primary_key` column lists, `create_foreign_key` `local_cols`; inside `create_table`:
+    /// `ForeignKeyConstraint` local column lists and `UniqueConstraint` / `PrimaryKeyConstraint` /
+    /// `Index` column strings.
+    pub column_refs: Vec<OpColumn>,
+    /// `create_foreign_key` `remote_cols`: columns of `referent_table`.
+    pub remote_columns: Vec<OpColumn>,
+    /// FK references inside the op: `ForeignKey("t.c")` in a `Column(...)` of `create_table` /
+    /// `add_column` (incl. batch), and `ForeignKeyConstraint` refcolumns inside `create_table`.
+    pub foreign_keys: Vec<ForeignKeyRef>,
+}
+```
+
+`OpColumn` ranges are content ranges (no quotes). `foreign_keys` has the model-FK shape of REQ-DATA-04, `halves` included. Argument slots, with the batch form (`batch_op.*`) dropping the table argument:
+
+| Operation | `column_refs` | `remote_columns` | Table |
+|---|---|---|---|
+| `create_index` | positional 2 (batch 1) or `columns=` | — | `table_name` = positional 1 or `table_name=`; batch table in a batch call |
+| `create_unique_constraint`, `create_primary_key` | positional 2 (batch 1) or `columns=` | — | as above |
+| `create_foreign_key` | `local_cols`: positional 3 (batch 2) or `local_cols=` | `remote_cols`: positional 4 (batch 3) or `remote_cols=` | source = `table_name`; referent = `referent_table` |
+| `create_table` | `ForeignKeyConstraint` local lists; `UniqueConstraint` / `PrimaryKeyConstraint` / `Index` column strings | — | positional 0 |
+
+`drop_index` takes its table from positional 1 or `table_name=`, the same as `create_index`.
+
 ### 5.7 The workspace index
 
 All of the facts above live in one shared struct — the **workspace index** — behind seven `DashMap`s for lock-free concurrent reads.
@@ -387,6 +417,65 @@ pub struct FileFacts {
 
 The new fields carry neutral values until the extractor fills them; the shapes above are the contract the feature layer reads.
 
+### 5.9 The reference-site read model
+
+Several features need the same answer: which names in a file refer to a model, table, column, relationship, or revision, and what each one resolves to. `query::file_sites` computes it on demand from the facts above plus tree scans for literals the facts do not range. It is a **read model**: nothing is stored in `WorkspaceState`, and every call reads the live index.
+
+**REQ-DATA-16 — `query::file_sites` enumerates a file's reference sites, sorted and non-overlapping, each resolved against the live index.**
+
+```rust
+// src/query.rs
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SiteTarget {
+    Model(String),                              // ORM class name (models and mixins)
+    Table(String),                              // a table with no ORM model (Core `Table(...)`)
+    Column { model: String, attr: String },     // attribute name on the model the site resolves to
+    Relationship { model: String, attr: String },
+    CoreColumn { table: String, column: String },
+    Revision(String),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteKind { Model, Table, Column, Relationship, Revision, Keyword }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefSite {
+    pub range: Range,               // byte columns: exactly the name (`users`, `id`, `User`)
+    pub kind: SiteKind,
+    pub target: Option<SiteTarget>, // None = unresolved; Keyword sites are always None
+    pub chain: Option<Range>,       // whole dotted reference (`users.id`, `Post.created_at`) when larger than `range`
+    pub literal: Option<Range>,     // content range of the enclosing string; None for identifier sites
+    pub declaration: bool,          // the site declares its target
+}
+pub fn file_sites(uri: &Uri, state: &WorkspaceState) -> Vec<RefSite>; // empty when the file is not indexed
+pub const CASCADE_TOKENS: &[(&str, &str)];
+pub const LAZY_VALUES: &[(&str, &str)];
+```
+
+`kind` says what the site names syntactically. `target` says what it resolves to, so a table half that a model maps has kind `Table` and target `Model(m)`. Coverage:
+
+| Site | Kind → target | `declaration` |
+|---|---|---|
+| Model / mixin class name; column / relationship attribute name (models and mixins) | `Model` → `Model`; `Column` / `Relationship` → own attr | yes |
+| `__tablename__ = "users"` value | `Table` → `Model(own)` | yes |
+| `mapped_column("db")` / `Column("db")` first positional, `name="db"` | `Column` → own attr | yes |
+| FK string — model and mixin columns, `TableArg.referred_columns`, Core table column FKs, `OpCall.foreign_keys` | table half `Table` → `Model(m)` via `resolve_fk_target`, else `Table(t)` for a Core table, else none; column half `Column` → `Column{m, attr}` / `CoreColumn` / none; `chain` = `table.column` | no |
+| Attribute-form FK `ForeignKey(User.id)` | identifier sites: `Model`, `Column`; `literal` none | no |
+| `TableArg.columns` strings | `Column` → own attr by attribute or DB name (`name_range` is not a site) | no |
+| `relationship` target string (`last_segment` of a dotted path) | `Model` | no |
+| `back_populates` value | `Relationship` → `Relationship{target, value}` | no |
+| `secondary` string | `Table` → `Model(m)` via `model_for_table`, else `Table(t)`, else none | no |
+| Mentions in other string kwargs and `string_fk_refs` | model half `Model`; attr half `Column` / `Relationship`; `chain` = `Model.attr` | no |
+| `cascade` tokens in `CASCADE_TOKENS`; `lazy` value in `LAZY_VALUES` | `Keyword` → none | no |
+| `Mapped["User"]`, `Mapped[list["User"]]`, `Optional["User"]` strings naming a model | `Model` | no |
+| `association_proxy("rel", "attr")` | `Relationship{own, rel}`; attr on the rel's target model | no |
+| `@validates("a", …)` arguments | `Column` / `Relationship` → own attr | no |
+| Core `Table("t", …)` name; its `Column("c")` names | `Table` → `Table(t)` (or `Model(m)` when a model maps `t`); `CoreColumn{t, c}` | yes |
+| `op.*` `table_name` / `referent_table` | `Table` → `Model(m)` / `Table(t)` / none | no |
+| `op.*` `column_name`, `new_column_name`, `create_table` columns, `column_refs` | `Column` → on the op table's model by DB name | no |
+| `op.*` `remote_columns` | `Column` → on the referent table's model by DB name | no |
+| `revision_range`; `down_revision_refs` / `depends_on_refs` | `Revision(own)`; `Revision(id)`, none when the id is not in `revision_index` | own revision only |
+
+Readers: [F22](../features/F22-semantic-tokens.md), [F23](../features/F23-document-highlight.md), [F24](../features/F24-selection-range.md), [F25](../features/F25-type-hierarchy.md). `CASCADE_TOKENS` and `LAZY_VALUES` are the closed vocabularies that completion ([F03](../features/F03-completions.md)) offers and keyword sites match.
+
 ## 7. Visualizations
 
 The index is a join. One foreign-key string fans out through the two reverse indexes to the model it targets, without re-parsing anything.
@@ -461,6 +550,8 @@ When you hover `Post.author_id`, the hover feature reads the `Column`, sees the 
 
 ## 17. Changelog
 
+- **2026-12-03** — v0.6: REQ-DATA-09b adds `OpCall.column_refs`, `remote_columns` and `foreign_keys`, and records `create_index`'s table. §5.9 / REQ-DATA-16 adds the `query::file_sites` reference-site read model (`RefSite`, `SiteKind`, `SiteTarget`, `CASCADE_TOKENS`, `LAZY_VALUES`); it is computed per request and not stored. Bead `sqlalchemy-lsp-4mm`.
+- **2026-12-03** — REQ-DATA-09b: `drop_index` records its table from positional 1 as well as `table_name=` (the Alembic signature `drop_index(index_name, table_name=None)`).
 - **2026-12-03** — REQ-DATA-04: `ForeignKeyRef.halves` — source ranges of the table and column halves. `TableArg.referred_columns` is now `Vec<ForeignKeyRef>` (raw text, halves and range per referred column).
 - **2026-12-01** — REQ-DATA-11/12: `revision_index` tracks the owning file. `WorkspaceState::remove_migration(uri)` (used by pass 1 when a file stops being a migration, and by `remove_file`) and `update_migration` drop a revision only when that URI owns it and restore it from another file defining the same revision (lowest URI). The first definer keeps ownership. Added `OpCall.referent_table` (`create_foreign_key`'s referent table).
 - **2026-12-01** — `parse_trees` holds trees for open files only, in both the LSP and the `check` scan; every consumer goes through `WorkspaceState::tree_for`, which reparses a file whose tree was dropped (octo `check` peak RSS 289 MiB → 36 MiB).

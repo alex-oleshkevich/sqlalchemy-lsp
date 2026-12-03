@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.3   ·   **Last updated:** 2026-12-01
+> **Version:** 0.5   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** How `sqlalchemy-lsp` reaches its first-class editors — a Zed extension, plus Helix, Neovim, and VS Code configuration — and the shared launch contract every one of them uses, layered alongside the user's Python language server.
 >
@@ -24,6 +24,7 @@ This spec covers:
 - A WASM Zed extension that ships in-repo under `editors/zed/`, plus its `install-`/`package-` scripts.
 - Helix (`languages.toml` merge), Neovim (`vim.lsp.config` Lua), and a bespoke VS Code (TypeScript/npm) extension.
 - The companion layering rule: our server always runs alongside the user's Python LSP, never instead of it.
+- The opt-in capabilities (`initializationOptions` `semanticTokens` / `typeHierarchy`) and their per-editor configuration (§5.9).
 - The full Zed marketplace submission checklist for the `zed-industries/extensions` registry.
 
 ## 2. Non-Goals / Out of Scope
@@ -75,7 +76,7 @@ Our facts live in Python source — models in `models/*.py`, migrations under `m
 
 **REQ-EDIT-03 — Advertise exactly the capabilities the features implement.**
 
-On `initialize`, the server advertises the capability set the `F01`–`F21` features back: incremental text sync (with `save`, no text), push **and** pull diagnostics (per-document and workspace-wide, [E01 REQ-ARCH-17](../foundations/E01-architecture.md#58-workspace-pull-diagnostics)), completion (trigger characters include `.` for `op.`), hover, signature help (retriggered on `)`), go-to-definition, find-references, rename (with prepare), workspace symbols (Alembic revisions), inlay hints, code actions (kinds `quickfix`, `refactor`, and `source.fixAll.sqlalchemy`, [F11](F11-code-actions.md)), code lens with `resolveProvider` ([F18](F18-code-lens.md)), document links without resolve ([F19](F19-document-links.md)), the `executeCommand` provider listing `sqlalchemy.showSchema` and `sqlalchemy.showMigrationGraph` ([F12](F12-schema-visualization.md)), and workspace-folder support with change notifications. Push is the server's model; pull clients are told to re-pull after each relink via `workspace/diagnostic/refresh` when they support it, and lens clients via `workspace/codeLens/refresh` ([E01 REQ-ARCH-13](../foundations/E01-architecture.md#56-protocol-conduct)). It negotiates `positionEncoding`, preferring UTF-8 (REQ-ARCH-10); under UTF-16 every position crossing the protocol is converted. The advertised set is the contract editors bind against; the [E29](../foundations/E29-e2e-testing.md) lifecycle journey pins it.
+On `initialize`, the server advertises the capability set the `F01`–`F25` features back: incremental text sync (with `save`, no text), push **and** pull diagnostics (per-document and workspace-wide, [E01 REQ-ARCH-17](../foundations/E01-architecture.md#58-workspace-pull-diagnostics)), completion (trigger characters include `.` for `op.`), hover, signature help (retriggered on `)`), go-to-definition, find-references, rename (with prepare), workspace symbols (Alembic revisions), inlay hints, code actions (kinds `quickfix`, `refactor`, and `source.fixAll.sqlalchemy`, [F11](F11-code-actions.md)), code lens with `resolveProvider` ([F18](F18-code-lens.md)), document links without resolve ([F19](F19-document-links.md)), document highlight ([F23](F23-document-highlight.md)), selection range ([F24](F24-selection-range.md)), the `executeCommand` provider listing `sqlalchemy.showSchema` and `sqlalchemy.showMigrationGraph` ([F12](F12-schema-visualization.md)), and workspace-folder support with change notifications. Semantic tokens ([F22](F22-semantic-tokens.md)) and type hierarchy ([F25](F25-type-hierarchy.md)) are advertised only when the client opts in through `initializationOptions` (§5.9). Push is the server's model; pull clients are told to re-pull after each relink via `workspace/diagnostic/refresh` when they support it, and lens clients via `workspace/codeLens/refresh` ([E01 REQ-ARCH-13](../foundations/E01-architecture.md#56-protocol-conduct)). It negotiates `positionEncoding`, preferring UTF-8 (REQ-ARCH-10); under UTF-16 every position crossing the protocol is converted. The advertised set is the contract editors bind against; the [E29](../foundations/E29-e2e-testing.md) lifecycle journey pins it.
 
 **REQ-EDIT-04 — Coexist with the primary Python language server.**
 
@@ -261,6 +262,59 @@ The `path = "editors/zed"` key is what points the registry at our in-repo extens
 
 Any editor that can spawn a command and speak LSP can run the server through the generic path: it launches `sqlalchemy-lsp lsp --stdio` and attaches it to Python with the §5.1 root markers. There is no extension to install. This is the contract every non-first-class editor uses, and the fallback VS Code path for users who prefer a community generic-LSP bridge over the bespoke extension.
 
+### 5.9 Opt-in capabilities (`initializationOptions`)
+
+Two capabilities would displace the Python LSP in VS Code, which asks a single provider for them. They are therefore off unless the client sends `initializationOptions`:
+
+```json
+{ "semanticTokens": true, "typeHierarchy": true }
+```
+
+**REQ-EDIT-08 — `semanticTokens` and `typeHierarchy` are opt-in `initializationOptions` booleans; each editor passes them its own way.**
+
+Both keys default to `false`. Unknown keys are ignored, and a malformed value means the default ([F22 REQ-SEM-01](F22-semantic-tokens.md#51-capability), [F25 REQ-THI-01](F25-type-hierarchy.md#51-capability)). Document highlight and selection range need no option.
+
+Neovim layers semantic tokens per client and merges type-hierarchy items from all clients, so both are safe to enable:
+
+```lua
+vim.lsp.config('sqlalchemy_lsp', {
+  cmd = { 'sqlalchemy-lsp', 'lsp', '--stdio' },
+  filetypes = { 'python' },
+  root_markers = { 'pyproject.toml', 'sqlalchemy-lsp.toml', 'alembic.ini', '.git' },
+  init_options = { semanticTokens = true, typeHierarchy = true },
+})
+```
+
+Zed layers semantic tokens across servers but requests none unless the language's `semantic_tokens` setting is `combined` (or `full`). Zed has no type hierarchy, so only the token option matters:
+
+```jsonc
+// ~/.config/zed/settings.json
+{
+  "languages": {
+    "Python": { "language_servers": ["sqlalchemy-lsp", "..."], "semantic_tokens": "combined" }
+  },
+  "lsp": {
+    "sqlalchemy-lsp": { "initialization_options": { "semanticTokens": true } }
+  }
+}
+```
+
+VS Code: the extension contributes two boolean settings, `sqlalchemy-lsp.semanticTokens` and `sqlalchemy-lsp.typeHierarchy` (default `false`). It reads them at activation and passes them as `initializationOptions` in the `LanguageClient` options. A change takes effect after the server restarts. The setting descriptions warn that VS Code uses one provider: with `semanticTokens` on, our tokens replace Pylance's coloring in every file where we return tokens, and with `typeHierarchy` on, ours replaces Pylance's type hierarchy.
+
+```jsonc
+// settings.json
+{ "sqlalchemy-lsp.semanticTokens": true, "sqlalchemy-lsp.typeHierarchy": true }
+```
+
+Helix never requests semantic tokens, selection range, or type hierarchy, so neither option has an effect there. Document highlight goes to the first server in `language-servers` order with the feature. Routing it to us (`only-features = ["document-highlight"]` on a `sqlalchemy-lsp` entry placed first) loses the Python server's identifier highlights, so the §5.3 config leaves it with the Python server.
+
+| Capability | VS Code | Neovim | Zed | Helix |
+|---|---|---|---|---|
+| Semantic tokens (opt-in) | replaces primary | layered | layered, `semantic_tokens` setting | — |
+| Type hierarchy (opt-in) | replaces primary | merged | — | — |
+| Document highlight | first non-null; we return `null` off strings | merged | first capable server | first server with the feature |
+| Selection range | merged | first client, explicit call | — | — |
+
 ## 7. Visualizations
 
 The table below maps each first-class editor to its integration kind and how the schema command ([F12](F12-schema-visualization.md)) surfaces there.
@@ -287,6 +341,8 @@ A teammate on Zed installs the in-repo extension with `scripts/install-zed-exten
 - VS Code extension claiming formatting → would fight Pylance; deliberately avoided (REQ-EDIT-06).
 - Two servers fighting over diagnostics → cannot happen; we namespace diagnostics with `source: "sqlalchemy-lsp"` and the `SQLA-` codes (REQ-EDIT-04).
 - Unsorted `extensions.toml` in a marketplace PR → the registry CI rejects it; run `pnpm sort-extensions` before opening the PR (§5.7).
+- `initializationOptions` absent, `null`, or `{"semanticTokens": "yes"}` → defaults; semantic tokens and type hierarchy not advertised (REQ-EDIT-08).
+- VS Code with `sqlalchemy-lsp.semanticTokens` on → Pylance coloring is replaced in files where we return tokens; this is documented in the setting description (REQ-EDIT-08).
 
 ## 11. Testing
 
@@ -312,6 +368,8 @@ Each row is a behavior under test. The stdio smoke test is automated ([E29](../f
 | Helix / Neovim / VS Code configs launch `sqlalchemy-lsp lsp --stdio` and attach to `python` | manual | apply each config; open a model file and confirm attach | REQ-EDIT-01, REQ-EDIT-02 |
 | The server coexists with the primary Python server (namespaced `source`, no formatting claim) | manual | run beside Pyright/Pylance/`pylsp`; confirm both attach | REQ-EDIT-04, REQ-EDIT-06 |
 | Helix ordering keeps the Python LSP's hover/goto primary | manual | `pyright` first; confirm Python hover is Pyright's, diagnostics merge | REQ-EDIT-04 |
+| `initialize` with no options → document highlight and selection range advertised, semantic tokens and type hierarchy absent; with `{"semanticTokens": true, "typeHierarchy": true}` → both present; malformed → absent | integration (E29 smoke) | assert the capability object | REQ-EDIT-03, REQ-EDIT-08 |
+| Neovim `init_options`, Zed `initialization_options`, VS Code settings reach the server as `initializationOptions` | manual | apply each config; confirm capabilities via the client's LSP info | REQ-EDIT-08 |
 
 ### 11.3 Fixtures
 
@@ -330,6 +388,7 @@ Every load-bearing requirement maps to a test or a documented manual check — t
 | REQ-EDIT-05 | Zed `extension.toml` parse; binary-discovery + id-ignore tests |
 | REQ-EDIT-06 | VS Code extension launch + no-formatter coexistence manual check |
 | REQ-EDIT-07 | Zed marketplace metadata parse; `package-zed-extension.sh` LICENSE/zip checks |
+| REQ-EDIT-08 | `initializationOptions` capability assertion (E29); per-editor opt-in manual check |
 
 ## 12. End-to-End Test Plan
 
@@ -385,6 +444,7 @@ The trust boundary here is narrow: the extensions and configs only spawn a local
 
 ## 16. Changelog
 
+- **2026-12-03** — v0.5: REQ-EDIT-03 covers F22–F25. Document highlight and selection range are always advertised; semantic tokens and type hierarchy are advertised only on opt-in. Added §5.9 / REQ-EDIT-08: the `initializationOptions` `semanticTokens` / `typeHierarchy` booleans with Neovim `init_options`, Zed `lsp.sqlalchemy-lsp.initialization_options` (plus `semantic_tokens: "combined"`), and VS Code `sqlalchemy-lsp.semanticTokens` / `sqlalchemy-lsp.typeHierarchy` settings. Helix requests none of them. Bead `sqlalchemy-lsp-4mm`.
 - **2026-12-01** — The schema / migration-graph code actions (§5.2–5.4) pass `"show": true` so editors without a command palette see the result: the server opens it through `window/showDocument` (see [F12](F12-schema-visualization.md) changelog) when the client supports it.
 - **2026-12-01** — v0.4: the Zed server is named `sqlalchemy-lsp` (hyphen), matching `editors/zed/extension.toml` and the README settings snippet (REQ-EDIT-05); the Neovim config name stays `sqlalchemy_lsp` (a Lua identifier).
 - **2026-12-01** — Code-action offers for `sqlalchemy.showSchema` / `showMigrationGraph` implemented (§5.2–5.4).

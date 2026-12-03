@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.3   ·   **Last updated:** 2026-12-03
+> **Version:** 0.4   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** The hover cards the server renders for SQLAlchemy constructs — models, columns, relationships, foreign keys, cascade tokens, and `back_populates` — including the cross-referenced attribute-access card for `User.name` that joins facts from across the workspace.
 >
@@ -24,6 +24,7 @@ This spec covers:
 - Hover on a **relationship** — its target, wiring kwargs, and cardinality.
 - Hover on a **cascade token** and on a **`back_populates`** value — what the token means and the counterpart it names.
 - Recognizing both bare (`mapped_column`) and `sa.`-prefixed (`sa.orm.mapped_column`) forms.
+- **Inheritance rows** — where an inherited column or relationship is declared (`inherited from`), and how many models use a mixin's attribute (`used by N models`).
 - The negative rule: hovering a non-SQLAlchemy symbol returns null.
 
 ## 2. Non-Goals / Out of Scope
@@ -172,6 +173,18 @@ Per [F17 REQ-ARN-05/06](../features/F17-alembic-navigation.md#55-hover-on-op-tab
 
 Per [F21 REQ-SEK-05](../features/F21-relationship-string-expressions.md#55-hover): the model half renders the model card, the attribute half the column card; `secondary="post_tags"` renders the owning model's card, or a Core-table card when no model owns it.
 
+### 5.11 Inheritance rows
+
+Mixins and abstract bases move a model's attributes into another class and often another file. Two rows show that link.
+
+**REQ-HOV-14 — A column or relationship card for an inherited attribute shows `inherited from`.**
+
+When the hovered column (REQ-HOV-02) or relationship (REQ-HOV-05) is not declared in the model's own class body, because it comes from a mixin, an abstract base, or another model base, the card adds the row `` | inherited from | `Base` · path:line | `` as the first row of its table. `Base` is the class that declares the attribute: the first class in the model's base chain that declares it, visiting bases in written order, depth-first. `path` is the declaring file relative to the workspace root, and `line` is the 1-based line of the attribute's declaration there. A same-file base gets the row too. An attribute declared in the model itself gets no row. When the declaring class cannot be found in the index, the row is omitted (P4).
+
+**REQ-HOV-15 — Hover on a mixin's own column or relationship renders its card with `used by N models`.**
+
+Hovering a column or relationship declared in a mixin or abstract base (in `file_mixins`), on its attribute name, renders the column card (REQ-HOV-02) or relationship card (REQ-HOV-05). A mixin has no table, so the `table` row is omitted. The model-scoped cross-references of REQ-HOV-03 (index membership, FKs pointing at it, `backs`) are replaced by `| used by | N models |`. N counts the indexed models that inherit the attribute from this mixin, directly or through other bases, and that do not redeclare it (`1 model` for one, `0 models` when none). The FK target row (`foreign`) still renders when the mixin column carries a `ForeignKeyRef`.
+
 
 ## 6. UI Mockups
 
@@ -285,6 +298,30 @@ Shown on a relationship attribute, or on its `back_populates` value (which rende
 
 States: scalar (`→ User`) vs. collection (`list[Comment]`) vs. m2m (`list[Tag] (m2m)`) · counterpart resolved vs. `back_populates` counterpart not found on target (P4).
 
+### 6.6 Inheritance rows
+
+An inherited column on a model (REQ-HOV-14), and the same column hovered in its mixin (REQ-HOV-15).
+
+```
+┌────────────────────────────────────────────────────────┐
+│ Post.created_at                            (column)     │
+├────────────────────────────────────────────────────────┤
+│ inherited from  TimestampMixin · models/mixins.py:8     │
+│ table     posts                                         │
+│ type      Mapped[datetime]  ·  DateTime                 │
+│ …                                                       │
+└────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────┐
+│ TimestampMixin.created_at                  (column)     │
+├────────────────────────────────────────────────────────┤
+│ type      Mapped[datetime]  ·  DateTime                 │
+│ nullable  false    unique  false    primary key  false  │
+│ used by   3 models                                      │
+└────────────────────────────────────────────────────────┘
+```
+
+States: declared in the model (no row) vs. inherited (row) · mixin used by N models vs. `0 models`.
+
 ## 7. Visualizations
 
 The column card is a join across the index. Hovering `Post.author_id` fans the column's foreign key out through the two reverse indexes to the target model, all from memory.
@@ -349,6 +386,9 @@ Hover a plain local variable in the same file — say a helper `now = datetime.u
 - `op.add_column("postz", …)` → hover reads `No indexed model maps table \`postz\`.` rather than `null` (REQ-HOV-12).
 - Hover on a dangling `down_revision` → `null` (REQ-HOV-11).
 - Hover inside a string-kwarg expression on a non-model head (`desc(`) → `null` (REQ-HOV-13).
+- Attribute inherited through `Post(SoftDeleteMixin)` where `SoftDeleteMixin(TimestampMixin)` declares nothing and `TimestampMixin` declares `created_at` → `inherited from` names `TimestampMixin` (REQ-HOV-14).
+- Model redeclares a mixin column → no `inherited from` row; that model is not counted in the mixin's `used by` (REQ-HOV-14/15).
+- Mixin no model uses → `used by 0 models` (REQ-HOV-15).
 
 ## 11. Testing
 
@@ -382,6 +422,8 @@ Each row is a behavior under test. Rendered cards are snapshotted with `insta` (
 | Hover on a revision id: card with message, file, role, children; dangling → null | integration | [fork-history](../features/F17-alembic-navigation.md#113-fixtures) | REQ-HOV-11 |
 | Hover on `op.*` table/column strings: model card, column card, explanatory "no model"/"no column" text | integration | [column-db-name](../features/F17-alembic-navigation.md#113-fixtures), [unknown-migration-table](../foundations/E17-testing.md#unknown-migration-table) | REQ-HOV-12 |
 | Hover on `Post.author_id` inside `foreign_keys="[…]"`; `secondary="post_tags"` Core card | integration | [string-kwargs](../features/F21-relationship-string-expressions.md#113-fixtures) | REQ-HOV-13 |
+| `inherited from` row: other-file mixin, same-file base, chained bases (first declaring class), own attribute → no row, unresolvable declaring class → no row | integration | [mixin-hierarchy](F25-type-hierarchy.md#113-fixtures) | REQ-HOV-14 |
+| Mixin attribute card: no `table` row; `used by N models` counts direct + transitive users minus redeclarations; FK row kept | integration | [mixin-hierarchy](F25-type-hierarchy.md#113-fixtures) | REQ-HOV-15 |
 
 ### 11.3 Fixtures
 
@@ -406,6 +448,8 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-HOV-11 | `req_hov_11_revision_card` ([F17](../features/F17-alembic-navigation.md) REQ-ARN-04) |
 | REQ-HOV-12 | `req_hov_12_op_string_cards` ([F17](../features/F17-alembic-navigation.md) REQ-ARN-05/06) |
 | REQ-HOV-13 | `req_hov_13_string_kwarg_mention_cards` ([F21](../features/F21-relationship-string-expressions.md) REQ-SEK-05) |
+| REQ-HOV-14 | `req_hov_14_inherited_from_row` |
+| REQ-HOV-15 | `req_hov_15_mixin_used_by_models` |
 
 ## 12. End-to-End Test Plan
 
@@ -472,6 +516,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-03** — v0.4: added §5.11. Column and relationship cards of an inherited attribute show `` | inherited from | `Base` · path:line | `` (REQ-HOV-14). Hover on a mixin's own column or relationship renders its card with `| used by | N models |` (REQ-HOV-15). Bead `sqlalchemy-lsp-4mm`.
 - **2026-12-03** — REQ-HOV-04: FK-string hover is per half — the table half shows the target model card, the column half the target column card; the FK-string card remains the fallback for unresolved halves and unsplittable literals.
 - **2026-12-01** — REQ-HOV-02: a column without `doc=` takes the `# comment` trailing its statement as its doc row (`# noqa` and `# type:` pragmas excluded).
 - **2026-12-01** — v0.3: added §5.10 — revision-id card (REQ-HOV-11), `op.*` table/column hover (REQ-HOV-12), and `Model.col` mention hover in string-evaluated relationship kwargs (REQ-HOV-13); normative rules in [F17](F17-alembic-navigation.md) and [F21](F21-relationship-string-expressions.md). Beads `njq.1`, `njq.3`, `njq.4`.

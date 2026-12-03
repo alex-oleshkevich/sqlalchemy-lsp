@@ -3,10 +3,12 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{sync::mpsc, task::JoinHandle};
 use tower_lsp_server::{
     Client, LanguageServer,
-    jsonrpc::{Error as RpcError, Result},
+    jsonrpc::{Error as RpcError, Request as RpcRequest, Response as RpcResponse, Result},
     ls_types::{
         CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
         CodeActionProviderCapability, CodeLens, CodeLensOptions, CodeLensParams, CompletionOptions,
@@ -24,17 +26,22 @@ use tower_lsp_server::{
         DidChangeWatchedFilesRegistrationOptions, DidChangeWorkspaceFoldersParams,
         DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
         DocumentDiagnosticParams, DocumentDiagnosticReport, DocumentDiagnosticReportResult,
-        DocumentLink, DocumentLinkOptions, DocumentLinkParams, ExecuteCommandOptions,
-        ExecuteCommandParams, FileChangeType, FileEvent, FileSystemWatcher,
-        FullDocumentDiagnosticReport, GlobPattern, GotoDefinitionParams, GotoDefinitionResponse,
-        Hover, HoverParams, InitializeParams, InitializeResult, InitializedParams, InlayHint,
-        InlayHintParams, Location, MessageType, NumberOrString, OneOf, Position,
-        PositionEncodingKind, PrepareRenameResponse, ProgressParams, ProgressParamsValue, Range,
-        ReferenceParams, Registration, RelatedFullDocumentDiagnosticReport,
-        RelatedUnchangedDocumentDiagnosticReport, RenameOptions, RenameParams, SaveOptions,
-        ServerCapabilities, ServerInfo, SignatureHelpOptions, SignatureHelpParams,
-        TextDocumentContentChangeEvent, TextDocumentPositionParams, TextDocumentSyncCapability,
-        TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions,
+        DocumentHighlight, DocumentHighlightParams, DocumentLink, DocumentLinkOptions,
+        DocumentLinkParams, ExecuteCommandOptions, ExecuteCommandParams, FileChangeType, FileEvent,
+        FileSystemWatcher, FullDocumentDiagnosticReport, GlobPattern, GotoDefinitionParams,
+        GotoDefinitionResponse, Hover, HoverParams, InitializeParams, InitializeResult,
+        InitializedParams, InlayHint, InlayHintParams, Location, MessageType, NumberOrString,
+        OneOf, Position, PositionEncodingKind, PrepareRenameResponse, ProgressParams,
+        ProgressParamsValue, Range, ReferenceParams, Registration,
+        RelatedFullDocumentDiagnosticReport, RelatedUnchangedDocumentDiagnosticReport,
+        RenameOptions, RenameParams, SaveOptions, SelectionRange, SelectionRangeParams,
+        SelectionRangeProviderCapability, SemanticTokens, SemanticTokensFullOptions,
+        SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult,
+        SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo, SignatureHelpOptions,
+        SignatureHelpParams, TextDocumentContentChangeEvent, TextDocumentPositionParams,
+        TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions,
+        TextDocumentSyncSaveOptions, TypeHierarchyItem, TypeHierarchyPrepareParams,
+        TypeHierarchySubtypesParams, TypeHierarchySupertypesParams,
         UnchangedDocumentDiagnosticReport, Uri, WatchKind, WorkDoneProgress, WorkDoneProgressBegin,
         WorkDoneProgressCreateParams, WorkDoneProgressEnd, WorkDoneProgressReport,
         WorkspaceDiagnosticParams, WorkspaceDiagnosticReport,
@@ -48,13 +55,28 @@ use tower_lsp_server::{
 
 use crate::{
     features::{
-        code_action, code_lens, completion, definition, document_link, hover, inlay_hints,
-        references, rename, schema, signature_help, symbols,
+        code_action, code_lens, completion, definition, document_highlight, document_link, hover,
+        inlay_hints, references, rename, schema, selection_range, semantic_tokens, signature_help,
+        symbols, type_hierarchy,
     },
     pipeline::{Pass2Ctx, alias_dependents, is_skipped_dir, run_alias_pass, run_pass1, run_pass2},
     state::{ScopeFilter, WorkspaceState},
-    util::positions::{apply_changes, position_to_utf8, range_from_utf8, range_to_utf8},
+    util::positions::{LineIndex, apply_changes, position_to_utf8, range_from_utf8, range_to_utf8},
 };
+
+/// Model byte range → LSP range (still byte columns; [`Conv`] converts at the boundary).
+fn lsp_range(r: crate::model::types::Range) -> Range {
+    Range {
+        start: Position {
+            line: r.start_line,
+            character: r.start_col,
+        },
+        end: Position {
+            line: r.end_line,
+            character: r.end_col,
+        },
+    }
+}
 
 // ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -184,6 +206,39 @@ impl Conv<'_> {
             }
         }
     }
+
+    /// Hand `visit` a converter for many outgoing ranges of `uri`, sharing one source lookup
+    /// and line index. `visit` is not called when no conversion is needed (UTF-8 negotiated
+    /// or the file is unknown).
+    fn out_ranges_with(&self, uri: &Uri, visit: impl FnOnce(&dyn Fn(&mut Range))) {
+        if self.identity() {
+            return;
+        }
+        let Some(src) = self.state.file_sources.get(uri) else {
+            return;
+        };
+        let idx = LineIndex::new(&src);
+        visit(&|r: &mut Range| *r = idx.range_to_client(*r, self.enc));
+    }
+
+    /// Every range of each selection-range chain (parents included).
+    fn out_selection_ranges(&self, uri: &Uri, sels: &mut [SelectionRange]) {
+        self.out_ranges_with(uri, |out| {
+            for sel in sels {
+                let mut cur = Some(sel);
+                while let Some(s) = cur {
+                    out(&mut s.range);
+                    cur = s.parent.as_deref_mut();
+                }
+            }
+        });
+    }
+
+    /// An item's `range` and `selection_range`, converted against its own file.
+    fn out_type_hierarchy_item(&self, item: &mut TypeHierarchyItem) {
+        item.range = self.out_range(&item.uri, item.range);
+        item.selection_range = self.out_range(&item.uri, item.selection_range);
+    }
 }
 
 impl Conv<'_> {
@@ -227,6 +282,125 @@ impl Conv<'_> {
                 }
             }
         }
+    }
+}
+
+// ── Opt-in features (`initializationOptions`) ─────────────────────────────────
+
+/// Features a client must opt into through `initializationOptions`, because VS Code asks a
+/// single provider for them and a companion server would replace the Python LSP's answer.
+/// Missing, non-boolean or malformed options leave a feature off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InitOptions {
+    /// `semanticTokens`: advertise and answer `textDocument/semanticTokens/full`.
+    semantic_tokens: bool,
+    /// `typeHierarchy`: advertise and answer the type hierarchy requests.
+    type_hierarchy: bool,
+}
+
+impl InitOptions {
+    fn from_value(options: Option<&serde_json::Value>) -> Self {
+        let flag = |key: &str| {
+            options
+                .and_then(|o| o.get(key))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        Self {
+            semantic_tokens: flag("semanticTokens"),
+            type_hierarchy: flag("typeHierarchy"),
+        }
+    }
+}
+
+/// Wrap the LSP service so the `initialize` response advertises `typeHierarchyProvider` when the
+/// client opted in: ls-types' `ServerCapabilities` has no field for it. Every other request and
+/// response passes through untouched.
+pub fn with_capability_patch<S>(inner: S) -> CapabilityPatch<S> {
+    CapabilityPatch { inner }
+}
+
+/// See [`with_capability_patch`].
+pub struct CapabilityPatch<S> {
+    inner: S,
+}
+
+impl<S> tower_service::Service<RpcRequest> for CapabilityPatch<S>
+where
+    S: tower_service::Service<RpcRequest, Response = Option<RpcResponse>>,
+    S::Future: Unpin,
+{
+    type Response = Option<RpcResponse>;
+    type Error = S::Error;
+    type Future = PatchedResponse<S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<std::result::Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: RpcRequest) -> Self::Future {
+        let options = if req.method() == "initialize" {
+            InitOptions::from_value(req.params().and_then(|p| p.get("initializationOptions")))
+        } else {
+            InitOptions::default()
+        };
+        PatchedResponse {
+            inner: self.inner.call(req),
+            options,
+        }
+    }
+}
+
+/// Response future of [`CapabilityPatch`]. `options` stays at its default (nothing to patch)
+/// for every request but `initialize`.
+pub struct PatchedResponse<F> {
+    inner: F,
+    options: InitOptions,
+}
+
+impl<F, E> Future for PatchedResponse<F>
+where
+    F: Future<Output = std::result::Result<Option<RpcResponse>, E>> + Unpin,
+{
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let options = self.options;
+        Pin::new(&mut self.inner)
+            .poll(cx)
+            .map(|res| res.map(|resp| resp.map(|r| patch_response(options, r))))
+    }
+}
+
+/// [`patch_capabilities`] on a successful response; errors and untouched options pass through.
+fn patch_response(options: InitOptions, resp: RpcResponse) -> RpcResponse {
+    if !options.type_hierarchy {
+        return resp;
+    }
+    let (id, body) = resp.into_parts();
+    RpcResponse::from_parts(
+        id,
+        body.map(|mut result| {
+            patch_capabilities(options, &mut result);
+            result
+        }),
+    )
+}
+
+/// Add the opted-in capabilities ls-types cannot express to an `InitializeResult` JSON value;
+/// a value without a `capabilities` object is left unchanged.
+fn patch_capabilities(options: InitOptions, result: &mut serde_json::Value) {
+    if !options.type_hierarchy {
+        return;
+    }
+    if let Some(caps) = result
+        .get_mut("capabilities")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        caps.insert(
+            "typeHierarchyProvider".to_string(),
+            serde_json::Value::Bool(true),
+        );
     }
 }
 
@@ -504,6 +678,8 @@ struct Env {
     inlay_refresh: bool,
     diag_refresh: bool,
     code_lens_refresh: bool,
+    /// Semantic tokens are enabled and the client supports `workspace/semanticTokens/refresh`.
+    semantic_tokens_refresh: bool,
     encoding: PositionEncodingKind,
     /// Workspace roots, for per-path config overrides in Pass 2.
     roots: Arc<Mutex<Vec<Uri>>>,
@@ -591,6 +767,7 @@ impl Env {
             }
             env.rerun(deps);
             env.schedule_relink();
+            env.refresh_semantic_tokens().await;
         });
     }
 
@@ -620,6 +797,14 @@ impl Env {
         }
     }
 
+    /// `workspace/semanticTokens/refresh` (only when enabled and supported), so highlighting
+    /// re-resolves after Pass 1 updates and relinks.
+    async fn refresh_semantic_tokens(&self) {
+        if self.semantic_tokens_refresh {
+            let _ = self.client.semantic_tokens_refresh().await;
+        }
+    }
+
     /// Bump the generation counter and schedule a debounced Pass 2 (~300 ms). Any
     /// previously pending Pass 2 task is aborted. Must run *after* Pass 1 has stored the
     /// edit's facts, or Pass 2 can relink on stale state with no later relink to correct it.
@@ -639,6 +824,7 @@ impl Env {
             }
             env.pass2(target).await;
             env.refresh_code_lenses().await;
+            env.refresh_semantic_tokens().await;
         });
         let old = guard.replace(handle);
         drop(guard);
@@ -685,6 +871,8 @@ pub struct Backend {
     supports_diagnostic_refresh: Arc<AtomicBool>,
     /// True when the client advertised `workspace.codeLens.refreshSupport`.
     supports_code_lens_refresh: Arc<AtomicBool>,
+    /// True when the client advertised `workspace.semanticTokens.refreshSupport`.
+    supports_semantic_tokens_refresh: Arc<AtomicBool>,
     /// True when the client advertised `workspace.didChangeWatchedFiles.dynamicRegistration`.
     supports_dynamic_registration: Arc<AtomicBool>,
     /// True when the client advertised `window.workDoneProgress`.
@@ -705,6 +893,8 @@ pub struct Backend {
     rerun_scheduled: Arc<AtomicBool>,
     /// True when the client advertised `window.showDocument.support`.
     supports_show_document: Arc<AtomicBool>,
+    /// Opt-in features from `initializationOptions`.
+    init_options: Mutex<InitOptions>,
 }
 
 impl Backend {
@@ -718,6 +908,7 @@ impl Backend {
             supports_inlay_hint_refresh: Arc::new(AtomicBool::new(false)),
             supports_diagnostic_refresh: Arc::new(AtomicBool::new(false)),
             supports_code_lens_refresh: Arc::new(AtomicBool::new(false)),
+            supports_semantic_tokens_refresh: Arc::new(AtomicBool::new(false)),
             supports_dynamic_registration: Arc::new(AtomicBool::new(false)),
             supports_progress: Arc::new(AtomicBool::new(false)),
             native_watch: Arc::new(Mutex::new(None)),
@@ -728,6 +919,7 @@ impl Backend {
             pending_rerun: Arc::new(Mutex::new(HashSet::new())),
             rerun_scheduled: Arc::new(AtomicBool::new(false)),
             supports_show_document: Arc::new(AtomicBool::new(false)),
+            init_options: Mutex::new(InitOptions::default()),
         }
     }
 
@@ -739,6 +931,10 @@ impl Backend {
         }
     }
 
+    fn init_options(&self) -> InitOptions {
+        *lock(&self.init_options)
+    }
+
     fn env(&self) -> Env {
         Env {
             state: Arc::clone(&self.state),
@@ -748,6 +944,10 @@ impl Backend {
             inlay_refresh: self.supports_inlay_hint_refresh.load(Ordering::Relaxed),
             diag_refresh: self.supports_diagnostic_refresh.load(Ordering::Relaxed),
             code_lens_refresh: self.supports_code_lens_refresh.load(Ordering::Relaxed),
+            semantic_tokens_refresh: self.init_options().semantic_tokens
+                && self
+                    .supports_semantic_tokens_refresh
+                    .load(Ordering::Relaxed),
             encoding: self.encoding(),
             roots: Arc::clone(&self.roots),
             uri_locks: Arc::clone(&self.uri_locks),
@@ -866,6 +1066,17 @@ impl LanguageServer for Backend {
             Ordering::Relaxed,
         );
 
+        self.supports_semantic_tokens_refresh.store(
+            params
+                .capabilities
+                .workspace
+                .as_ref()
+                .and_then(|w| w.semantic_tokens.as_ref())
+                .and_then(|s| s.refresh_support)
+                .unwrap_or(false),
+            Ordering::Relaxed,
+        );
+
         // Record whether the client supports dynamic file-watcher registration.
         let dyn_reg = params
             .capabilities
@@ -895,6 +1106,8 @@ impl LanguageServer for Backend {
                 .is_some_and(|s| s.support),
             Ordering::Relaxed,
         );
+        let init_options = InitOptions::from_value(params.initialization_options.as_ref());
+        *lock(&self.init_options) = init_options;
 
         // Every workspace folder is indexed; the scan starts in `initialized`.
         #[allow(deprecated)]
@@ -990,6 +1203,17 @@ impl LanguageServer for Backend {
                 document_link_provider: Some(DocumentLinkOptions {
                     resolve_provider: Some(false),
                     work_done_progress_options: Default::default(),
+                }),
+                document_highlight_provider: Some(OneOf::Left(true)),
+                selection_range_provider: Some(SelectionRangeProviderCapability::Simple(true)),
+                // `typeHierarchyProvider` has no ls-types field; `CapabilityPatch` adds it.
+                semantic_tokens_provider: init_options.semantic_tokens.then(|| {
+                    SemanticTokensServerCapabilities::SemanticTokensOptions(SemanticTokensOptions {
+                        work_done_progress_options: Default::default(),
+                        legend: semantic_tokens::legend(),
+                        range: Some(false),
+                        full: Some(SemanticTokensFullOptions::Bool(true)),
+                    })
                 }),
                 execute_command_provider: Some(ExecuteCommandOptions {
                     commands: vec![
@@ -1357,8 +1581,9 @@ impl LanguageServer for Backend {
             .get(&uri)
             .map(|s| s.clone())
             .unwrap_or_default();
+        let roots = self.roots();
         let items = guarded("completion", || {
-            completion::provide_completions(&uri, &source, pos, &self.state)
+            completion::provide_completions(&uri, &source, pos, &self.state, &roots)
         })
         .flatten();
         tracing::debug!(
@@ -1526,6 +1751,10 @@ impl LanguageServer for Backend {
     }
 
     async fn code_action_resolve(&self, action: CodeAction) -> Result<CodeAction> {
+        // Actions listed with their edit (no `data`) are already in the client's encoding.
+        if action.data.is_none() {
+            return Ok(action);
+        }
         let fallback = action.clone();
         let resolve_state = Arc::clone(&self.state);
         let Some(mut resolved) = blocking("code_action_resolve", move || {
@@ -1633,6 +1862,163 @@ impl LanguageServer for Backend {
             l.range = conv.out_range(&uri, l.range);
         }
         Ok(Some(links))
+    }
+
+    // ── Document highlight ────────────────────────────────────────────────────
+
+    async fn document_highlight(
+        &self,
+        params: DocumentHighlightParams,
+    ) -> Result<Option<Vec<DocumentHighlight>>> {
+        let uri = params.text_document_position_params.text_document.uri;
+        let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
+        let pos = conv.in_pos(&uri, params.text_document_position_params.position);
+        let mut highlights = guarded("document_highlight", || {
+            document_highlight::document_highlights(&uri, pos, &self.state)
+        })
+        .flatten();
+        for h in highlights.iter_mut().flatten() {
+            h.range = conv.out_range(&uri, h.range);
+        }
+        Ok(highlights)
+    }
+
+    // ── Selection range ───────────────────────────────────────────────────────
+
+    async fn selection_range(
+        &self,
+        params: SelectionRangeParams,
+    ) -> Result<Option<Vec<SelectionRange>>> {
+        let uri = params.text_document.uri;
+        let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
+        let positions: Vec<Position> = params
+            .positions
+            .into_iter()
+            .map(|p| conv.in_pos(&uri, p))
+            .collect();
+        let mut ranges = guarded("selection_range", || {
+            selection_range::selection_ranges(&uri, &positions, &self.state)
+        })
+        .flatten();
+        if let Some(rs) = ranges.as_mut() {
+            conv.out_selection_ranges(&uri, rs);
+        }
+        Ok(ranges)
+    }
+
+    // ── Semantic tokens (opt-in) ──────────────────────────────────────────────
+
+    async fn semantic_tokens_full(
+        &self,
+        params: SemanticTokensParams,
+    ) -> Result<Option<SemanticTokensResult>> {
+        if !self.init_options().semantic_tokens {
+            return Ok(None);
+        }
+        let uri = params.text_document.uri;
+        let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
+        let data = guarded("semantic_tokens", || {
+            let tokens = semantic_tokens::semantic_tokens(&uri, &self.state)?;
+            let mut tokens: Vec<(Range, u32, u32)> = tokens
+                .into_iter()
+                .map(|t| (lsp_range(t.range), t.token_type, t.modifiers))
+                .collect();
+            conv.out_ranges_with(&uri, |out| {
+                for t in &mut tokens {
+                    out(&mut t.0);
+                }
+            });
+            Some(semantic_tokens::encode(&tokens))
+        })
+        .flatten();
+        Ok(data.map(|data| {
+            SemanticTokensResult::Tokens(SemanticTokens {
+                result_id: None,
+                data,
+            })
+        }))
+    }
+
+    // ── Type hierarchy (opt-in) ───────────────────────────────────────────────
+
+    async fn prepare_type_hierarchy(
+        &self,
+        params: TypeHierarchyPrepareParams,
+    ) -> Result<Option<Vec<TypeHierarchyItem>>> {
+        if !self.init_options().type_hierarchy {
+            return Ok(None);
+        }
+        let uri = params.text_document_position_params.text_document.uri;
+        let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
+        let pos = conv.in_pos(&uri, params.text_document_position_params.position);
+        let mut items = guarded("prepare_type_hierarchy", || {
+            type_hierarchy::prepare(&uri, pos, &self.state)
+        })
+        .flatten();
+        for item in items.iter_mut().flatten() {
+            conv.out_type_hierarchy_item(item);
+        }
+        Ok(items)
+    }
+
+    async fn supertypes(
+        &self,
+        params: TypeHierarchySupertypesParams,
+    ) -> Result<Option<Vec<TypeHierarchyItem>>> {
+        if !self.init_options().type_hierarchy {
+            return Ok(None);
+        }
+        let mut items = guarded("supertypes", || {
+            type_hierarchy::supertypes(&params.item, &self.state)
+        })
+        .flatten();
+        let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
+        for item in items.iter_mut().flatten() {
+            conv.out_type_hierarchy_item(item);
+        }
+        Ok(items)
+    }
+
+    async fn subtypes(
+        &self,
+        params: TypeHierarchySubtypesParams,
+    ) -> Result<Option<Vec<TypeHierarchyItem>>> {
+        if !self.init_options().type_hierarchy {
+            return Ok(None);
+        }
+        let mut items = guarded("subtypes", || {
+            type_hierarchy::subtypes(&params.item, &self.state)
+        })
+        .flatten();
+        let enc = self.encoding();
+        let conv = Conv {
+            state: &self.state,
+            enc: &enc,
+        };
+        for item in items.iter_mut().flatten() {
+            conv.out_type_hierarchy_item(item);
+        }
+        Ok(items)
     }
 
     // ── Execute command ───────────────────────────────────────────────────────
@@ -2814,5 +3200,167 @@ mod tests {
             &roots,
             &uri("file:///home/u/.cache/proj/app/m.py")
         ));
+    }
+
+    #[test]
+    fn init_options_read_boolean_flags_and_default_everything_else_to_off() {
+        use serde_json::json;
+        let on = json!({"semanticTokens": true, "typeHierarchy": true, "other": 1});
+        assert_eq!(
+            InitOptions::from_value(Some(&on)),
+            InitOptions {
+                semantic_tokens: true,
+                type_hierarchy: true,
+            }
+        );
+        let only_tokens = json!({"semanticTokens": true});
+        assert_eq!(
+            InitOptions::from_value(Some(&only_tokens)),
+            InitOptions {
+                semantic_tokens: true,
+                type_hierarchy: false,
+            }
+        );
+        for off in [
+            json!({"semanticTokens": "true", "typeHierarchy": 1}),
+            json!([true, true]),
+            json!("semanticTokens"),
+            json!(null),
+        ] {
+            assert_eq!(InitOptions::from_value(Some(&off)), InitOptions::default());
+        }
+        assert_eq!(InitOptions::from_value(None), InitOptions::default());
+    }
+
+    #[test]
+    fn capability_patch_adds_type_hierarchy_only_when_opted_in() {
+        use serde_json::json;
+        let on = InitOptions {
+            semantic_tokens: false,
+            type_hierarchy: true,
+        };
+        let mut result = json!({"capabilities": {"hoverProvider": true}, "serverInfo": {}});
+        patch_capabilities(on, &mut result);
+        assert_eq!(
+            result,
+            json!({
+                "capabilities": {"hoverProvider": true, "typeHierarchyProvider": true},
+                "serverInfo": {}
+            })
+        );
+
+        let original = json!({"capabilities": {"hoverProvider": true}});
+        let mut off = original.clone();
+        patch_capabilities(InitOptions::default(), &mut off);
+        assert_eq!(off, original);
+
+        for malformed in [json!({}), json!({"capabilities": [1]}), json!(null)] {
+            let mut v = malformed.clone();
+            patch_capabilities(on, &mut v);
+            assert_eq!(v, malformed);
+        }
+    }
+
+    /// Answers every request with the same `InitializeResult`-shaped body.
+    struct CannedInitialize;
+
+    impl tower_service::Service<RpcRequest> for CannedInitialize {
+        type Response = Option<RpcResponse>;
+        type Error = ();
+        type Future = std::future::Ready<std::result::Result<Option<RpcResponse>, ()>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), ()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _: RpcRequest) -> Self::Future {
+            std::future::ready(Ok(Some(RpcResponse::from_ok(
+                tower_lsp_server::jsonrpc::Id::Number(1),
+                serde_json::json!({"capabilities": {}}),
+            ))))
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_patch_touches_only_the_opted_in_initialize_response() {
+        use serde_json::json;
+        use tower_service::Service;
+        let mut svc = with_capability_patch(CannedInitialize);
+        let request = |method: &'static str, options: serde_json::Value| {
+            RpcRequest::build(method)
+                .id(1_i64)
+                .params(json!({"capabilities": {}, "initializationOptions": options}))
+                .finish()
+        };
+        let caps = |resp: Option<RpcResponse>| {
+            resp.and_then(|r| r.result().cloned())
+                .and_then(|v| v.get("capabilities").cloned())
+        };
+
+        let opted_in = svc
+            .call(request("initialize", json!({"typeHierarchy": true})))
+            .await;
+        assert_eq!(
+            caps(opted_in.ok().flatten()),
+            Some(json!({"typeHierarchyProvider": true}))
+        );
+
+        let not_opted_in = svc
+            .call(request("initialize", json!({"typeHierarchy": "yes"})))
+            .await;
+        assert_eq!(caps(not_opted_in.ok().flatten()), Some(json!({})));
+
+        // The same body answering another method is never patched.
+        let other = svc
+            .call(request("workspace/symbol", json!({"typeHierarchy": true})))
+            .await;
+        assert_eq!(caps(other.ok().flatten()), Some(json!({})));
+    }
+
+    #[test]
+    fn selection_range_chains_and_batched_ranges_convert_to_utf16() {
+        let state = WorkspaceState::new();
+        let a = uri("file:///a.py");
+        state
+            .file_sources
+            .insert(a.clone(), "x = \"ñame.id\"\n".to_string());
+        let enc = PositionEncodingKind::UTF16;
+        let conv = Conv {
+            state: &state,
+            enc: &enc,
+        };
+        let span = |s: u32, e: u32| Range {
+            start: Position {
+                line: 0,
+                character: s,
+            },
+            end: Position {
+                line: 0,
+                character: e,
+            },
+        };
+        // Byte columns: `ñame` 5..10, `ñame.id` 5..13, the string 4..14 (`ñ` is 2 bytes).
+        let mut sels = vec![SelectionRange {
+            range: span(5, 10),
+            parent: Some(Box::new(SelectionRange {
+                range: span(5, 13),
+                parent: Some(Box::new(SelectionRange {
+                    range: span(4, 14),
+                    parent: None,
+                })),
+            })),
+        }];
+        conv.out_selection_ranges(&a, &mut sels);
+        let mut chain = Vec::new();
+        let mut cur = sels.first();
+        while let Some(s) = cur {
+            chain.push((s.range.start.character, s.range.end.character));
+            cur = s.parent.as_deref();
+        }
+        assert_eq!(chain, vec![(5, 9), (5, 12), (4, 13)]);
+
+        let mut tokens = [span(10, 13), span(5, 9)];
+        conv.out_ranges_with(&a, |out| tokens.iter_mut().for_each(out));
+        assert_eq!(tokens, [span(9, 12), span(5, 8)]);
     }
 }

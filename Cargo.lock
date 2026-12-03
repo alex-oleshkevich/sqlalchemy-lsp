@@ -856,6 +856,7 @@ dependencies = [
  "tokio",
  "toml",
  "tower-lsp-server",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "tree-sitter",

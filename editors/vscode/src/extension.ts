@@ -14,6 +14,7 @@ function getServerPath(): string {
 }
 
 export function activate(context: vscode.ExtensionContext) {
+    const config = vscode.workspace.getConfiguration("sqlalchemy-lsp");
     const server: ServerOptions = {
         command: getServerPath(),
         args: ["lsp", "--stdio"],
@@ -22,6 +23,10 @@ export function activate(context: vscode.ExtensionContext) {
 
     const clientOptions: LanguageClientOptions = {
         documentSelector: [{ language: "python" }],
+        initializationOptions: {
+            semanticTokens: config.get<boolean>("semanticTokens", false),
+            typeHierarchy: config.get<boolean>("typeHierarchy", false),
+        },
     };
 
     client = new LanguageClient(

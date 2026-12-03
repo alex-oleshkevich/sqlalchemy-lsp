@@ -278,6 +278,9 @@ mod tests {
             opaque_columns: false,
             new_column_name: None,
             referent_table: None,
+            column_refs: Vec::new(),
+            remote_columns: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 
@@ -295,6 +298,9 @@ mod tests {
             opaque_columns: false,
             new_column_name: None,
             referent_table: None,
+            column_refs: Vec::new(),
+            remote_columns: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 

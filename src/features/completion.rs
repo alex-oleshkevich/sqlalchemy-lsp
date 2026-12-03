@@ -9,6 +9,7 @@ use tower_lsp_server::ls_types::{
 use crate::{
     model::types::{Column, Model, Relationship},
     parsing::python::node_text,
+    query::{CASCADE_TOKENS, LAZY_VALUES},
     state::WorkspaceState,
 };
 
@@ -38,33 +39,6 @@ const REL_KWARGS: &[(&str, &str, &str)] = &[
         "secondaryjoin=$1",
         "Secondary join condition",
     ),
-];
-
-const LAZY_VALUES: &[(&str, &str)] = &[
-    ("select", "Load on first access (default)"),
-    ("joined", "Eager load via JOIN"),
-    ("subquery", "Eager load via subquery"),
-    ("selectin", "Eager load via SELECT IN"),
-    ("raise", "Raise on access"),
-    ("raise_on_sql", "Raise only when SQL is emitted"),
-    ("write_only", "Write-only collection (SA 2.0)"),
-    ("dynamic", "Dynamic query (SA 1.x legacy)"),
-    ("noload", "Never load"),
-];
-
-const CASCADE_TOKENS: &[(&str, &str)] = &[
-    ("save-update", "Cascade save/update"),
-    ("merge", "Cascade merge"),
-    ("expunge", "Cascade expunge"),
-    ("delete", "Cascade delete"),
-    ("delete-orphan", "Cascade delete orphans"),
-    ("refresh-expire", "Cascade refresh/expire"),
-    ("all", "All standard cascades"),
-    (
-        "all, delete-orphan",
-        "All + orphan deletion (common combination)",
-    ),
-    ("save-update, merge", "Default subset"),
 ];
 
 /// The `mapped_column()` kwargs (REQ-CMP-11).
@@ -628,9 +602,9 @@ fn positional_arg_index(args_node: tree_sitter::Node, pos: Position, source: &[u
     // Determine cursor byte offset within source.
     let source_str = std::str::from_utf8(source).unwrap_or("");
     let cursor_byte = source_str
-        .lines()
+        .split_inclusive('\n')
         .take(cursor_row)
-        .map(|l| l.len() + 1)
+        .map(str::len)
         .sum::<usize>()
         + cursor_col;
 
@@ -748,6 +722,7 @@ struct Site<'a> {
     word_pfx: &'a str,
     in_string: bool,
     leaf: Option<tree_sitter::Node<'a>>,
+    roots: &'a [Uri],
 }
 
 fn complete_fk(prefix: &str, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
@@ -871,7 +846,9 @@ fn complete_relationship_site(site: &Site, state: &WorkspaceState) -> Option<Vec
             {
                 complete_string_expression(site, state)
             }
-            None if plain_string_at(site) => complete_rel_target_models(site.str_pfx, state),
+            None if plain_string_at(site) => {
+                complete_rel_target_models(site.str_pfx, site.roots, state)
+            }
             _ => None,
         };
     }
@@ -894,7 +871,7 @@ fn complete_relationship_site(site: &Site, state: &WorkspaceState) -> Option<Vec
     complete_relationship_kwargs(site.word_pfx)
 }
 
-fn complete_rel_target_models(prefix: &str, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
+fn complete_model_names(prefix: &str, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
     let items: Vec<CompletionItem> = state
         .model_index
         .iter()
@@ -905,6 +882,89 @@ fn complete_rel_target_models(prefix: &str, state: &WorkspaceState) -> Option<Ve
             ..Default::default()
         })
         .collect();
+    finalize(items)
+}
+
+/// REQ-CMP-10 / REQ-CMP-24: model names, or module path segments once the target has a `.`.
+fn complete_rel_target_models(
+    prefix: &str,
+    roots: &[Uri],
+    state: &WorkspaceState,
+) -> Option<Vec<CompletionItem>> {
+    if prefix.contains('.') {
+        return complete_dotted_target(prefix, roots, state);
+    }
+    complete_model_names(prefix, state)
+}
+
+/// The module path segments of a model's file relative to the outermost workspace root
+/// containing it: directories then the file stem (`__init__` dropped). `None` outside every root.
+fn module_segments(uri: &Uri, roots: &[Uri]) -> Option<Vec<String>> {
+    let path = uri.to_file_path()?;
+    let rel = roots
+        .iter()
+        .filter_map(|r| r.to_file_path())
+        .filter_map(|root| {
+            path.strip_prefix(root.as_ref())
+                .ok()
+                .map(|p| p.to_path_buf())
+        })
+        .max_by_key(|rel| rel.components().count())?;
+    let mut segs: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if let Some(last) = segs.last_mut() {
+        if let Some(stem) = last.strip_suffix(".py") {
+            *last = stem.to_string();
+        }
+    }
+    if segs.last().is_some_and(|s| s == "__init__") {
+        segs.pop();
+    }
+    Some(segs)
+}
+
+/// REQ-CMP-24: the typed complete segments must match a contiguous run of a model's module
+/// path; offer the segment after the run, or the class name when the run ends at the file stem.
+fn complete_dotted_target(
+    typed: &str,
+    roots: &[Uri],
+    state: &WorkspaceState,
+) -> Option<Vec<CompletionItem>> {
+    let (head, frag) = typed.rsplit_once('.')?;
+    let run: Vec<&str> = head.split('.').collect();
+    if run.iter().any(|s| s.is_empty()) {
+        return None;
+    }
+    let mut items = Vec::new();
+    for entry in state.file_models.iter() {
+        let Some(segs) = module_segments(entry.key(), roots) else {
+            continue;
+        };
+        for model in entry.value() {
+            let name = &model.name;
+            for start in 0..segs.len() {
+                let Some(window) = segs.get(start..start + run.len()) else {
+                    break;
+                };
+                if !window.iter().map(String::as_str).eq(run.iter().copied()) {
+                    continue;
+                }
+                let (label, kind) = match segs.get(start + run.len()) {
+                    Some(next) => (next.clone(), CompletionItemKind::MODULE),
+                    None => (name.clone(), CompletionItemKind::CLASS),
+                };
+                if label.starts_with(frag) {
+                    items.push(CompletionItem {
+                        label,
+                        kind: Some(kind),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+    }
     finalize(items)
 }
 
@@ -1173,11 +1233,7 @@ fn complete_model_constructor(
                 .into_iter()
                 .filter(|(k, _)| k.starts_with(prefix))
                 .map(|(k, rel)| {
-                    let detail = if rel.is_list {
-                        format!("list[{}]", rel.target_model)
-                    } else {
-                        rel.target_model.clone()
-                    };
+                    let detail = rel_detail(rel);
                     let mut item = kwarg_item(k, &format!("{k}=$1"), &detail);
                     item.sort_text = Some(format!("1{k}"));
                     item
@@ -1210,20 +1266,102 @@ fn op_callee(func_text: &str) -> Option<(bool, &str)> {
     }
 }
 
+/// Where an op names the table its column list belongs to.
+#[derive(Clone, Copy)]
+enum TableSrc {
+    /// The table of the enclosing `batch_alter_table`.
+    Batch,
+    /// A string argument: keyword `kwarg`, else positional `idx`.
+    Arg { idx: usize, kwarg: &'static str },
+}
+
 enum OpSlot {
     Table,
     Column,
+    /// A column list of the table named by the source.
+    Columns(TableSrc),
+}
+
+/// REQ-CMP-19/20: the column-list slots of `create_index`, `create_unique_constraint`,
+/// `create_primary_key` and `create_foreign_key`.
+fn column_list_slot(
+    batch: bool,
+    op_name: &str,
+    kwarg: Option<&str>,
+    arg_idx: usize,
+) -> Option<OpSlot> {
+    // (keyword, positional index, table source)
+    let lists: &[(&str, usize, TableSrc)] = match (op_name, batch) {
+        ("create_index" | "create_unique_constraint" | "create_primary_key", false) => &[(
+            "columns",
+            2,
+            TableSrc::Arg {
+                idx: 1,
+                kwarg: "table_name",
+            },
+        )],
+        ("create_index" | "create_unique_constraint" | "create_primary_key", true) => {
+            &[("columns", 1, TableSrc::Batch)]
+        }
+        ("create_foreign_key", false) => &[
+            (
+                "local_cols",
+                3,
+                TableSrc::Arg {
+                    idx: 1,
+                    kwarg: "source_table",
+                },
+            ),
+            (
+                "remote_cols",
+                4,
+                TableSrc::Arg {
+                    idx: 2,
+                    kwarg: "referent_table",
+                },
+            ),
+        ],
+        ("create_foreign_key", true) => &[
+            ("local_cols", 2, TableSrc::Batch),
+            (
+                "remote_cols",
+                3,
+                TableSrc::Arg {
+                    idx: 1,
+                    kwarg: "referent_table",
+                },
+            ),
+        ],
+        _ => return None,
+    };
+    lists
+        .iter()
+        .find(|(k, i, _)| match kwarg {
+            Some(kw) => kw == *k,
+            None => *i == arg_idx,
+        })
+        .map(|(_, _, src)| OpSlot::Columns(*src))
 }
 
 /// Which kind of name (if any) the op's argument at the cursor takes.
 fn op_slot(batch: bool, op_name: &str, kwarg: Option<&str>, arg_idx: usize) -> Option<OpSlot> {
+    if let Some(slot) = column_list_slot(batch, op_name, kwarg, arg_idx) {
+        return Some(slot);
+    }
+    if batch && op_name == "create_foreign_key" {
+        let referent = match kwarg {
+            Some(k) => k == "referent_table",
+            None => arg_idx == 1,
+        };
+        return referent.then_some(OpSlot::Table);
+    }
     let table_args: &[usize] = if batch {
         &[]
     } else {
         match op_name {
             "create_table" | "drop_table" | "rename_table" | "add_column" | "drop_column"
             | "alter_column" => &[0],
-            "create_index" | "create_unique_constraint" => &[1],
+            "create_index" | "create_unique_constraint" | "create_primary_key" => &[1],
             "create_foreign_key" => &[1, 2],
             _ => &[],
         }
@@ -1290,18 +1428,19 @@ fn batch_table_name(call: tree_sitter::Node, source: &[u8]) -> Option<String> {
     string_literal_value(first, source)
 }
 
-/// The table an op call names: a `table_name=` kwarg, else the first positional string.
-fn op_table_name(op: &OpCall, source: &[u8]) -> Option<String> {
-    if op.batch {
-        return batch_table_name(op.call, source);
-    }
+/// The table an op call names through `src`.
+fn op_arg_table(op: &OpCall, src: TableSrc, source: &[u8]) -> Option<String> {
+    let (idx, kwarg) = match src {
+        TableSrc::Batch => return batch_table_name(op.call, source),
+        TableSrc::Arg { idx, kwarg } => (idx, kwarg),
+    };
     let args = op.call.child_by_field_name("arguments")?;
     let mut c = args.walk();
     for child in args.named_children(&mut c) {
         if child.kind() != "keyword_argument"
             || child
                 .child_by_field_name("name")
-                .is_none_or(|n| node_text(n, source) != "table_name")
+                .is_none_or(|n| node_text(n, source) != kwarg)
         {
             continue;
         }
@@ -1312,7 +1451,40 @@ fn op_table_name(op: &OpCall, source: &[u8]) -> Option<String> {
             return Some(v);
         }
     }
-    string_literal_value(first_positional_arg(args)?, source)
+    let mut c = args.walk();
+    args.named_children(&mut c)
+        .filter(|n| !matches!(n.kind(), "comment" | "keyword_argument"))
+        .nth(idx)
+        .and_then(|n| string_literal_value(n, source))
+}
+
+/// The table an op call names: a `table_name=` kwarg, else the first positional string.
+fn op_table_name(op: &OpCall, source: &[u8]) -> Option<String> {
+    let src = if op.batch {
+        TableSrc::Batch
+    } else {
+        TableSrc::Arg {
+            idx: 0,
+            kwarg: "table_name",
+        }
+    };
+    op_arg_table(op, src, source)
+}
+
+/// The columns of the model mapping `table`, by database name, filtered by `partial`.
+fn table_column_items(
+    table: &str,
+    partial: &str,
+    state: &WorkspaceState,
+) -> Option<Vec<CompletionItem>> {
+    let items = with_table_model(state, table, |model| {
+        model_columns(model)
+            .into_iter()
+            .filter(|c| c.db_name().starts_with(partial))
+            .map(|c| field_item(c.db_name(), &c.mapped_type.to_string()))
+            .collect::<Vec<_>>()
+    })?;
+    finalize(items)
 }
 
 /// REQ-CMP-04: table / column names inside an `op.*` string argument.
@@ -1337,18 +1509,294 @@ fn complete_op_table_or_column(
                 .collect();
             finalize(items)
         }
-        OpSlot::Column => {
-            let table = op_table_name(op, source)?;
-            let items = with_table_model(state, &table, |model| {
-                model_columns(model)
-                    .into_iter()
-                    .filter(|c| c.db_name().starts_with(partial))
-                    .map(|c| field_item(c.db_name(), &c.mapped_type.to_string()))
-                    .collect::<Vec<_>>()
-            })?;
-            finalize(items)
+        OpSlot::Column => table_column_items(&op_table_name(op, source)?, partial, state),
+        OpSlot::Columns(src) => table_column_items(&op_arg_table(op, src, source)?, partial, state),
+    }
+}
+
+/// Display detail of a relationship: `Target` or `list[Target]`.
+fn rel_detail(rel: &Relationship) -> String {
+    if rel.is_list {
+        format!("list[{}]", rel.target_model)
+    } else {
+        rel.target_model.clone()
+    }
+}
+
+/// Column then relationship attribute names of `model`, columns first.
+fn attr_items(model: &Model, prefix: &str) -> Vec<CompletionItem> {
+    let mut items: Vec<CompletionItem> = model_columns(model)
+        .into_iter()
+        .filter(|c| c.name.starts_with(prefix))
+        .map(|c| {
+            let mut item = field_item(&c.name, &c.mapped_type.to_string());
+            item.sort_text = Some(format!("0{}", c.name));
+            item
+        })
+        .collect();
+    items.extend(
+        model_relationships(model)
+            .into_iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, rel)| {
+                let mut item = field_item(k, &rel_detail(rel));
+                item.sort_text = Some(format!("1{k}"));
+                item
+            }),
+    );
+    items
+}
+
+/// Name of the class enclosing `leaf`, from the tree only.
+fn enclosing_class_tree(leaf: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let mut node = leaf;
+    loop {
+        match node.kind() {
+            "class_definition" => {
+                return Some(node_text(node.child_by_field_name("name")?, source).to_string());
+            }
+            "function_definition" | "lambda" => return None,
+            _ => {}
+        }
+        node = node.parent()?;
+    }
+}
+
+/// For a call nested in `op.create_table(...)`: the table name it creates (inner `None` when
+/// that argument is not a plain string); outer `None` when no such call encloses `call`.
+fn enclosing_create_table(call: tree_sitter::Node, source: &[u8]) -> Option<Option<String>> {
+    let mut node = call.parent();
+    while let Some(n) = node {
+        match n.kind() {
+            "module" | "function_definition" | "class_definition" => return None,
+            "call" => {
+                let func = n.child_by_field_name("function")?;
+                if op_callee(node_text(func, source)) == Some((false, "create_table")) {
+                    return Some(
+                        n.child_by_field_name("arguments")
+                            .and_then(first_positional_arg)
+                            .and_then(|a| string_literal_value(a, source)),
+                    );
+                }
+            }
+            _ => {}
+        }
+        node = n.parent();
+    }
+    None
+}
+
+/// REQ-CMP-18: `ForeignKeyConstraint(local_cols, refcolumns)` strings.
+fn complete_fk_constraint(
+    op: &OpCall,
+    is_migration: bool,
+    partial: &str,
+    state: &WorkspaceState,
+    source: &[u8],
+) -> Option<Vec<CompletionItem>> {
+    let kwarg = kwarg_key_in_call(op.leaf, op.call, source);
+    let refs = match kwarg.as_deref() {
+        Some("columns") => false,
+        Some("refcolumns") => true,
+        Some(_) => return None,
+        None => match op.arg_idx {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    };
+    if refs {
+        return complete_fk(partial, state);
+    }
+    complete_local_columns(op.call, op.leaf, is_migration, partial, state, source)
+}
+
+/// Column strings of a constraint call: inside `op.create_table("t", …)` the columns of the
+/// model mapping `t`, else the enclosing model class's columns.
+fn complete_local_columns(
+    call: tree_sitter::Node,
+    leaf: tree_sitter::Node,
+    is_migration: bool,
+    partial: &str,
+    state: &WorkspaceState,
+    source: &[u8],
+) -> Option<Vec<CompletionItem>> {
+    match is_migration
+        .then(|| enclosing_create_table(call, source))
+        .flatten()
+    {
+        Some(table) => table_column_items(&table?, partial, state),
+        None => complete_table_arg_columns(partial, leaf, source, state),
+    }
+}
+
+/// The relationship name an `association_proxy(...)` call names: `target_collection=` else
+/// the first positional string.
+fn proxy_target_collection(call: tree_sitter::Node, source: &[u8]) -> Option<String> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    for child in args.named_children(&mut c) {
+        if child.kind() == "keyword_argument"
+            && child
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, source) == "target_collection")
+        {
+            return child
+                .child_by_field_name("value")
+                .and_then(|v| string_literal_value(v, source));
         }
     }
+    string_literal_value(first_positional_arg(args)?, source)
+}
+
+/// REQ-CMP-21: `association_proxy("rel", "attr")`.
+fn complete_association_proxy(
+    op: &OpCall,
+    partial: &str,
+    state: &WorkspaceState,
+    source: &[u8],
+) -> Option<Vec<CompletionItem>> {
+    let own = enclosing_class_tree(op.leaf, source)?;
+    let kwarg = kwarg_key_in_call(op.leaf, op.call, source);
+    let second = match kwarg.as_deref() {
+        Some("target_collection") => false,
+        Some("attr") => true,
+        Some(_) => return None,
+        None => match op.arg_idx {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+    };
+    if !second {
+        let items = with_model(state, &own, |m| {
+            model_relationships(m)
+                .into_iter()
+                .filter(|(k, _)| k.starts_with(partial))
+                .map(|(k, rel)| field_item(k, &rel_detail(rel)))
+                .collect::<Vec<_>>()
+        })?;
+        return finalize(items);
+    }
+    let rel_name = proxy_target_collection(op.call, source)?;
+    let target = with_model(state, &own, |m| {
+        model_relationships(m)
+            .into_iter()
+            .find(|(k, _)| k.as_str() == rel_name)
+            .map(|(_, rel)| rel.target_model.clone())
+    })??;
+    finalize(with_model(state, &target, |m| attr_items(m, partial))?)
+}
+
+/// REQ-CMP-22: `@validates("…")` on a model method.
+fn complete_validates(
+    op: &OpCall,
+    partial: &str,
+    state: &WorkspaceState,
+    source: &[u8],
+) -> Option<Vec<CompletionItem>> {
+    let decorator = op.call.parent()?;
+    if decorator.kind() != "decorator" || kwarg_key_in_call(op.leaf, op.call, source).is_some() {
+        return None;
+    }
+    // The decorated method must sit directly in the class body.
+    let in_class_body = decorator
+        .parent()
+        .and_then(|d| d.parent())
+        .and_then(|b| b.parent())
+        .is_some_and(|c| c.kind() == "class_definition");
+    if !in_class_body {
+        return None;
+    }
+    let own = enclosing_class_tree(op.leaf, source)?;
+    finalize(with_model(state, &own, |m| attr_items(m, partial))?)
+}
+
+/// Text shape of a `Mapped[...]` annotation string on the cursor line
+/// (`name: Mapped["`, `name: Mapped[list["`, `name: Mapped[Optional["`).
+fn mapped_annotation_text(prefix: &str) -> bool {
+    let Some(open) = open_quote_pos(prefix) else {
+        return false;
+    };
+    let before = &prefix[..open];
+    let Some(idx) = before.rfind("Mapped[") else {
+        return false;
+    };
+    let mut rest = before[idx + "Mapped[".len()..].trim_start();
+    while let Some(inner) = MAPPED_WRAPPERS.iter().find_map(|w| rest.strip_prefix(w)) {
+        rest = inner.trim_start();
+    }
+    let lead = &before[..idx];
+    rest.is_empty()
+        && !lead.contains('(')
+        && lead
+            .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
+            .trim_end()
+            .ends_with(':')
+}
+
+/// Text fallback: the nearest less-indented non-blank line above `line` opens a class.
+fn class_body_by_text(source: &str, line: u32) -> bool {
+    let lines: Vec<&str> = source.lines().collect();
+    let Some(cur) = lines.get(line as usize) else {
+        return false;
+    };
+    let indent = cur.len() - cur.trim_start().len();
+    if indent == 0 {
+        return false;
+    }
+    lines[..line as usize]
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .find(|l| l.len() - l.trim_start().len() < indent)
+        .is_some_and(|l| l.trim_start().starts_with("class "))
+}
+
+/// REQ-CMP-23: the cursor is inside a string of the `Mapped[...]` annotation of a class-body
+/// assignment. The tree decides; the text shape and indentation only when it has no verdict
+/// (unterminated string). Comments, docstrings, function locals and module level never match.
+fn in_mapped_annotation_string(site: &Site) -> bool {
+    if !mapped_annotation_text(site.prefix) || in_line_comment(site.prefix) {
+        return false;
+    }
+    if let Some(leaf) = site.leaf {
+        let mut prev = leaf;
+        let mut node = leaf;
+        loop {
+            match node.kind() {
+                "comment" => return false,
+                // A docstring or bare string statement.
+                "string"
+                    if node
+                        .parent()
+                        .is_some_and(|p| p.kind() == "expression_statement") =>
+                {
+                    return false;
+                }
+                "assignment" => {
+                    let in_type = node
+                        .child_by_field_name("type")
+                        .is_some_and(|t| t.id() == prev.id());
+                    let in_class_body = node
+                        .parent()
+                        .filter(|p| p.kind() == "expression_statement")
+                        .and_then(|p| p.parent())
+                        .and_then(|b| b.parent())
+                        .is_some_and(|c| c.kind() == "class_definition");
+                    return in_type && in_class_body;
+                }
+                "function_definition" | "lambda" | "class_definition" | "module" => break,
+                _ => {}
+            }
+            prev = node;
+            match node.parent() {
+                Some(p) => node = p,
+                None => break,
+            }
+        }
+    }
+    class_body_by_text(site.source, site.pos.line)
 }
 
 fn complete_snippets(prefix: &str, in_class: bool) -> Option<Vec<CompletionItem>> {
@@ -1557,6 +2005,7 @@ pub fn provide_completions(
     source: &str,
     pos: Position,
     state: &WorkspaceState,
+    roots: &[Uri],
 ) -> Option<Vec<CompletionItem>> {
     let prefix = line_prefix(source, pos.line, pos.character);
     let str_pfx = string_prefix_at_cursor(source, pos);
@@ -1587,7 +2036,13 @@ pub fn provide_completions(
         word_pfx: &word_pfx,
         in_string: in_open_str,
         leaf,
+        roots,
     };
+
+    // REQ-CMP-23: strings inside a `Mapped[...]` annotation → model names.
+    if in_open_str && in_mapped_annotation_string(&site) {
+        return complete_model_names(&str_pfx, state);
+    }
 
     // Text-based context detection — robust against incomplete source.
     match innermost_call_name(&prefix).as_deref() {
@@ -1652,12 +2107,43 @@ pub fn provide_completions(
             if arg_idx >= first_col_arg
                 && kwarg_key_in_call(leaf, call_node, source_bytes).is_none()
             {
-                return complete_table_arg_columns(&str_pfx, leaf, source_bytes, state);
+                return complete_local_columns(
+                    call_node,
+                    leaf,
+                    state.migration_files.contains_key(uri),
+                    &str_pfx,
+                    state,
+                    source_bytes,
+                );
             }
         }
 
         // REQ-CMP-05 (multi-line): ForeignKey("…") → table.column targets
         "ForeignKey" if in_string_ts => return complete_fk(&str_pfx, state),
+
+        // REQ-CMP-18/21/22 (strings in constructs outside the op rules)
+        "ForeignKeyConstraint" | "association_proxy" | "validates" if in_string_ts => {
+            let op = OpCall {
+                batch: false,
+                name: "",
+                call: call_node,
+                leaf,
+                arg_idx,
+            };
+            return match base_name.as_str() {
+                "ForeignKeyConstraint" => complete_fk_constraint(
+                    &op,
+                    state.migration_files.contains_key(uri),
+                    &str_pfx,
+                    state,
+                    source_bytes,
+                ),
+                "association_proxy" => {
+                    complete_association_proxy(&op, &str_pfx, state, source_bytes)
+                }
+                _ => complete_validates(&op, &str_pfx, state, source_bytes),
+            };
+        }
 
         // REQ-CMP-06..10 (multi-line): relationship(…) kwarg completions via AST
         "relationship" => {
@@ -1844,9 +2330,18 @@ mod tests {
     }
 
     fn complete_at(marked: &str, u: &Uri, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
+        complete_at_in(marked, u, state, &[])
+    }
+
+    fn complete_at_in(
+        marked: &str,
+        u: &Uri,
+        state: &WorkspaceState,
+        roots: &[Uri],
+    ) -> Option<Vec<CompletionItem>> {
         let (src, pos) = cursor(marked);
         parse_and_store(&src, u, state);
-        provide_completions(u, &src, pos, state)
+        provide_completions(u, &src, pos, state, roots)
     }
 
     fn labels(items: &Option<Vec<CompletionItem>>) -> Vec<String> {
@@ -1885,7 +2380,7 @@ mod tests {
             line: 3,
             character: 7,
         }; // after "op."
-        let items = provide_completions(&u, src, pos, &state).unwrap();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap();
         assert!(items.iter().any(|i| i.label == "add_column"), "{items:?}");
         assert!(items.iter().any(|i| i.label == "create_table"), "{items:?}");
     }
@@ -1901,7 +2396,7 @@ mod tests {
             line: 0,
             character: 3,
         };
-        assert!(provide_completions(&u, src, pos, &state).is_none());
+        assert!(provide_completions(&u, src, pos, &state, &[]).is_none());
     }
 
     // ── REQ-CMP-05: FK completions ────────────────────────────────────────────
@@ -1920,7 +2415,7 @@ mod tests {
             line: 1,
             character: 39,
         }; // inside "us" (on the 's')
-        let items = provide_completions(&u, src, pos, &state);
+        let items = provide_completions(&u, src, pos, &state, &[]);
         let items = items.unwrap_or_default();
         assert!(
             items.iter().any(|i| i.label.starts_with("users.")),
@@ -1940,7 +2435,7 @@ mod tests {
             line: 1,
             character: src.lines().nth(1).unwrap().len() as u32,
         };
-        let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap_or_default();
         assert!(
             items.iter().any(|i| i.label == "back_populates="),
             "{items:?}"
@@ -2028,7 +2523,7 @@ mod tests {
             line: 1,
             character: src.lines().nth(1).unwrap().len() as u32,
         };
-        let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap_or_default();
         assert!(items.iter().any(|i| i.label == "joined"), "{items:?}");
         assert!(items.iter().any(|i| i.label == "selectin"), "{items:?}");
     }
@@ -2045,7 +2540,7 @@ mod tests {
             line: 1,
             character: src.lines().nth(1).unwrap().len() as u32,
         };
-        let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap_or_default();
         assert!(
             items.iter().any(|i| i.label == "all, delete-orphan"),
             "{items:?}"
@@ -2072,7 +2567,7 @@ mod tests {
             line: 3,
             character: char_pos,
         };
-        let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap_or_default();
         assert!(
             items.iter().any(|i| i.label == "delete-orphan"),
             "multi-line cascade after existing token should offer delete-orphan; got {items:?}"
@@ -2091,7 +2586,7 @@ mod tests {
             line: 1,
             character: src.lines().nth(1).unwrap().len() as u32,
         };
-        let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap_or_default();
         assert!(items.iter().any(|i| i.label == "primary_key="), "{items:?}");
         assert!(items.iter().any(|i| i.label == "nullable="), "{items:?}");
     }
@@ -2108,7 +2603,7 @@ mod tests {
             line: 0,
             character: 7,
         };
-        let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap_or_default();
         assert!(items.iter().any(|i| i.label == "samodel"), "{items:?}");
     }
 
@@ -2128,7 +2623,7 @@ mod tests {
             line: 3,
             character: 10,
         };
-        let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap_or_default();
         assert!(
             items.iter().any(|i| i.label.starts_with("users.")),
             "multi-line ForeignKey should offer FK targets; got {items:?}"
@@ -2149,7 +2644,7 @@ mod tests {
             line: 2,
             character: 4,
         };
-        let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap_or_default();
         assert!(
             items.iter().any(|i| i.label == "primary_key="),
             "multi-line mapped_column should offer kwargs; got {items:?}"
@@ -2170,7 +2665,7 @@ mod tests {
             line: 2,
             character: 7,
         };
-        let items = provide_completions(&u, src, pos, &state).unwrap_or_default();
+        let items = provide_completions(&u, src, pos, &state, &[]).unwrap_or_default();
         assert!(
             items.iter().any(|i| i.label == "User"),
             "multi-line relationship positional string should offer model names; got {items:?}"
@@ -2192,7 +2687,7 @@ mod tests {
         }; // after "title."
         // This line ends with "title.lower()" and cursor is inside lower() call
         // but "lower" is not an SA call, so should return None
-        assert!(provide_completions(&u, src, pos, &state).is_none());
+        assert!(provide_completions(&u, src, pos, &state, &[]).is_none());
     }
 
     // ── 95p.1: op. boundary, op-call gating, kwarg values ─────────────────────
@@ -2564,5 +3059,508 @@ mod tests {
         let src = "class Post(Base):\n    author = relationship(\n        \"User\",\n        foreign_keys=\"[User.¦]\",\n    )\n";
         let items = complete_at(src, &u, &state);
         assert_eq!(labels(&items), vec!["email", "id"]);
+    }
+
+    // ── REQ-CMP-18..24: strings naming columns, relationships and models ──────
+
+    /// `User` (users: email_addr, id; rels audit, posts) and `Post` (posts: title, user_id).
+    fn str_site_state() -> WorkspaceState {
+        let state = WorkspaceState::new();
+        make_user_with_inherited(&state, &uri("file:///models.py"));
+        make_model_with_cols(
+            &state,
+            &uri("file:///posts.py"),
+            "Post",
+            "posts",
+            &["title", "user_id"],
+        );
+        state
+    }
+
+    fn str_site_migration() -> (WorkspaceState, Uri) {
+        let state = str_site_state();
+        let u = uri("file:///v1.py");
+        mark_migration(&state, &u);
+        (state, u)
+    }
+
+    #[test]
+    fn req_cmp_18_fk_constraint_lists() {
+        let state = str_site_state();
+        let u = uri("file:///user.py");
+        let wrap = |call: &str| {
+            format!(
+                "class User(Base):\n    __tablename__ = \"users\"\n    __table_args__ = ({call},)"
+            )
+        };
+        let items = complete_at(
+            &wrap("ForeignKeyConstraint([\"¦\"], [\"posts.title\"])"),
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), vec!["email_addr", "id"]);
+        let items = complete_at(
+            &wrap("ForeignKeyConstraint(columns=[\"¦\"], refcolumns=[])"),
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), vec!["email_addr", "id"]);
+        let items = complete_at(&wrap("ForeignKeyConstraint([\"id\"], [\"¦\"])"), &u, &state);
+        assert_eq!(
+            labels(&items),
+            vec![
+                "posts.title",
+                "posts.user_id",
+                "users.email_addr",
+                "users.id"
+            ]
+        );
+        let items = complete_at(
+            &wrap("ForeignKeyConstraint([\"id\"], [\"users.i¦\"])"),
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), vec!["users.id"]);
+        // Name kwarg and cursor outside any string → nothing.
+        assert!(
+            complete_at(
+                &wrap("ForeignKeyConstraint([\"id\"], [\"posts.id\"], name=\"¦\")"),
+                &u,
+                &state
+            )
+            .is_none()
+        );
+        assert!(
+            complete_at(
+                &wrap("ForeignKeyConstraint([¦], [\"posts.id\"])"),
+                &u,
+                &state
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn req_cmp_18_fk_constraint_inside_create_table() {
+        let (state, u) = str_site_migration();
+        let wrap = |t: &str| {
+            format!(
+                "def upgrade():\n    op.create_table(\"{t}\", sa.Column(\"x\"), sa.ForeignKeyConstraint([\"¦\"], [\"users.id\"]))"
+            )
+        };
+        let items = complete_at(&wrap("posts"), &u, &state);
+        assert_eq!(labels(&items), vec!["title", "user_id"]);
+        // No model maps the table → nothing.
+        assert!(complete_at(&wrap("badges"), &u, &state).is_none());
+        let items = complete_at(
+            "def upgrade():\n    op.create_table(\"posts\", sa.ForeignKeyConstraint([\"user_id\"], [\"¦\"]))",
+            &u,
+            &state,
+        );
+        assert!(labels(&items).contains(&"users.id".to_string()));
+    }
+
+    #[test]
+    fn req_cmp_19_create_foreign_key_columns() {
+        let (state, u) = str_site_migration();
+        let at = |call: &str| complete_at(&format!("def upgrade():\n    {call}"), &u, &state);
+        let posts = vec!["title", "user_id"];
+        let users = vec!["email_addr", "id"];
+        assert_eq!(
+            labels(&at(
+                "op.create_foreign_key(\"fk\", \"posts\", \"users\", [\"¦\"], [\"id\"])"
+            )),
+            posts
+        );
+        assert_eq!(
+            labels(&at(
+                "op.create_foreign_key(\"fk\", \"posts\", \"users\", [\"user_id\"], [\"¦\"])"
+            )),
+            users
+        );
+        assert_eq!(
+            labels(&at(
+                "op.create_foreign_key(\"fk\", source_table=\"posts\", referent_table=\"users\", local_cols=[\"¦\"], remote_cols=[\"id\"])"
+            )),
+            posts
+        );
+        assert_eq!(
+            labels(&at(
+                "op.create_foreign_key(\"fk\", \"posts\", \"users\", [\"user_id\"], remote_cols=[\"¦\"])"
+            )),
+            users
+        );
+        // Unknown tables → nothing.
+        assert!(
+            at("op.create_foreign_key(\"fk\", \"nope\", \"users\", [\"¦\"], [\"id\"])").is_none()
+        );
+        assert!(
+            at("op.create_foreign_key(\"fk\", \"posts\", \"nope\", [\"user_id\"], [\"¦\"])")
+                .is_none()
+        );
+        // Batch: local list uses the batch table, remote the referent at positional 1.
+        let batch = |call: &str| {
+            complete_at(
+                &format!(
+                    "def upgrade():\n    with op.batch_alter_table(\"posts\") as batch_op:\n        {call}"
+                ),
+                &u,
+                &state,
+            )
+        };
+        assert_eq!(
+            labels(&batch(
+                "batch_op.create_foreign_key(\"fk\", \"users\", [\"¦\"], [\"id\"])"
+            )),
+            posts
+        );
+        assert_eq!(
+            labels(&batch(
+                "batch_op.create_foreign_key(\"fk\", \"users\", [\"user_id\"], [\"¦\"])"
+            )),
+            users
+        );
+    }
+
+    #[test]
+    fn req_cmp_20_index_constraint_columns() {
+        let (state, u) = str_site_migration();
+        let at = |call: &str| complete_at(&format!("def upgrade():\n    {call}"), &u, &state);
+        let posts = vec!["title", "user_id"];
+        for op in [
+            "create_index",
+            "create_unique_constraint",
+            "create_primary_key",
+        ] {
+            assert_eq!(
+                labels(&at(&format!("op.{op}(\"n\", \"posts\", [\"¦\"])"))),
+                posts,
+                "{op}"
+            );
+            assert_eq!(
+                labels(&at(&format!(
+                    "op.{op}(\"n\", table_name=\"posts\", columns=[\"¦\"])"
+                ))),
+                posts,
+                "{op}"
+            );
+        }
+        let items = complete_at(
+            "def upgrade():\n    with op.batch_alter_table(\"posts\") as batch_op:\n        batch_op.create_index(\"ix\", [\"¦\"])",
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), posts);
+        // The table slot offers workspace tables; the name slot nothing.
+        assert_eq!(
+            labels(&at("op.create_index(\"ix\", \"¦\")")),
+            vec!["posts", "users"]
+        );
+        assert_eq!(
+            labels(&at("op.create_index(table_name=\"¦\")")),
+            vec!["posts", "users"]
+        );
+        assert!(at("op.create_index(\"¦\", \"posts\", [\"a\"])").is_none());
+        // Unknown table → nothing.
+        assert!(at("op.create_index(\"ix\", \"nope\", [\"¦\"])").is_none());
+    }
+
+    fn proxy_state() -> WorkspaceState {
+        let state = WorkspaceState::new();
+        let mut user = new_model("User", "users", vec![col("id", None)]);
+        user.relationships
+            .insert("tags".to_string(), rel("tags", "Tag", true));
+        let mut tag = new_model("Tag", "tags", vec![col("id", None), col("name", None)]);
+        tag.relationships
+            .insert("owner".to_string(), rel("owner", "User", false));
+        state.update_file(&uri("file:///user.py"), vec![user]);
+        state.update_file(&uri("file:///tag.py"), vec![tag]);
+        state
+    }
+
+    #[test]
+    fn req_cmp_21_association_proxy() {
+        let state = proxy_state();
+        let u = uri("file:///user.py");
+        let wrap = |call: &str| format!("class User(Base):\n    names = {call}");
+        let items = complete_at(&wrap("association_proxy(\"¦\", \"name\")"), &u, &state);
+        assert_eq!(labels(&items), vec!["tags"]);
+        assert_eq!(items.unwrap()[0].detail.as_deref(), Some("list[Tag]"));
+        let items = complete_at(&wrap("association_proxy(\"tags\", \"¦\")"), &u, &state);
+        assert_eq!(labels(&items), vec!["id", "name", "owner"]);
+        let items = complete_at(
+            &wrap("association_proxy(target_collection=\"tags\", attr=\"na¦\")"),
+            &u,
+            &state,
+        );
+        assert_eq!(labels(&items), vec!["name"]);
+        // Unresolved relationship, other kwargs, cursor outside the string → nothing.
+        assert!(complete_at(&wrap("association_proxy(\"tagz\", \"¦\")"), &u, &state).is_none());
+        assert!(
+            complete_at(
+                &wrap("association_proxy(\"tags\", creator=\"¦\")"),
+                &u,
+                &state
+            )
+            .is_none()
+        );
+        assert!(complete_at(&wrap("association_proxy(\"tags\", ¦)"), &u, &state).is_none());
+        // Outside a model class → nothing.
+        assert!(complete_at("names = association_proxy(\"¦\", \"name\")", &u, &state).is_none());
+    }
+
+    #[test]
+    fn req_cmp_22_validates() {
+        let state = str_site_state();
+        let u = uri("file:///user.py");
+        let src = "class User(Base):\n    @validates(\"¦\")\n    def check(self, key, value):\n        return value";
+        let items = complete_at(src, &u, &state);
+        assert_eq!(labels(&items), vec!["email", "id", "audit", "posts"]);
+        let src = "class User(Base):\n    @orm.validates(\"email\", \"po¦\")\n    def check(self, key, value):\n        return value";
+        assert_eq!(labels(&complete_at(src, &u, &state)), vec!["posts"]);
+        // Keyword arguments, non-model classes, module-level functions → nothing.
+        let src = "class User(Base):\n    @validates(\"email\", include_removes=\"¦\")\n    def check(self, key, value):\n        return value";
+        assert!(complete_at(src, &u, &state).is_none());
+        let src = "class Plain:\n    @validates(\"¦\")\n    def check(self, key, value):\n        return value";
+        assert!(complete_at(src, &u, &state).is_none());
+        let src = "@validates(\"¦\")\ndef check(key, value):\n    return value";
+        assert!(complete_at(src, &u, &state).is_none());
+    }
+
+    #[test]
+    fn req_cmp_23_mapped_annotation_strings() {
+        let state = str_site_state();
+        let u = uri("file:///comment.py");
+        for ann in [
+            "Mapped[\"¦\"]",
+            "Mapped[list[\"¦\"]]",
+            "Mapped[List[\"¦\"]]",
+            "Mapped[Optional[\"¦\"]]",
+        ] {
+            let src = format!("class Comment(Base):\n    author: {ann} = relationship()");
+            assert_eq!(
+                labels(&complete_at(&src, &u, &state)),
+                vec!["Post", "User"],
+                "{ann}"
+            );
+        }
+        let src = "class Comment(Base):\n    author: Mapped[\"Us¦\"] = relationship()";
+        assert_eq!(labels(&complete_at(src, &u, &state)), vec!["User"]);
+        // Other strings and positions are not model names.
+        for src in [
+            "class Comment(Base):\n    author: int = foo(\"¦\")",
+            "class Comment(Base):\n    author = other[\"¦\"]",
+            "class Comment(Base):\n    author: Mapped[int] = mapped_column(\"¦\")",
+            "def f(author: Mapped[\"¦\"]):\n    pass",
+        ] {
+            assert!(
+                !labels(&complete_at(src, &u, &state)).contains(&"User".to_string()),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn req_cmp_24_dotted_relationship_target() {
+        let state = WorkspaceState::new();
+        let model = |name: &str, table: &str| new_model(name, table, vec![col("id", None)]);
+        state.update_file(
+            &uri("file:///work/src/app/models/user.py"),
+            vec![model("User", "users")],
+        );
+        state.update_file(
+            &uri("file:///work/src/pkg/__init__.py"),
+            vec![model("Item", "items")],
+        );
+        state.update_file(
+            &uri("file:///elsewhere/out/side.py"),
+            vec![model("Out", "outs")],
+        );
+        let roots = [uri("file:///work")];
+        let u = uri("file:///work/post.py");
+        let at = |t: &str| {
+            complete_at_in(
+                &format!("class Post(Base):\n    author = relationship(\"{t}¦\")"),
+                &u,
+                &state,
+                &roots,
+            )
+        };
+        assert_eq!(labels(&at("models.")), vec!["user"]);
+        assert_eq!(labels(&at("models.user.")), vec!["User"]);
+        assert_eq!(labels(&at("app.models.")), vec!["user"]);
+        assert_eq!(labels(&at("src.app.")), vec!["models"]);
+        assert_eq!(labels(&at("app.")), vec!["models"]);
+        assert_eq!(labels(&at("models.us")), vec!["user"]);
+        assert_eq!(labels(&at("pkg.")), vec!["Item"]);
+        // No contiguous match, nothing after the class, empty segment → nothing.
+        assert!(at("nomatch.").is_none());
+        assert!(at("models.user.User.").is_none());
+        assert!(at("user.models.").is_none());
+        assert!(at("models..").is_none());
+        // Absolute-path segments and models outside every root are not module paths.
+        assert!(at("work.").is_none());
+        assert!(at("elsewhere.").is_none());
+        assert!(at("out.").is_none());
+        // Without a root nothing is relative to anything.
+        assert!(
+            complete_at(
+                "class Post(Base):\n    author = relationship(\"models.¦\")",
+                &u,
+                &state
+            )
+            .is_none()
+        );
+        // Undotted targets are still model names.
+        assert_eq!(labels(&at("Us")), vec!["User"]);
+    }
+
+    #[test]
+    fn req_cmp_18_create_table_constraint_columns() {
+        let (state, u) = str_site_migration();
+        let at = |t: &str, c: &str| {
+            complete_at(
+                &format!("def upgrade():\n    op.create_table(\"{t}\", sa.Column(\"x\"), {c})"),
+                &u,
+                &state,
+            )
+        };
+        let posts = vec!["title", "user_id"];
+        for c in [
+            "sa.UniqueConstraint(\"¦\")",
+            "sa.PrimaryKeyConstraint(\"¦\")",
+            "sa.Index(\"ix\", \"¦\")",
+        ] {
+            assert_eq!(labels(&at("posts", c)), posts, "{c}");
+            // No model maps the table → nothing.
+            assert!(at("badges", c).is_none(), "{c}");
+        }
+        // Index's first argument is its name.
+        assert!(at("posts", "sa.Index(\"¦\")").is_none());
+        assert!(at("posts", "sa.UniqueConstraint(\"title\", name=\"¦\")").is_none());
+    }
+
+    #[test]
+    fn req_cmp_19_batch_referent_table_names() {
+        let (state, u) = str_site_migration();
+        let batch = |call: &str| {
+            complete_at(
+                &format!(
+                    "def upgrade():\n    with op.batch_alter_table(\"posts\") as batch_op:\n        {call}"
+                ),
+                &u,
+                &state,
+            )
+        };
+        let tables = vec!["posts", "users"];
+        assert_eq!(
+            labels(&batch(
+                "batch_op.create_foreign_key(\"fk\", \"¦\", [\"a\"], [\"b\"])"
+            )),
+            tables
+        );
+        assert_eq!(
+            labels(&batch(
+                "batch_op.create_foreign_key(\"fk\", referent_table=\"¦\", local_cols=[\"a\"], remote_cols=[\"id\"])"
+            )),
+            tables
+        );
+        // The constraint name is not a table.
+        assert!(batch("batch_op.create_foreign_key(\"¦\", \"users\", [\"a\"], [\"b\"])").is_none());
+    }
+
+    #[test]
+    fn req_cmp_19_crlf_source_counts_arguments() {
+        let (state, u) = str_site_migration();
+        let src = "def upgrade():\r\n    op.create_foreign_key(\r\n        \"fk\",\r\n        \"posts\",\r\n        \"users\",\r\n        [\"user_id\"],\r\n        [\"¦\"],\r\n    )";
+        assert_eq!(
+            labels(&complete_at(src, &u, &state)),
+            vec!["email_addr", "id"]
+        );
+    }
+
+    #[test]
+    fn req_cmp_21_association_proxy_ignores_methods() {
+        let state = proxy_state();
+        let u = uri("file:///user.py");
+        let src = "class User(Base):\n    def m(self):\n        names = association_proxy(\"¦\", \"name\")";
+        assert!(complete_at(src, &u, &state).is_none());
+    }
+
+    #[test]
+    fn req_cmp_22_validates_ignores_nested_functions() {
+        let state = str_site_state();
+        let u = uri("file:///user.py");
+        let src = "class User(Base):\n    def m(self):\n        @validates(\"¦\")\n        def inner(key, value):\n            return value";
+        assert!(complete_at(src, &u, &state).is_none());
+    }
+
+    #[test]
+    fn req_cmp_23_mapped_annotation_strings_only_in_class_body_code() {
+        let state = str_site_state();
+        let u = uri("file:///comment.py");
+        for src in [
+            "class C(Base):\n    # author: Mapped[\"¦\"]",
+            "class C(Base):\n    \"\"\"Doc\n    author: Mapped[\"¦\"]\n    \"\"\"",
+            "def f():\n    author: Mapped[\"¦\"] = None",
+            "author: Mapped[\"¦\"] = None",
+        ] {
+            assert!(
+                !labels(&complete_at(src, &u, &state)).contains(&"User".to_string()),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn req_cmp_24_dotted_target_keeps_same_named_classes() {
+        let state = WorkspaceState::new();
+        for dir in ["a", "b"] {
+            state.update_file(
+                &uri(&format!("file:///work/{dir}/user.py")),
+                vec![new_model(
+                    "User",
+                    &format!("{dir}_users"),
+                    vec![col("id", None)],
+                )],
+            );
+        }
+        let roots = [uri("file:///work")];
+        let u = uri("file:///work/post.py");
+        let at = |t: &str| {
+            complete_at_in(
+                &format!("class Post(Base):\n    author = relationship(\"{t}¦\")"),
+                &u,
+                &state,
+                &roots,
+            )
+        };
+        // Both files contribute although the class name repeats.
+        assert_eq!(labels(&at("a.user.")), vec!["User"]);
+        assert_eq!(labels(&at("b.user.")), vec!["User"]);
+        assert_eq!(labels(&at("a.")), vec!["user"]);
+        assert_eq!(labels(&at("b.")), vec!["user"]);
+    }
+
+    #[test]
+    fn req_cmp_24_dotted_target_uses_outermost_root() {
+        let state = WorkspaceState::new();
+        state.update_file(
+            &uri("file:///work/src/app/models/user.py"),
+            vec![new_model("User", "users", vec![col("id", None)])],
+        );
+        let u = uri("file:///work/post.py");
+        for roots in [
+            [uri("file:///work"), uri("file:///work/src")],
+            [uri("file:///work/src"), uri("file:///work")],
+        ] {
+            let items = complete_at_in(
+                "class Post(Base):\n    author = relationship(\"src.app.¦\")",
+                &u,
+                &state,
+                &roots,
+            );
+            assert_eq!(labels(&items), vec!["models"]);
+        }
     }
 }

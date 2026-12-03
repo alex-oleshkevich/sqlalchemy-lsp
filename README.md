@@ -13,6 +13,10 @@ A language server for SQLAlchemy ORM and Alembic, plus a `check` command that ru
 | Navigation | go to definition, find references and rename for models, columns, relationships and FK targets; revision ids in `down_revision` and `depends_on` |
 | Code lens | per model: incoming FKs, relationships and migrations that mention it; per migration: head or child count |
 | Document links | FK strings, relationship targets and `op.*` table names link to the model |
+| Document highlight | other mentions of the model, table, column or relationship named in the string under the cursor, within the file |
+| Selection range | expand selection from a name inside a reference string (`users` → `users.id` → the string → the call) |
+| Semantic tokens (opt-in) | model, table, column, relationship and revision names inside strings, colored by what they resolve to |
+| Type hierarchy (opt-in) | supertypes and subtypes of mapped classes and mixins |
 | Inlay hints | resolved FK targets, relationship types, the database column name when it differs from the attribute, the model behind a table name in migrations |
 | Signature help | model constructors and `relationship()` |
 | Symbols | Alembic revisions in the workspace symbol picker |
@@ -202,6 +206,38 @@ sqlalchemy-lsp lsp --stdio
 ```
 
 It also handles the `sqlalchemy.showSchema` command (an optional format string, or `{ model, hops, format }`) and `sqlalchemy.showMigrationGraph`. Both return the diagram as text.
+
+### Opt-in features
+
+Semantic tokens and type hierarchy are off unless the client turns them on with `initializationOptions`:
+
+```json
+{ "semanticTokens": true, "typeHierarchy": true }
+```
+
+Neovim, in `vim.lsp.config`:
+
+```lua
+vim.lsp.config('sqlalchemy_lsp', {
+  -- cmd, filetypes and root_markers as above
+  init_options = { semanticTokens = true, typeHierarchy = true },
+})
+```
+
+Zed, in `~/.config/zed/settings.json`. Zed requests semantic tokens only when the Python language's `semantic_tokens` setting is `combined` (or `full`), and the `"..."` entry keeps Zed's default servers running alongside ours. Zed has no type hierarchy, so `typeHierarchy` is not passed here:
+
+```jsonc
+{
+  "languages": {
+    "Python": { "language_servers": ["sqlalchemy-lsp", "..."], "semantic_tokens": "combined" }
+  },
+  "lsp": {
+    "sqlalchemy-lsp": { "initialization_options": { "semanticTokens": true } }
+  }
+}
+```
+
+VS Code: the extension contributes two boolean settings, `sqlalchemy-lsp.semanticTokens` and `sqlalchemy-lsp.typeHierarchy` (both default `false`). With `semanticTokens` on, our tokens replace Pylance's coloring in Python files where we return tokens; with `typeHierarchy` on, ours replaces Pylance's type hierarchy. VS Code reads them at activation, so a change takes effect after restarting the server or the window. Helix does not request either feature.
 
 ## License
 

@@ -2,6 +2,8 @@ use tower_lsp_server::ls_types::{
     InlayHint, InlayHintKind, InlayHintLabel, InlayHintTooltip, Position, Range, Uri,
 };
 
+use crate::alembic::{OpCall, OpColumn, TableRef};
+use crate::model::types::{Column, ForeignKeyRef, Model};
 use crate::state::WorkspaceState;
 
 fn lsp_pos(line: u32, col: u32) -> Position {
@@ -29,53 +31,41 @@ fn hint(position: Position, label: String, tooltip: String) -> InlayHint {
 }
 
 pub fn provide_inlay_hints(uri: &Uri, range: &Range, state: &WorkspaceState) -> Vec<InlayHint> {
+    // Clone the file's facts out of the DashMap guards first: resolving re-locks file_models
+    // and the indexes, and a Ref held across that deadlocks under a concurrent writer.
+    let models = state
+        .file_models
+        .get(uri)
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let mixins = state
+        .file_mixins
+        .get(uri)
+        .map(|m| m.clone())
+        .unwrap_or_default();
+    let core_tables = state
+        .file_facts
+        .get(uri)
+        .map(|f| f.core_tables.clone())
+        .unwrap_or_default();
+    let op_calls = state
+        .migration_files
+        .get(uri)
+        .map(|m| m.op_calls.clone())
+        .unwrap_or_default();
+
     let mut hints = Vec::new();
 
-    migration_table_hints(uri, range, state, &mut hints);
+    migration_table_hints(&op_calls, range, state, &mut hints);
+    migration_column_hints(uri, &op_calls, range, state, &mut hints);
 
-    let file_models = match state.file_models.get(uri) {
-        Some(m) => m.clone(),
-        None => {
-            hints.sort_by_key(|h| (h.position.line, h.position.character));
-            return hints;
-        }
-    };
-
-    for model in file_models.iter() {
+    for model in &models {
         for col in model.columns.values() {
-            if !in_range(range, col.full_range.start_line) {
-                continue;
-            }
-            let end = lsp_pos(col.full_range.end_line, col.full_range.end_col);
-
-            // Database column name hint (REQ-HINT-06); pushed before the FK hint so it comes
-            // first at the shared position.
-            if col.db_name() != col.name {
-                hints.push(hint(
-                    end,
-                    format!("→ db: {}", col.db_name()),
-                    format!(
-                        "Database column `{}` (attribute `{}`)",
-                        col.db_name(),
-                        col.name
-                    ),
-                ));
-            }
-
-            // FK column hints
-            let fk = match &col.foreign_key {
-                Some(fk) => fk.clone(),
-                None => continue,
-            };
-            // Resolve the FK target (table string or `Model.col` attribute form); a hint
-            // is shown only when the target column exists.
-            let (target_model, target_col) = match state.resolve_fk_target(&fk) {
-                Some((_, m, Some(c))) => (m.name, c.name),
-                _ => continue,
-            };
-            let label = format!("→ {}.{}", target_model, target_col);
-            let tooltip = format!("Foreign key to {}.{}", target_model, target_col);
-            hints.push(hint(end, label, tooltip));
+            column_hints(col, range, state, &mut hints);
+        }
+        // `__table_args__` `ForeignKeyConstraint` referred columns.
+        for fk in model.table_args.iter().flat_map(|ta| &ta.referred_columns) {
+            fk_ref_hint(fk, range, state, &mut hints);
         }
 
         // Relationship hints
@@ -98,46 +88,169 @@ pub fn provide_inlay_hints(uri: &Uri, range: &Range, state: &WorkspaceState) -> 
             };
             let cardinality = if rel.is_list { "collection" } else { "scalar" };
             let tooltip = format!("Relationship to {} ({cardinality})", rel.target_model);
-            hints.push(InlayHint {
-                position: lsp_pos(rel.full_range.end_line, rel.full_range.end_col),
-                label: InlayHintLabel::String(label),
-                kind: Some(InlayHintKind::TYPE),
-                tooltip: Some(InlayHintTooltip::String(tooltip)),
-                padding_left: Some(true),
-                padding_right: None,
-                text_edits: None,
-                data: None,
-            });
+            hints.push(hint(
+                lsp_pos(rel.full_range.end_line, rel.full_range.end_col),
+                label,
+                tooltip,
+            ));
         }
+
+        association_proxy_hints(model, range, state, &mut hints);
     }
 
+    for col in mixins.iter().flat_map(|m| m.attributes.columns.values()) {
+        column_hints(col, range, state, &mut hints);
+    }
+
+    for fk in core_tables
+        .iter()
+        .flat_map(|t| &t.columns)
+        .filter_map(|c| c.foreign_key.as_ref())
+    {
+        fk_ref_hint(fk, range, state, &mut hints);
+    }
+
+    dedup_sorted(hints)
+}
+
+/// Sorts by position (stable: of hints sharing a position, the one pushed first stays first)
+/// and drops a hint repeating the label of another at the same position. Repeats are expected:
+/// a mixin's or model's attributes include its same-file ancestors' (same ranges), and
+/// `batch_op.*` calls repeat their `batch_alter_table` table reference.
+fn dedup_sorted(mut hints: Vec<InlayHint>) -> Vec<InlayHint> {
     hints.sort_by_key(|h| (h.position.line, h.position.character));
-    hints
+    let mut out: Vec<InlayHint> = Vec::with_capacity(hints.len());
+    for h in hints {
+        let repeated = out
+            .iter()
+            .rev()
+            .take_while(|o| o.position == h.position)
+            .any(|o| same_label(&o.label, &h.label));
+        if !repeated {
+            out.push(h);
+        }
+    }
+    out
+}
+
+fn same_label(a: &InlayHintLabel, b: &InlayHintLabel) -> bool {
+    matches!((a, b), (InlayHintLabel::String(x), InlayHintLabel::String(y)) if x == y)
+}
+
+/// The DB-name hint (REQ-HINT-06) and the FK hint of a model or mixin column, at the end of
+/// its declaration.
+fn column_hints(col: &Column, range: &Range, state: &WorkspaceState, hints: &mut Vec<InlayHint>) {
+    if !in_range(range, col.full_range.start_line) {
+        return;
+    }
+    let end = lsp_pos(col.full_range.end_line, col.full_range.end_col);
+
+    // Pushed before the FK hint so it comes first at the shared position.
+    if col.db_name() != col.name {
+        hints.push(hint(
+            end,
+            format!("→ db: {}", col.db_name()),
+            format!(
+                "Database column `{}` (attribute `{}`)",
+                col.db_name(),
+                col.name
+            ),
+        ));
+    }
+
+    if let Some(fk) = &col.foreign_key {
+        push_fk_hint(fk, end, state, hints);
+    }
+}
+
+/// FK hint right after the reference itself (`ForeignKeyConstraint` refcolumns, Core-table
+/// and migration `ForeignKey(...)` arguments); `fk.range` spans the whole string or attribute.
+fn fk_ref_hint(
+    fk: &ForeignKeyRef,
+    range: &Range,
+    state: &WorkspaceState,
+    hints: &mut Vec<InlayHint>,
+) {
+    if in_range(range, fk.range.start_line) {
+        push_fk_hint(
+            fk,
+            lsp_pos(fk.range.end_line, fk.range.end_col),
+            state,
+            hints,
+        );
+    }
+}
+
+/// `→ Model.col` at `at` when the FK target (table string or `Model.col` attribute form)
+/// resolves to an existing column.
+fn push_fk_hint(
+    fk: &ForeignKeyRef,
+    at: Position,
+    state: &WorkspaceState,
+    hints: &mut Vec<InlayHint>,
+) {
+    let Some((_, model, Some(col))) = state.resolve_fk_target(fk) else {
+        return;
+    };
+    hints.push(hint(
+        at,
+        format!("→ {}.{}", model.name, col.name),
+        format!("Foreign key to {}.{}", model.name, col.name),
+    ));
+}
+
+/// `→ Target.attr` at the end of each `association_proxy("rel", "attr")` whose relationship
+/// exists on `model` (own or inherited) and whose target model has `attr` as a column or
+/// relationship.
+fn association_proxy_hints(
+    model: &Model,
+    range: &Range,
+    state: &WorkspaceState,
+    hints: &mut Vec<InlayHint>,
+) {
+    for proxy in &model.association_proxies {
+        if !in_range(range, proxy.full_range.start_line) {
+            continue;
+        }
+        let Some(rel) = model.relationship(&proxy.relationship) else {
+            continue;
+        };
+        let Some((_, target)) = state.find_model(&rel.target_model) else {
+            continue;
+        };
+        if target.column(&proxy.attribute).is_none()
+            && target.relationship(&proxy.attribute).is_none()
+        {
+            continue;
+        }
+        hints.push(hint(
+            lsp_pos(proxy.full_range.end_line, proxy.full_range.end_col),
+            format!("→ {}.{}", target.name, proxy.attribute),
+            format!(
+                "Proxy through `{}.{}` to `{}.{}`",
+                model.name, proxy.relationship, target.name, proxy.attribute
+            ),
+        ));
+    }
 }
 
 /// `→ Model` right after the table string of each `op.*` call that resolves to a model
 /// (REQ-HINT-07). Only migration files carry op calls, so other files yield nothing.
 fn migration_table_hints(
-    uri: &Uri,
+    op_calls: &[OpCall],
     range: &Range,
     state: &WorkspaceState,
     hints: &mut Vec<InlayHint>,
 ) {
-    let Some(mf) = state.migration_files.get(uri) else {
-        return;
-    };
-    // `batch_op.*` calls repeat their `batch_alter_table` reference; hint each string once.
-    let mut seen: Vec<(u32, u32)> = Vec::new();
-    for op in &mf.op_calls {
+    for op in op_calls {
         for tref in [&op.table_name, &op.referent_table].into_iter().flatten() {
             let r = tref.range;
-            if !in_range(range, r.start_line) || seen.contains(&(r.end_line, r.end_col)) {
+            if !in_range(range, r.start_line) {
                 continue;
             }
             let Some((model_uri, model)) = state.model_for_table(&tref.name) else {
                 continue;
             };
-            seen.push((r.end_line, r.end_col));
             let file = model_uri
                 .path()
                 .as_str()
@@ -151,6 +264,105 @@ fn migration_table_hints(
                 format!("Table `{}` → model `{}` ({file})", tref.name, model.name),
             ));
         }
+    }
+}
+
+/// Column hints of migration ops: `→ Model.col` after each FK argument, `→ Model.attr` after
+/// each `remote_cols` string (a column of the referent table's model, matched by DB name), and
+/// `→ Model.attr` after a `column_refs` string only when the attribute is named differently
+/// from the DB column (otherwise the hint repeats the string).
+fn migration_column_hints(
+    uri: &Uri,
+    op_calls: &[OpCall],
+    range: &Range,
+    state: &WorkspaceState,
+    hints: &mut Vec<InlayHint>,
+) {
+    for op in op_calls {
+        for fk in &op.foreign_keys {
+            fk_ref_hint(fk, range, state, hints);
+        }
+        op_column_hints(
+            uri,
+            op.table_name.as_ref(),
+            &op.column_refs,
+            true,
+            range,
+            state,
+            hints,
+        );
+        op_column_hints(
+            uri,
+            op.referent_table.as_ref(),
+            &op.remote_columns,
+            false,
+            range,
+            state,
+            hints,
+        );
+    }
+}
+
+/// Position right after the closing delimiter of the string `c` (`"`, `'`, `"""` or `'''`),
+/// read from the source: `c.range` is the string content. `None` for a string spanning lines
+/// or a file without indexed source (P4).
+fn after_column_string(uri: &Uri, state: &WorkspaceState, c: &OpColumn) -> Option<Position> {
+    if c.range.start_line != c.range.end_line {
+        return None;
+    }
+    let source = state.file_sources.get(uri)?;
+    let line = source.lines().nth(c.range.end_line as usize)?;
+    let closing = line.as_bytes().get(c.range.end_col as usize..)?;
+    let width = if closing.starts_with(b"'''") || closing.starts_with(b"\"\"\"") {
+        3
+    } else {
+        1
+    };
+    Some(lsp_pos(c.range.end_line, c.range.end_col + width))
+}
+
+/// `→ Model.attr` after each string of `cols` naming a column of `table`'s model by DB name;
+/// `renamed_only` skips columns whose attribute name equals the DB name.
+fn op_column_hints(
+    uri: &Uri,
+    table: Option<&TableRef>,
+    cols: &[OpColumn],
+    renamed_only: bool,
+    range: &Range,
+    state: &WorkspaceState,
+    hints: &mut Vec<InlayHint>,
+) {
+    let Some(table) = table else {
+        return;
+    };
+    if !cols.iter().any(|c| in_range(range, c.range.start_line)) {
+        return;
+    }
+    let Some((_, model)) = state.model_for_table(&table.name) else {
+        return;
+    };
+    for c in cols {
+        if !in_range(range, c.range.start_line) {
+            continue;
+        }
+        let Some(col) = model.column_by_db_name(&c.name) else {
+            continue;
+        };
+        if renamed_only && col.name == c.name {
+            continue;
+        }
+        let tooltip = if renamed_only {
+            format!(
+                "Database column `{}` → attribute `{}.{}`",
+                c.name, model.name, col.name
+            )
+        } else {
+            format!("Foreign key to {}.{}", model.name, col.name)
+        };
+        let Some(at) = after_column_string(uri, state, c) else {
+            continue;
+        };
+        hints.push(hint(at, format!("→ {}.{}", model.name, col.name), tooltip));
     }
 }
 
@@ -743,6 +955,9 @@ mod db_and_migration_hint_tests {
                     columns: vec![],
                     opaque_columns: false,
                     new_column_name: None,
+                    column_refs: Vec::new(),
+                    remote_columns: Vec::new(),
+                    foreign_keys: Vec::new(),
                 })
                 .collect(),
             down_revision_refs: vec![],
@@ -828,5 +1043,326 @@ mod db_and_migration_hint_tests {
         // A file that is not a migration never gets op hints.
         let other: Uri = "file:///scripts/tool.py".parse().unwrap();
         assert!(provide_inlay_hints(&other, &all_lines(), &state).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod string_target_hint_tests {
+    use super::*;
+
+    fn parse_py(src: &str) -> tree_sitter::Tree {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .unwrap();
+        parser.parse(src, None).unwrap()
+    }
+
+    fn index_py(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let (models, mixins) =
+            crate::parsing::extractor::extract_classes(src, &tree, &dashmap::DashMap::new());
+        let u: Uri = path.parse().unwrap();
+        state.update_file(&u, models);
+        state.update_mixins(&u, mixins);
+        state.update_facts(&u, crate::parsing::facts::extract_file_facts(src, &tree));
+        u
+    }
+
+    fn index_mig(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let tree = parse_py(src);
+        let u: Uri = path.parse().unwrap();
+        let mf = crate::alembic::extractor::extract_migration(src, &tree, None).unwrap();
+        state.file_sources.insert(u.clone(), src.to_string());
+        state.update_migration(&u, mf);
+        u
+    }
+
+    /// (line, byte column) right after the first occurrence of `needle`.
+    fn after(src: &str, needle: &str) -> (u32, u32) {
+        let end = src.find(needle).expect("needle in source") + needle.len();
+        let line = src[..end].matches('\n').count() as u32;
+        let col = end - src[..end].rfind('\n').map_or(0, |n| n + 1);
+        (line, col as u32)
+    }
+
+    fn lines(start: u32, end: u32) -> Range {
+        Range {
+            start: lsp_pos(start, 0),
+            end: lsp_pos(end, 0),
+        }
+    }
+
+    fn hints_in(u: &Uri, range: &Range, state: &WorkspaceState) -> Vec<(String, (u32, u32))> {
+        provide_inlay_hints(u, range, state)
+            .into_iter()
+            .map(|h| {
+                let InlayHintLabel::String(l) = h.label else {
+                    panic!("expected string label");
+                };
+                (l, (h.position.line, h.position.character))
+            })
+            .collect()
+    }
+
+    fn all(u: &Uri, state: &WorkspaceState) -> Vec<(String, (u32, u32))> {
+        hints_in(u, &lines(0, 1000), state)
+    }
+
+    fn h(label: &str, at: (u32, u32)) -> (String, (u32, u32)) {
+        (label.to_string(), at)
+    }
+
+    const MODELS: &str = r#"from sqlalchemy import ForeignKey
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    title_attr: Mapped[str] = mapped_column("title")
+"#;
+
+    fn workspace() -> WorkspaceState {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///models.py", MODELS);
+        state
+    }
+
+    #[test]
+    fn mixin_columns_get_fk_and_db_name_hints() {
+        let state = workspace();
+        // `Comment` inherits the same-file mixin's columns (same ranges): still one hint each.
+        let src = r#"from sqlalchemy import ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column
+
+
+class WithOwner:
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    label_attr: Mapped[str] = mapped_column("label")
+    ghost_id: Mapped[int] = mapped_column(ForeignKey("ghosts.id"))
+    bad_id: Mapped[int] = mapped_column(ForeignKey("users.nope"))
+
+
+class Comment(WithOwner):
+    __tablename__ = "comments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+"#;
+        let u = index_py(&state, "file:///mixins.py", src);
+        assert_eq!(
+            all(&u, &state),
+            vec![
+                h("→ User.id", after(src, "ForeignKey(\"users.id\"))")),
+                h("→ db: label", after(src, "mapped_column(\"label\")")),
+            ]
+        );
+        let tips: Vec<String> = provide_inlay_hints(&u, &lines(0, 1000), &state)
+            .into_iter()
+            .filter_map(|h| match h.tooltip {
+                Some(InlayHintTooltip::String(t)) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tips[0], "Foreign key to User.id");
+        // Outside the requested range: nothing.
+        assert!(hints_in(&u, &lines(0, 4), &state).is_empty());
+    }
+
+    #[test]
+    fn table_args_foreign_key_constraint_referred_columns() {
+        let state = workspace();
+        let src = r#"from sqlalchemy import ForeignKeyConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+
+class Article:
+    __tablename__ = "articles"
+    __table_args__ = (
+        ForeignKeyConstraint(["author_id"], ["users.id"]),
+        ForeignKeyConstraint(["author_id"], ["users.nope"]),
+        ForeignKeyConstraint(["author_id"], ["ghosts.id"]),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column()
+"#;
+        let u = index_py(&state, "file:///article.py", src);
+        let at = after(src, "[\"users.id\"");
+        assert_eq!(all(&u, &state), vec![h("→ User.id", at)]);
+        assert_eq!(
+            hints_in(&u, &lines(at.0, at.0), &state),
+            vec![h("→ User.id", at)]
+        );
+        assert!(hints_in(&u, &lines(0, at.0 - 1), &state).is_empty());
+    }
+
+    #[test]
+    fn core_table_column_foreign_keys() {
+        let state = workspace();
+        let src = r#"from sqlalchemy import Column, ForeignKey, Table
+from models import Base
+
+t = Table("t", Base.metadata, Column("user_id", ForeignKey("users.id")))
+u = Table("u", Base.metadata, Column("x_id", ForeignKey("users.nope")), Column("g_id", ForeignKey("ghosts.id")))
+"#;
+        let u = index_py(&state, "file:///assoc.py", src);
+        assert_eq!(
+            all(&u, &state),
+            vec![h("→ User.id", after(src, "ForeignKey(\"users.id\""))]
+        );
+    }
+
+    #[test]
+    fn migration_fk_remote_and_renamed_column_hints() {
+        let state = workspace();
+        let src = r#"from alembic import op
+import sqlalchemy as sa
+
+revision = "0002"
+down_revision = None
+
+
+def upgrade():
+    op.create_foreign_key(None, "posts", "users", ["author_id"], ["id"])
+    op.create_foreign_key("fk_x", "posts", "users", ["author_id"], ["nope"])
+    op.create_table("posts", sa.Column("author_id", sa.Integer(), sa.ForeignKey("users.id")), sa.Column("g", sa.ForeignKey("ghosts.id")), sa.UniqueConstraint("title", "author_id", "nope"))
+"#;
+        let u = index_mig(&state, "file:///versions/0002.py", src);
+        // Table hints (`→ Post`, `→ User`) are covered elsewhere; keep the column ones.
+        let cols: Vec<_> = all(&u, &state)
+            .into_iter()
+            .filter(|(l, _)| l.contains('.'))
+            .collect();
+        assert_eq!(
+            cols,
+            vec![
+                h("→ User.id", after(src, "[\"id\"")),
+                h("→ User.id", after(src, "sa.ForeignKey(\"users.id\"")),
+                h(
+                    "→ Post.title_attr",
+                    after(src, "UniqueConstraint(\"title\"")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn req_hint_09_triple_quoted_column_hint_after_delimiter() {
+        let state = workspace();
+        let src = r#"from alembic import op
+
+revision = "0003"
+down_revision = None
+
+
+def upgrade():
+    op.create_index("ix_t", "posts", ['''title'''])
+    op.create_index("ix_u", "posts", ["""title"""])
+    op.create_index("ix_m", "posts", ['''
+title'''])
+"#;
+        let u = index_mig(&state, "file:///versions/0003.py", src);
+        // Table hints (`→ Post`) are covered elsewhere; keep the column ones.
+        let cols: Vec<_> = all(&u, &state)
+            .into_iter()
+            .filter(|(l, _)| l.contains('.'))
+            .collect();
+        assert_eq!(
+            cols,
+            vec![
+                h("→ Post.title_attr", after(src, "'''title'''")),
+                h("→ Post.title_attr", after(src, "\"\"\"title\"\"\"")),
+            ]
+        );
+        let (line, _) = after(src, "'''title'''");
+        let tip = provide_inlay_hints(&u, &lines(line, line), &state)
+            .into_iter()
+            .find_map(|h| match (&h.label, h.tooltip) {
+                (InlayHintLabel::String(l), Some(InlayHintTooltip::String(t)))
+                    if l == "→ Post.title_attr" =>
+                {
+                    Some(t)
+                }
+                _ => None,
+            });
+        assert_eq!(
+            tip.as_deref(),
+            Some("Database column `title` → attribute `Post.title_attr`")
+        );
+    }
+
+    #[test]
+    fn association_proxy_hints_resolve_through_the_relationship() {
+        let state = WorkspaceState::new();
+        let src = r#"from sqlalchemy import ForeignKey
+from sqlalchemy.ext.associationproxy import association_proxy
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Tag(Base):
+    __tablename__ = "tags"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column()
+    entry_id: Mapped[int] = mapped_column(ForeignKey("entries.id"))
+    entry: Mapped["Entry"] = relationship("Entry", back_populates="tags")
+
+
+class Entry(Base):
+    __tablename__ = "entries"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tags: Mapped[list["Tag"]] = relationship("Tag", back_populates="entry")
+    tag_names = association_proxy("tags", "name")
+    tag_entries = association_proxy("tags", "entry")
+    tag_ghosts = association_proxy("tags", "nope")
+    missing_names = association_proxy("missing", "name")
+"#;
+        let u = index_py(&state, "file:///blog.py", src);
+        let proxy_lines: Vec<u32> = src
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("association_proxy(\""))
+            .map(|(i, _)| i as u32)
+            .collect();
+        let proxies: Vec<_> = all(&u, &state)
+            .into_iter()
+            .filter(|(_, (line, _))| proxy_lines.contains(line))
+            .collect();
+        assert_eq!(
+            proxies,
+            vec![
+                h(
+                    "→ Tag.name",
+                    after(src, "association_proxy(\"tags\", \"name\")")
+                ),
+                h(
+                    "→ Tag.entry",
+                    after(src, "association_proxy(\"tags\", \"entry\")")
+                ),
+            ]
+        );
+        let at = after(src, "association_proxy(\"tags\", \"name\")");
+        let tip = provide_inlay_hints(&u, &lines(at.0, at.0), &state)
+            .into_iter()
+            .find_map(|h| match h.tooltip {
+                Some(InlayHintTooltip::String(t)) => Some(t),
+                _ => None,
+            });
+        assert_eq!(
+            tip.as_deref(),
+            Some("Proxy through `Entry.tags` to `Tag.name`")
+        );
     }
 }
