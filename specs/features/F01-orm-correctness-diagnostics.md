@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.4   ·   **Last updated:** 2026-12-01
+> **Version:** 0.4   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** The correctness core of the linter — the default-on diagnostics that flag a SQLAlchemy model that is structurally wrong: a missing or duplicate table name, a foreign key pointing nowhere, a relationship wired to the wrong counterpart. These are the findings ported from the legacy server, re-coded under the `SQLA-` scheme.
 >
@@ -183,7 +183,7 @@ A foreign key names a table; if no indexed model owns that table, the FK can nev
 
 - **Triggers when** a column's `ForeignKeyRef.table` resolves to no ORM model table, no Core `Table(...)` declaration, and no model class name ([E07](../foundations/E07-data-model.md)). A schema prefix (`"public.posts.id"`) is ignored when resolving: the table is the segment before the column.
 - **Message:** `` Foreign key references unknown table `{table}` ``
-- **Range:** the FK argument's `range` (the `"table.column"` literal).
+- **Range:** the table half of the FK reference (`user` in `"user.id"`); the whole literal when it cannot be split.
 - **Example:** the [bad-fk](../foundations/E17-testing.md#bad-fk) fixture — `ForeignKey("user.id")` where the table is `users`.
 
 ```python
@@ -200,7 +200,7 @@ The table resolved, but the column half of `"table.column"` isn't on it — a co
 
 - **Triggers when** the FK's table resolves to a model, but that model (declared or inherited columns) has no column whose **database name** is `ForeignKeyRef.column`. Core `Table(...)` targets are not checked.
 - **Message:** `` Column `{column}` not found on table `{table}` ``
-- **Range:** the FK argument's `range`.
+- **Range:** the column half of the FK reference (`uid` in `"users.uid"`); the whole literal when it cannot be split.
 - **Example:** the [fk-column-not-found](../foundations/E17-testing.md#fk-column-not-found) fixture — `ForeignKey("users.uid")` where `users` has `id`, not `uid`.
 
 ```python
@@ -444,8 +444,8 @@ The catalog at a glance — every rule this spec owns, with its default severity
 | `SQLA-E103` | error | duplicate-column | `Model.duplicate_columns` | shadowed attr |
 | `SQLA-E105` | error | table-arg-column-not-found | `TableArg.columns` vs `columns` | column string |
 | `SQLA-W201` | warning | nullable-not-optional | FK `Column.args.nullable` + `MappedType` | column name |
-| `SQLA-E301` | error | unknown-fk-table | `ForeignKeyRef.table` + indexes | FK literal |
-| `SQLA-E302` | error | fk-column-not-found | target model columns | FK literal |
+| `SQLA-E301` | error | unknown-fk-table | `ForeignKeyRef.table` + indexes | FK table half |
+| `SQLA-E302` | error | fk-column-not-found | target model columns | FK column half |
 | `SQLA-W303` | warning | fk-type-mismatch | both columns' base `MappedType` | FK literal |
 | `SQLA-E401` | error | rel-target-not-found | `Relationship.target_model` + `model_index` | target |
 | `SQLA-W402` | warning | back-populates-mismatch | counterpart's `back_populates` | `back_populates` |
@@ -502,7 +502,7 @@ Correctness findings also carry **tags** per the shared diagnostic model in [E16
 
 Walk a realistic edit through the engine, using the `clean-blog` cast. You open the lint-clean workspace; the engine runs on every model file and publishes an empty diagnostic list for each — zero findings, the baseline.
 
-Now you fat-finger an edit in `models/post.py`: you change `author_id`'s FK to `ForeignKey("user.id")`, dropping the `s`. On the next debounce, `post.py` re-extracts and the engine re-runs. It resolves `"user"` against both reverse indexes, finds nothing — the table is `users`, owned by `User` — and emits `SQLA-E301` on the FK literal (REQ-DIAG-06). The squiggle lands exactly on `"user.id"`. Nothing else fires: the relationship still resolves, the back_populates pair still agrees.
+Now you fat-finger an edit in `models/post.py`: you change `author_id`'s FK to `ForeignKey("user.id")`, dropping the `s`. On the next debounce, `post.py` re-extracts and the engine re-runs. It resolves `"user"` against both reverse indexes, finds nothing — the table is `users`, owned by `User` — and emits `SQLA-E301` on the FK's table half (REQ-DIAG-06). The squiggle lands exactly on `user`. Nothing else fires: the relationship still resolves, the back_populates pair still agrees.
 
 You hover the squiggle, read "Foreign key references unknown table `user`", and fix the typo back to `"users.id"`. The file re-extracts, the FK resolves, and the engine publishes a fresh empty list for `post.py` — an explicit empty publish clears the finding ([E29 relink→empty-publish](../foundations/E29-e2e-testing.md)). Had you instead opened `models/user.py` and renamed the `User` table, `post.py`'s diagnostic would have updated *without reopening it*, because the reverse index rebuilt and `post.py` re-ran ([E29 external-write→re-index](../foundations/E29-e2e-testing.md)).
 
@@ -614,8 +614,8 @@ Each scenario seeds a fixture from the [E17 registry](../foundations/E17-testing
 | E2E-04 | Open `duplicate-column` | error | One `SQLA-E103` on the shadowed `title`. |
 | E2E-05 | Open `table-arg-column-not-found` | error | One `SQLA-E105` on the offending column string. |
 | E2E-06 | Open `nullable-not-optional` | error | One `SQLA-W201` on the FK column. |
-| E2E-07 | Open `bad-fk` | error | One `SQLA-E301` on the FK literal `"user.id"`. |
-| E2E-08 | Open `fk-column-not-found` | error | One `SQLA-E302` on the FK literal. |
+| E2E-07 | Open `bad-fk` | error | One `SQLA-E301` on `user` in the FK literal `"user.id"`. |
+| E2E-08 | Open `fk-column-not-found` | error | One `SQLA-E302` on the FK literal's column half. |
 | E2E-09 | Open `fk-type-mismatch` | error | One `SQLA-W303` on the FK literal. |
 | E2E-10 | Open `rel-target-not-found` | error | One `SQLA-E401` on the relationship target. |
 | E2E-11 | Open `back-populates-mismatch` | error | One `SQLA-W402` on the `back_populates` string. |
@@ -675,6 +675,7 @@ Performance budgets, observability, accessibility, permissions, and rollout are 
 
 ## 17. Changelog
 
+- **2026-12-03** — REQ-DIAG-06/07: `SQLA-E301` marks the FK reference's table half and `SQLA-E302` its column half (previously the whole literal); `SQLA-W303` keeps the whole literal.
 - **2026-12-01** — v0.5: Closed the audit gaps. REQ-DIAG-02: exactly one `SQLA-E102`, on the later-indexed owner (the last writer of the table index; the last class in name order when that owner sits under a different root/schema). REQ-DIAG-14/15: `SQLA-H406` is silent when either table name is unknown; `SQLA-H407` requires a resolved target with a table name (no class-name fallback). REQ-DIAG-21: the deterministic order is now **source order** — findings sorted by range (start, then end) and then code, applied at the end of every engine entry point (F01, F02, F13, F20) — replacing the per-rule emission order, which depended on hash-map iteration. Added the missing REQ-DIAG-14/15/19/20/21/22 unit tests.
 - **2026-12-01** — v0.4: Decided that `SQLA-H410` keeps excluding two-model loops and recorded why (REQ-DIAG-18, §15); no behavior change. Suppression text: a bare `# noqa` is no longer reported as `SQLA-W901` ([E15 REQ-CFG-10](../foundations/E15-app-config.md)).
 - **2026-12-01** — v0.3: Aligned the spec with the implementation and fixed false positives. E105/E302 match **database** column names (`name=` override), inherited columns included; E301 accepts Core `Table(...)` targets and schema-qualified FKs; E102 keys on `(declarative root, schema, table)`; W303 compares type *families* (SQL type first, else annotation), silent on unclassified types; W402 stays silent when the counterpart omits `back_populates`; H406 is silent when `primaryjoin` is set; W408 accepts `none`; H410 is deterministic (Tarjan, groups of three or more models) and names the cycle path; message texts and ranges for E302, W303, E401, W402, W403, W404, W405, H406, H407, H410 match §5.

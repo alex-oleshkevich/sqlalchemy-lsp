@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.3   ·   **Last updated:** 2026-12-01
+> **Version:** 0.3   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** The hover cards the server renders for SQLAlchemy constructs — models, columns, relationships, foreign keys, cascade tokens, and `back_populates` — including the cross-referenced attribute-access card for `User.name` that joins facts from across the workspace.
 >
@@ -97,6 +97,8 @@ Hovering inside the `"users.id"` literal of a `ForeignKey(...)` renders a focuse
 The card splits the literal into its table and column halves (`users` / `id`) from the `ForeignKeyRef`, then resolves the table through `table_index` → `model_index` to name the target model and the file it lives in. When the target table resolves, the card reads `→ users.id (User.id)`; when it doesn't, the card states the table is not found in the workspace rather than inventing a target (P4). This is the same resolution the FK column card's "foreign" line uses; see [§6.2](#62-fk-column-card--postauthor_id).
 
 The card resolves the target through `resolve_fk_target`, so the attribute form and schema-qualified strings resolve too. The line is rendered `→ users.id (User.id)` — no stray whitespace — and a resolved table with a missing column says the column was not found on the model.
+
+The hover is per half. On the **table half** (`users`) of a resolved literal it shows the target model's card with the table half as range; on the **column half** (`id`) it shows the target column's card with the column half as range. The FK-string card above answers when the half under the caret does not resolve (unknown table, missing column), on the quotes, and on a literal that cannot be split; its range is the half when there is one, else the whole literal.
 
 ### 5.4 The relationship card
 
@@ -470,6 +472,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 16. Changelog
 
+- **2026-12-03** — REQ-HOV-04: FK-string hover is per half — the table half shows the target model card, the column half the target column card; the FK-string card remains the fallback for unresolved halves and unsplittable literals.
 - **2026-12-01** — REQ-HOV-02: a column without `doc=` takes the `# comment` trailing its statement as its doc row (`# noqa` and `# type:` pragmas excluded).
 - **2026-12-01** — v0.3: added §5.10 — revision-id card (REQ-HOV-11), `op.*` table/column hover (REQ-HOV-12), and `Model.col` mention hover in string-evaluated relationship kwargs (REQ-HOV-13); normative rules in [F17](F17-alembic-navigation.md) and [F21](F21-relationship-string-expressions.md). Beads `njq.1`, `njq.3`, `njq.4`.
 

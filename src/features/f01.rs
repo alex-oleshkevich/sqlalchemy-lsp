@@ -377,7 +377,7 @@ fn e301_unknown_fk_table(model: &Model, index: &Pass2Index, out: &mut Vec<Diagno
                 "SQLA-E301",
                 DiagnosticSeverity::ERROR,
                 format!("Foreign key references unknown table `{}`", fk.table),
-                fk.range,
+                fk.halves.map_or(fk.range, |(table, _)| table),
             ));
         }
     }
@@ -397,7 +397,7 @@ fn e302_fk_column_not_found(model: &Model, index: &Pass2Index, out: &mut Vec<Dia
                     fk.column,
                     short_name(&fk.table)
                 ),
-                fk.range,
+                fk.halves.map_or(fk.range, |(_, column)| column),
             ));
         }
     }
@@ -982,6 +982,7 @@ mod tests {
                 column: col.to_string(),
                 raw_text: format!("{table}.{col}"),
                 range: def_range(),
+                halves: None,
             }),
             doc: None,
             name_range: def_range(),

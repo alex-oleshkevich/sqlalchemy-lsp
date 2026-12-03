@@ -1490,10 +1490,7 @@ fn fk_candidates(model: &Model, target: &Model) -> Option<Vec<Column>> {
             continue;
         }
         let aimed = !ta.referred_columns.is_empty()
-            && ta
-                .referred_columns
-                .iter()
-                .all(|r| r.rsplit_once('.').is_some_and(|(t, _)| to_target(t)));
+            && ta.referred_columns.iter().all(|r| to_target(&r.table));
         if aimed {
             return ta
                 .columns

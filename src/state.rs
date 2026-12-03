@@ -1322,6 +1322,7 @@ mod tests {
             column: column.to_string(),
             raw_text: format!("{table}.{column}"),
             range: Range::default(),
+            halves: None,
         };
         // table.col, matched by DB name
         let (_, model, col) = state

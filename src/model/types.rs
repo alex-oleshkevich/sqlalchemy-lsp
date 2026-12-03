@@ -200,9 +200,12 @@ impl Default for ColumnArgs {
 pub struct ForeignKeyRef {
     pub table: String,
     pub column: String,
-    #[allow(dead_code)] // extracted for hover/definition consumers; not read in non-test code yet
     pub raw_text: String,
     pub range: Range,
+    /// Ranges of the table and column halves (`users` / `id` of `"users.id"`, split at the
+    /// last dot); `None` when the reference is not written verbatim at `range` (an alias-supplied
+    /// FK, an escaped or multi-line literal).
+    pub halves: Option<(Range, Range)>,
 }
 
 /// A `Model.column` reference parsed from a `foreign_keys="[Model.col]"` string.
@@ -292,8 +295,9 @@ pub struct TableArg {
     pub name: Option<String>,
     /// Range of the constraint's name (positional Index name or `name=` value).
     pub name_range: Option<Range>,
-    /// `ForeignKeyConstraint` referred columns ("table.col" strings), empty for other kinds.
-    pub referred_columns: Vec<String>,
+    /// `ForeignKeyConstraint` referred columns (`"table.col"` strings or `Model.col`
+    /// attributes), empty for other kinds.
+    pub referred_columns: Vec<ForeignKeyRef>,
 }
 
 /// The type a `Mapped[...]` annotation resolves to.

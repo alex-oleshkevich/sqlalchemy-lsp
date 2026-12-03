@@ -61,30 +61,37 @@ async def _open_all_models(
 # ── Go-to-definition ──────────────────────────────────────────────────────────
 
 
-async def test_goto_definition_fk_resolves_to_column(
+async def test_goto_definition_fk_resolves_per_half(
     client: LanguageClient, tmp_path: pathlib.Path
 ):
-    """FK string 'users.id' navigates to User.id column (REQ-DEF-01)."""
+    """FK string 'users.id': `users` navigates to class User, `id` to the User.id column (REQ-DEF-01)."""
     models = await _open_all_models(client, tmp_path)
-    user_uri, _ = models["user.py"]
+    user_uri, user_text = models["user.py"]
     post_uri, post_text = models["post.py"]
 
     # In post.py, author_id has ForeignKey("users.id")
-    pos = _find(post_text, '"users.id"')
-    pos = types.Position(line=pos.line, character=pos.character + 1)  # inside quotes
+    start = _find(post_text, '"users.id"')
 
-    result = await client.text_document_definition_async(
-        types.DefinitionParams(
-            text_document=types.TextDocumentIdentifier(uri=post_uri),
-            position=pos,
+    async def definition_at(offset: int) -> types.Location:
+        result = await client.text_document_definition_async(
+            types.DefinitionParams(
+                text_document=types.TextDocumentIdentifier(uri=post_uri),
+                position=types.Position(
+                    line=start.line, character=start.character + offset
+                ),
+            )
         )
-    )
+        assert result is not None
+        return result if isinstance(result, types.Location) else result[0]
 
-    assert result is not None
-    loc = result if isinstance(result, types.Location) else result[0]
-    assert loc.uri == user_uri
+    table = await definition_at(1)  # on `users`
+    assert table.uri == user_uri
+    assert table.range.start == _find(user_text, "User(")
+
+    column = await definition_at(7)  # on `id`
+    assert column.uri == user_uri
     # Should land on "id" column definition in User (line 23, 0-indexed)
-    assert loc.range.start.line == 23
+    assert column.range.start.line == 23
 
 
 async def test_goto_definition_relationship_target_resolves_to_model(

@@ -666,6 +666,7 @@ mod tests {
                 column: fk_col_name.to_string(),
                 raw_text: format!("{fk_table}.{fk_col_name}"),
                 range: fk_rng,
+                halves: None,
             }),
             doc: None,
             name_range: name_rng,

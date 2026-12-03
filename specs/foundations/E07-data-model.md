@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.4   ·   **Last updated:** 2026-12-01
+> **Version:** 0.4   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** The in-memory shapes the whole server reads — the model, column, relationship, and Alembic facts, plus the workspace index that joins them. Every feature reads these structures; none re-parses.
 >
@@ -133,7 +133,7 @@ When `mapped_column(...)` sets `nullable=` explicitly, the extractor takes that 
 
 **REQ-DATA-04 — A `ForeignKeyRef` records the target table, column, and the literal's range.**
 
-`mapped_column(ForeignKey("users.id"))` produces a foreign-key fact split into its table and column halves, with the raw text kept for hover and the range kept for go-to-definition onto the FK string itself:
+`mapped_column(ForeignKey("users.id"))` produces a foreign-key fact split into its table and column halves, with the raw text kept for hover, the range kept for go-to-definition onto the FK string itself, and the source ranges of the two halves for per-half navigation, hover and diagnostics:
 
 ```rust
 // src/model/types.rs
@@ -142,6 +142,8 @@ pub struct ForeignKeyRef {
     pub column: String,   // "id"
     pub raw_text: String, // "users.id"
     pub range: Range,     // the FK argument node
+    pub halves: Option<(Range, Range)>, // `users` / `id`, split at the last dot; None when the
+                                        // text is not verbatim at `range` (alias FK, escapes)
 }
 ```
 
@@ -207,7 +209,7 @@ pub struct TableArg {
     pub column_ranges: Vec<Range>,  // one per column, parallel to `columns`
     pub full_range: Range,
     pub name_range: Option<Range>,       // the constraint's name (positional Index name or name= value)
-    pub referred_columns: Vec<String>,   // ForeignKeyConstraint referred "table.col" strings; empty otherwise
+    pub referred_columns: Vec<ForeignKeyRef>, // ForeignKeyConstraint referred "table.col" strings / Model.col attributes; empty otherwise
 }
 ```
 
@@ -459,6 +461,7 @@ When you hover `Post.author_id`, the hover feature reads the `Column`, sees the 
 
 ## 17. Changelog
 
+- **2026-12-03** — REQ-DATA-04: `ForeignKeyRef.halves` — source ranges of the table and column halves. `TableArg.referred_columns` is now `Vec<ForeignKeyRef>` (raw text, halves and range per referred column).
 - **2026-12-01** — REQ-DATA-11/12: `revision_index` tracks the owning file. `WorkspaceState::remove_migration(uri)` (used by pass 1 when a file stops being a migration, and by `remove_file`) and `update_migration` drop a revision only when that URI owns it and restore it from another file defining the same revision (lowest URI). The first definer keeps ownership. Added `OpCall.referent_table` (`create_foreign_key`'s referent table).
 - **2026-12-01** — `parse_trees` holds trees for open files only, in both the LSP and the `check` scan; every consumer goes through `WorkspaceState::tree_for`, which reparses a file whose tree was dropped (octo `check` peak RSS 289 MiB → 36 MiB).
 

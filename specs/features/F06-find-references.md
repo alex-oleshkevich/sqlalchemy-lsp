@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-12-01
+> **Version:** 0.2   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** From a model, column, or relationship definition, list everywhere across the workspace that points at it — foreign keys, relationship targets, base-class uses, and `back_populates` counterparts.
 >
@@ -68,7 +68,7 @@ A model is referenced three ways: by foreign keys that target its table, by rela
 
 **REQ-REF-02 — Foreign keys targeting this model's table are references.**
 
-The server scans every model's declared **and inherited** columns across the workspace. A column's foreign key is a reference when it resolves (string `"users.id"` or attribute `ForeignKey(User.id)`) to a column of this model. The recorded `ForeignKeyRef.range` becomes a `Location` — in the base file for an FK declared on an inherited column. So asking for references on `User` returns the `ForeignKey("users.id")` on `Post.author_id`.
+The server scans every model's declared **and inherited** columns across the workspace. A column's foreign key is a reference when it resolves (string `"users.id"` or attribute `ForeignKey(User.id)`) to a column of this model. The `Location` is the half of the reference that names the target — the table half (`users`) for a reference to the model, the column half (`id`) for a reference to a column; the whole `ForeignKeyRef.range` only when the reference cannot be split. It is in the base file for an FK declared on an inherited column. So asking for references on `User` returns `users` in the `ForeignKey("users.id")` on `Post.author_id`.
 
 **REQ-REF-03 — Relationships targeting this model are references.**
 
@@ -255,6 +255,7 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 
 ## 17. Changelog
 
+- **2026-12-03** — REQ-REF-02/05: an FK reference's location is the half naming the target — the table half for model references, the column half for column references.
 - **2026-12-01** — REQ-REF-04 now also applies with the caret on a mixin / abstract base class name: every model and mixin that lists it in `bases` is returned.
 
 - **2026-12-01** — v0.2: added §5.7 — references on Alembic revision strings (REQ-REF-09) and read-only `op.*` mentions in model/column references (REQ-REF-10). Beads `njq.1`, `njq.5`.

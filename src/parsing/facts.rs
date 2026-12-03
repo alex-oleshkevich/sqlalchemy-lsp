@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use tree_sitter::{Node, Tree};
 
-use super::python::{node_text, ts_range};
+use super::python::{dotted_halves, node_text, ts_range};
 use crate::model::types::{
     CoreTable, CoreTableColumn, DeclarativeBaseFact, FileFacts, ForeignKeyRef,
 };
@@ -381,6 +381,7 @@ fn foreign_key_ref(call: Node, src: &[u8]) -> Option<ForeignKeyRef> {
         column: column.to_string(),
         raw_text: raw.to_string(),
         range: ts_range(target),
+        halves: dotted_halves(target, src, &raw),
     })
 }
 

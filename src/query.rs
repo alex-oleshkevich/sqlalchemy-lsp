@@ -8,7 +8,7 @@ use tower_lsp_server::ls_types::{Position, Uri};
 
 use crate::{
     alembic::{DownRevision, MigrationFile, OpCall},
-    model::types::Model,
+    model::types::{Model, Range},
     state::WorkspaceState,
 };
 
@@ -36,6 +36,27 @@ pub fn with_table_model<R>(
 ) -> Option<R> {
     let name = state.table_index.get(table)?.clone();
     with_model(state, &name, f)
+}
+
+/// A dotted string literal at `r` narrowed to the content after its last dot: `User` of
+/// `"models.user.User"`. Anything else (no dot, not a plain single-line string) comes back
+/// unchanged.
+pub fn last_segment(source: &str, r: Range) -> Range {
+    let Some(c) = crate::parsing::python::content_range(source, r) else {
+        return r;
+    };
+    let dot = source
+        .lines()
+        .nth(c.start_line as usize)
+        .and_then(|l| l.get(c.start_col as usize..c.end_col as usize))
+        .and_then(|t| t.rfind('.'));
+    match dot {
+        Some(d) => Range {
+            start_col: c.start_col + d as u32 + 1,
+            ..c
+        },
+        None => r,
+    }
 }
 
 // ── Migration sites (F17) ─────────────────────────────────────────────────────

@@ -454,13 +454,6 @@ fn w304_ambiguous_foreign_keys(
     }
 }
 
-/// Table part of a `[schema.]table.col` string.
-fn referred_table(referred: &str) -> &str {
-    let mut parts = referred.rsplit('.');
-    parts.next();
-    parts.next().unwrap_or(referred)
-}
-
 fn w305_composite_fk_no_foreign_keys(
     model: &Model,
     rel: &Relationship,
@@ -475,7 +468,7 @@ fn w305_composite_fk_no_foreign_keys(
         ta.kind == "ForeignKeyConstraint"
             && (ta.columns.len() >= 2 || ta.referred_columns.len() >= 2)
             && ta.referred_columns.iter().any(|r| {
-                let t = referred_table(r);
+                let t = referred_table_of(&r.table);
                 t == rel.target_model || target_table.is_some_and(|tt| tt == t)
             })
     });
@@ -1143,6 +1136,7 @@ mod tests {
                 column: "id".to_string(),
                 raw_text: "users.id".to_string(),
                 range: def_range(),
+                halves: None,
             });
             post.columns.insert(col_name.to_string(), col);
         }
@@ -1170,6 +1164,7 @@ mod tests {
                 column: "id".to_string(),
                 raw_text: "users.id".to_string(),
                 range: def_range(),
+                halves: None,
             });
             post.columns.insert(col_name.to_string(), col);
         }
@@ -1348,6 +1343,7 @@ mod tests {
             column: "id".to_string(),
             raw_text: format!("{table}.id"),
             range: def_range(),
+            halves: None,
         });
         c
     }
@@ -1557,7 +1553,15 @@ mod tests {
             full_range: def_range(),
             name: Some("fk".into()),
             name_range: None,
-            referred_columns: vec!["parent.a".into(), "parent.b".into()],
+            referred_columns: ["a", "b"]
+                .map(|c| ForeignKeyRef {
+                    table: "parent".into(),
+                    column: c.into(),
+                    raw_text: format!("parent.{c}"),
+                    range: def_range(),
+                    halves: None,
+                })
+                .into(),
         });
         m.relationships
             .insert("parent".into(), rel("parent", "Parent", false));
@@ -1581,6 +1585,7 @@ mod tests {
                 column: "id".into(),
                 raw_text: format!("{t}.id"),
                 range: def_range(),
+                halves: None,
             }),
             range: def_range(),
         };

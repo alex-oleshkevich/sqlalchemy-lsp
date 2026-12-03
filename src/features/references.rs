@@ -92,7 +92,8 @@ fn fk_target(fk: &ForeignKeyRef, state: &WorkspaceState) -> Option<(String, Opti
 }
 
 /// Foreign keys (declared or inherited) that resolve to `target_model`, optionally to the
-/// column with attribute name `col_name`.
+/// column with attribute name `col_name`. The location is the half naming the target: the table
+/// half for a model, the column half for a column (the whole reference when it cannot be split).
 fn collect_fk_refs(
     target_model: &str,
     col_name: Option<&str>,
@@ -105,11 +106,16 @@ fn collect_fk_refs(
         };
         let col_ok = col_name.is_none_or(|n| col.as_deref() == Some(n));
         if model == target_model && col_ok {
+            let range = match site.fk.halves {
+                Some((table, _)) if col_name.is_none() => table,
+                Some((_, column)) => column,
+                None => site.fk.range,
+            };
             push_unique(
                 out,
                 Location {
                     uri: site.uri,
-                    range: lsp_range(site.fk.range),
+                    range: lsp_range(range),
                 },
             );
         }
@@ -577,6 +583,7 @@ mod tests {
                 column: fk_col.to_string(),
                 raw_text: format!("{fk_table}.{fk_col}"),
                 range: fk_rng,
+                halves: None,
             }),
             doc: None,
             name_range: name_rng,
@@ -1279,5 +1286,38 @@ def downgrade():
         let refs = provide_references(&post_u, at(post_src, "ñame", 3), false, &state);
         let op_ref = refs.iter().find(|l| l.uri == b).expect("op column mention");
         assert_eq!(text(b_src, op_ref), "ñame");
+    }
+
+    // A string FK is a model reference on its table half and a column reference on its
+    // column half.
+    #[test]
+    fn fk_reference_ranges_are_the_half_naming_the_target() {
+        let src = r#"from sqlalchemy import ForeignKey
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+"#;
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", src);
+        let model_refs = provide_references(&u, at(src, "User(Base)", 1), false, &state);
+        assert!(
+            model_refs.contains(&loc_at(&u, src, "\"users.id\"", 1, 5)),
+            "{model_refs:?}"
+        );
+        let col_refs = provide_references(&u, at(src, "id: Mapped", 1), false, &state);
+        assert_eq!(col_refs, vec![loc_at(&u, src, "\"users.id\"", 7, 2)]);
     }
 }

@@ -2,7 +2,9 @@ use tower_lsp_server::ls_types::{Location, Position, Range, Uri};
 
 use crate::{
     model::types::{Column, ForeignKeyRef, Model},
-    query::{content_of, revision_literal, revision_site, with_model, with_table_model},
+    query::{
+        content_of, last_segment, revision_literal, revision_site, with_model, with_table_model,
+    },
     state::WorkspaceState,
 };
 
@@ -78,6 +80,14 @@ fn resolve_fk(fk: &ForeignKeyRef, state: &WorkspaceState) -> Option<Location> {
     }
 }
 
+/// Resolve a foreign key's table half to the model owning it, else to a Core `Table(...)`.
+fn resolve_fk_table(fk: &ForeignKeyRef, state: &WorkspaceState) -> Option<Location> {
+    match state.resolve_fk_target(fk) {
+        Some((_, model, _)) => model_location(&model.name, state),
+        None => core_table_location(fk.table.rsplit('.').next()?, state),
+    }
+}
+
 fn resolve_back_populates(
     target_model: &str,
     bp_name: &str,
@@ -104,7 +114,10 @@ enum Hit {
         model: String,
         col: String,
     },
+    /// Column half of a foreign key (or the whole reference when it cannot be split).
     Fk(ForeignKeyRef),
+    /// Table (or class) half of a foreign key: `users` in `"users.id"`.
+    FkTable(ForeignKeyRef),
     /// `Model[.attr]` inside a string-evaluated relationship kwarg (F21).
     Mention {
         model: String,
@@ -114,7 +127,7 @@ enum Hit {
     Secondary(String),
 }
 
-fn check_model(uri: &Uri, model: &Model, pos: Position) -> Option<Hit> {
+fn check_model(uri: &Uri, source: &str, model: &Model, pos: Position) -> Option<Hit> {
     for rel in model.relationships.values() {
         if let (Some(bp), Some(bp_range)) = (&rel.back_populates, rel.back_populates_range) {
             if pos_in(pos, bp_range) {
@@ -125,7 +138,8 @@ fn check_model(uri: &Uri, model: &Model, pos: Position) -> Option<Hit> {
             }
         }
         if let Some(target_range) = rel.target_range {
-            if pos_in(pos, target_range) {
+            // `"models.user.User"`: only the class segment names the model.
+            if pos_in(pos, last_segment(source, target_range)) {
                 return Some(Hit::Model(rel.target_model.clone()));
             }
         }
@@ -166,12 +180,13 @@ fn check_model(uri: &Uri, model: &Model, pos: Position) -> Option<Hit> {
         }
     }
 
-    for col in model.columns.values() {
-        if let Some(ref fk) = col.foreign_key {
-            if pos_in(pos, fk.range) {
-                return Some(Hit::Fk(fk.clone()));
-            }
-        }
+    if let Some(hit) = model
+        .columns
+        .values()
+        .filter_map(|c| c.foreign_key.as_ref())
+        .find_map(|fk| fk_hit(fk, pos))
+    {
+        return Some(hit);
     }
 
     // __table_args__ column string → column in same file
@@ -186,9 +201,36 @@ fn check_model(uri: &Uri, model: &Model, pos: Position) -> Option<Hit> {
                 }
             }
         }
+        // `ForeignKeyConstraint([...], ["users.id"])` → target model / column
+        if let Some(hit) = ta.referred_columns.iter().find_map(|fk| fk_hit(fk, pos)) {
+            return Some(hit);
+        }
     }
 
     None
+}
+
+/// A foreign key under the caret: its table half, else its column half (the whole reference when
+/// it cannot be split).
+fn fk_hit(fk: &ForeignKeyRef, pos: Position) -> Option<Hit> {
+    if !pos_in(pos, fk.range) {
+        return None;
+    }
+    if fk.halves.is_some_and(|(table, _)| pos_in(pos, table)) {
+        return Some(Hit::FkTable(fk.clone()));
+    }
+    Some(Hit::Fk(fk.clone()))
+}
+
+/// A foreign key of a Core `Table(...)` column in `uri` under the caret.
+fn core_fk_hit(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option<Hit> {
+    let facts = state.file_facts.get(uri)?;
+    facts
+        .core_tables
+        .iter()
+        .flat_map(|t| &t.columns)
+        .filter_map(|c| c.foreign_key.as_ref())
+        .find_map(|fk| fk_hit(fk, pos))
 }
 
 /// Core `Table("name", ...)` declaration of `table`, anywhere in the workspace.
@@ -214,6 +256,7 @@ fn resolve_hit(hit: Hit, state: &WorkspaceState) -> Option<Location> {
         Hit::Model(name) => model_location(&name, state),
         Hit::Column { model, col } => column_location(&model, &col, state),
         Hit::Fk(fk) => resolve_fk(&fk, state),
+        Hit::FkTable(fk) => resolve_fk_table(&fk, state),
         // Heads that are not models at request time resolve to nothing (REQ-DEF-09).
         Hit::Mention { model, attr } => match attr {
             None => model_location(&model, state),
@@ -247,7 +290,7 @@ fn migration_definition(uri: &Uri, pos: Position, state: &WorkspaceState) -> Opt
             Some(MigrationHit::Revision(site.id))
         } else {
             mf.op_calls.iter().find_map(|op| {
-                if let Some(ref tref) = op.table_name {
+                for tref in [&op.table_name, &op.referent_table].into_iter().flatten() {
                     if pos_in(pos, tref.range) {
                         return Some(MigrationHit::Table(tref.name.clone()));
                     }
@@ -280,7 +323,7 @@ fn migration_definition(uri: &Uri, pos: Position, state: &WorkspaceState) -> Opt
 
 pub fn resolve_definition(
     uri: &Uri,
-    _source: &str,
+    source: &str,
     pos: Position,
     state: &WorkspaceState,
 ) -> Option<Location> {
@@ -292,13 +335,20 @@ pub fn resolve_definition(
     }
 
     let hit = {
-        let file_models = state.file_models.get(uri)?;
-        file_models.iter().find_map(|m| check_model(uri, m, pos))
-    };
+        let file_models = state.file_models.get(uri);
+        file_models
+            .as_ref()
+            .and_then(|fm| fm.iter().find_map(|m| check_model(uri, source, m, pos)))
+    }
+    .or_else(|| core_fk_hit(uri, pos, state));
     if let Some(hit) = hit {
         if let Some(loc) = resolve_hit(hit, state) {
             return Some(loc);
         }
+    }
+    // The identifier fallback serves model files only.
+    if !state.file_models.contains_key(uri) {
+        return None;
     }
 
     let tree_ref = state.tree_for(uri)?;
@@ -460,6 +510,7 @@ mod tests {
             column: "id".into(),
             raw_text: "users.id".into(),
             range: fk_range,
+            halves: None,
         };
         let mut col = simple_col("author_id", rng(3, 4, 3, 13));
         col.foreign_key = Some(fk);
@@ -488,6 +539,7 @@ mod tests {
             column: "missing_col".into(),
             raw_text: "users.missing_col".into(),
             range: fk_range,
+            halves: None,
         };
         let mut col = simple_col("x_id", rng(3, 4, 3, 8));
         col.foreign_key = Some(fk);
@@ -658,6 +710,7 @@ mod tests {
             column: "id".into(),
             raw_text: "ghost_table.id".into(),
             range: fk_range,
+            halves: None,
         };
         let mut col = simple_col("ref_id", rng(3, 4, 3, 10));
         col.foreign_key = Some(fk);
@@ -821,6 +874,7 @@ mod tests {
             column: "id".into(),
             raw_text: "users.id".into(),
             range: rng(3, 30, 3, 45),
+            halves: None,
         });
         let mut post = simple_model("Post", "posts", &[]);
         post.columns.insert("author_id".into(), col);
@@ -926,6 +980,7 @@ mod tests {
             column: "id".into(),
             raw_text: "users.id".into(),
             range: rng(3, 30, 3, 45),
+            halves: None,
         });
         let mut post = simple_model("Post", "posts", &[]);
         post.columns.insert("author_id".into(), col);
@@ -1076,6 +1131,24 @@ class Post(Base):
         assert_eq!(user_id.range.start.line, 13);
     }
 
+    // REQ-DEF-01: `"users.id"` resolves per half: `users` to the model, `id` to the column.
+    #[test]
+    fn req_def_01_fk_string_halves_resolve_separately() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SEK_SRC);
+        for off in [1, 3, 6] {
+            let model =
+                resolve_definition(&u, SEK_SRC, at(SEK_SRC, "\"users.id\"", off), &state).unwrap();
+            assert_eq!(text_of(SEK_SRC, model.range), "User", "offset {off}");
+        }
+        for off in [7, 8, 9] {
+            let col =
+                resolve_definition(&u, SEK_SRC, at(SEK_SRC, "\"users.id\"", off), &state).unwrap();
+            assert_eq!(text_of(SEK_SRC, col.range), "id", "offset {off}");
+            assert_eq!(col.range.start.line, 13);
+        }
+    }
+
     #[test]
     fn req_sek_04_missing_attr_falls_back_to_class_and_unknown_head_is_null() {
         let state = WorkspaceState::new();
@@ -1130,6 +1203,75 @@ class Post(Base):
             .expect("table string resolves");
         assert_eq!(loc.uri, model_u);
         assert_eq!(text_of(POST_PY, loc.range), "Post");
+    }
+
+    #[test]
+    fn create_foreign_key_referent_table_jumps_to_its_model_class() {
+        let state = WorkspaceState::new();
+        let model_u = index_py(&state, "file:///models/post.py", POST_PY);
+        let src = "from alembic import op\nrevision = \"0002\"\ndown_revision = None\n\n\ndef upgrade():\n    op.create_foreign_key(\"fk\", \"comments\", \"posts\", [\"post_id\"], [\"id\"])\n";
+        let mig_u = index_mig(&state, "file:///versions/0002.py", src);
+        let loc = resolve_definition(&mig_u, src, at(src, "\"posts\"", 2), &state)
+            .expect("referent table resolves");
+        assert_eq!(loc.uri, model_u);
+        assert_eq!(text_of(POST_PY, loc.range), "Post");
+    }
+
+    const FKC_SRC: &str = r#"from sqlalchemy import ForeignKey, ForeignKeyConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    __table_args__ = (ForeignKeyConstraint(["author_id"], ["users.id"]),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int]
+    author: Mapped["User"] = relationship("models.user.User")
+"#;
+
+    #[test]
+    fn foreign_key_constraint_referred_column_halves_resolve_separately() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", FKC_SRC);
+        let model =
+            resolve_definition(&u, FKC_SRC, at(FKC_SRC, "\"users.id\"", 2), &state).unwrap();
+        assert_eq!(text_of(FKC_SRC, model.range), "User");
+        let col = resolve_definition(&u, FKC_SRC, at(FKC_SRC, "\"users.id\"", 7), &state).unwrap();
+        assert_eq!(text_of(FKC_SRC, col.range), "id");
+        assert_eq!(col.range.start.line, 10);
+    }
+
+    #[test]
+    fn core_table_fk_halves_resolve_separately() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SEK_SRC);
+        let model =
+            resolve_definition(&u, SEK_SRC, at(SEK_SRC, "\"posts.id\"", 2), &state).unwrap();
+        assert_eq!(text_of(SEK_SRC, model.range), "Post");
+        let col = resolve_definition(&u, SEK_SRC, at(SEK_SRC, "\"posts.id\"", 7), &state).unwrap();
+        assert_eq!(text_of(SEK_SRC, col.range), "id");
+        assert_eq!(col.range.start.line, 21);
+    }
+
+    #[test]
+    fn dotted_relationship_target_resolves_on_class_segment_only() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", FKC_SRC);
+        let at_class = at(FKC_SRC, "models.user.User", 13);
+        let model = resolve_definition(&u, FKC_SRC, at_class, &state).unwrap();
+        assert_eq!(text_of(FKC_SRC, model.range), "User");
+        assert!(
+            resolve_definition(&u, FKC_SRC, at(FKC_SRC, "models.user.User", 2), &state).is_none()
+        );
     }
 
     #[test]

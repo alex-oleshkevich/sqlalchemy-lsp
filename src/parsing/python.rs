@@ -40,6 +40,52 @@ pub fn ts_range(node: tree_sitter::Node) -> Range {
     }
 }
 
+/// Table and column halves (`users` / `id`) of a single-line `"table.column"` string or
+/// `Model.column` attribute node whose content is exactly `raw`, split at the last dot. String
+/// halves exclude the prefix and quotes. `None` for a multi-line node or content that differs
+/// from `raw` (escapes, implicit concatenation).
+pub(crate) fn dotted_halves(
+    node: tree_sitter::Node,
+    source: &[u8],
+    raw: &str,
+) -> Option<(Range, Range)> {
+    let (start, end) = (node.start_position(), node.end_position());
+    if start.row != end.row {
+        return None;
+    }
+    let text = node_text(node, source);
+    let offset = if node.kind() == "string" {
+        let prefix = text.find(['"', '\''])?;
+        let quoted = &text[prefix..];
+        let q = if quoted.starts_with("\"\"\"") || quoted.starts_with("'''") {
+            3
+        } else {
+            1
+        };
+        if text.get(prefix + q..text.len().checked_sub(q)?)? != raw {
+            return None;
+        }
+        prefix + q
+    } else if text == raw {
+        0
+    } else {
+        return None;
+    };
+    let dot = raw.rfind('.')? as u32;
+    let line = start.row as u32;
+    let col = (start.column + offset) as u32;
+    let at = |s: u32, e: u32| Range {
+        start_line: line,
+        start_col: s,
+        end_line: line,
+        end_col: e,
+    };
+    Some((
+        at(col, col + dot),
+        at(col + dot + 1, col + raw.len() as u32),
+    ))
+}
+
 /// Unwrap an `expression_statement` node to its inner expression.
 /// In tree-sitter-python 0.25, assignments and other expressions are always
 /// wrapped in an `expression_statement` container node.
@@ -231,5 +277,38 @@ mod tests {
         assert_eq!(content_range(src, r(27, 32)), Some(r(28, 31)));
         // f-string.
         assert_eq!(content_range(src, r(36, 44)), None);
+    }
+
+    #[test]
+    fn dotted_halves_split_content_and_reject_non_verbatim_literals() {
+        let halves = |expr: &str, raw: &str| {
+            let src = format!("x = {expr}\n");
+            let mut parser = tree_sitter::Parser::new();
+            parser
+                .set_language(&tree_sitter_python::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(&src, None).unwrap();
+            let assign = tree
+                .root_node()
+                .named_child(0)
+                .unwrap()
+                .named_child(0)
+                .unwrap();
+            let rhs = assign.child_by_field_name("right").unwrap();
+            dotted_halves(rhs, src.as_bytes(), raw)
+                .map(|(t, c)| ((t.start_col, t.end_col), (c.start_col, c.end_col)))
+        };
+        assert_eq!(
+            halves("\"users.id\"", "users.id"),
+            Some(((5, 10), (11, 13)))
+        );
+        assert_eq!(halves("r'users.id'", "users.id"), Some(((6, 11), (12, 14))));
+        assert_eq!(
+            halves("\"\"\"s.users.id\"\"\"", "s.users.id"),
+            Some(((7, 14), (15, 17)))
+        );
+        assert_eq!(halves("User.id", "User.id"), Some(((4, 8), (9, 11))));
+        assert_eq!(halves("\"users\\x2eid\"", "users.id"), None);
+        assert_eq!(halves("\"users\"", "users"), None);
     }
 }

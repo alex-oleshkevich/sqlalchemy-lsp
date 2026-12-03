@@ -151,7 +151,7 @@ fn model_command(uri: &Uri, name: &str, state: &WorkspaceState) -> Option<Comman
         })
         .map(|(u, fk)| Location {
             uri: u,
-            range: lsp_range(fk.range),
+            range: lsp_range(fk.halves.map_or(fk.range, |(table, _)| table)),
         })
         .collect();
     sort_dedup(&mut fk_locs);

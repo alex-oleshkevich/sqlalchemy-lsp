@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use dashmap::DashMap;
 use tree_sitter::{Node, Tree};
 
-use super::python::{node_text, strip_string_quotes, ts_range, unwrap_expr_stmt};
+use super::python::{dotted_halves, node_text, strip_string_quotes, ts_range, unwrap_expr_stmt};
 use crate::model::types::{
     AssociationProxy, Attributes, Column, ColumnArgs, DecoratedMethod, ForeignKeyRef, MappedType,
     Mention, Mixin, Model, Range, Relationship, StringFkRef, StringKwarg, TableArg,
@@ -1540,8 +1540,7 @@ fn parse_constraint_call(call: &Node, source: &[u8], sym: &SymbolTable) -> Optio
                     }
                 }
                 "refcolumns" if kind == "ForeignKeyConstraint" => {
-                    t.referred_columns
-                        .extend(string_list(&val, source).into_iter().map(|(s, _)| s));
+                    t.referred_columns.extend(fk_refs(&val, source));
                 }
                 _ => {}
             }
@@ -1570,8 +1569,7 @@ fn parse_constraint_call(call: &Node, source: &[u8], sym: &SymbolTable) -> Optio
                     }
                 }
                 1 => {
-                    t.referred_columns
-                        .extend(string_list(&arg, source).into_iter().map(|(s, _)| s));
+                    t.referred_columns.extend(fk_refs(&arg, source));
                 }
                 _ => {}
             },
@@ -1585,6 +1583,17 @@ fn parse_constraint_call(call: &Node, source: &[u8], sym: &SymbolTable) -> Optio
         positional += 1;
     }
     Some(t)
+}
+
+/// `"table.col"` strings / `Model.col` attributes of a `refcolumns` list or tuple literal.
+fn fk_refs(node: &Node, source: &[u8]) -> Vec<ForeignKeyRef> {
+    if !matches!(node.kind(), "list" | "tuple") {
+        return Vec::new();
+    }
+    let mut c = node.walk();
+    node.named_children(&mut c)
+        .filter_map(|n| fk_ref(n, source))
+        .collect()
 }
 
 // ── Relationship extraction ───────────────────────────────────────────────────
@@ -2216,6 +2225,7 @@ fn trailing_comment_doc(stmt: &Node, source: &[u8]) -> Option<String> {
 /// another file); findings on the column that uses it point at the column's name instead.
 fn at_range(mut fk: ForeignKeyRef, range: Range) -> ForeignKeyRef {
     fk.range = range;
+    fk.halves = None;
     fk
 }
 
@@ -2567,20 +2577,23 @@ fn parse_foreign_key(fk_call: &Node, source: &[u8]) -> Option<ForeignKeyRef> {
     let args = fk_call.child_by_field_name("arguments")?;
     let mut c = args.walk();
     let first = args.named_children(&mut c).next()?;
-    let raw_text = match first.kind() {
-        "string" => plain_string(&first, source)?,
-        "attribute" => node_text(first, source).to_string(),
+    fk_ref(first, source)
+}
+
+/// A `"table.col"` string or `Model.col` attribute node as a reference.
+fn fk_ref(node: Node, source: &[u8]) -> Option<ForeignKeyRef> {
+    let raw_text = match node.kind() {
+        "string" => plain_string(&node, source)?,
+        "attribute" => node_text(node, source).to_string(),
         _ => return None,
     };
     let dot = raw_text.rfind('.')?;
-    let table = raw_text[..dot].to_string();
-    let column = raw_text[dot + 1..].to_string();
-    let range = ts_range(first);
     Some(ForeignKeyRef {
-        table,
-        column,
+        table: raw_text[..dot].to_string(),
+        column: raw_text[dot + 1..].to_string(),
+        halves: dotted_halves(node, source, &raw_text),
+        range: ts_range(node),
         raw_text,
-        range,
     })
 }
 
@@ -3561,7 +3574,12 @@ class T(Base):
         assert_eq!(ck.name.as_deref(), Some("ck_a"));
         let fk = &m.table_args[4];
         assert_eq!(fk.columns, ["a", "b"]);
-        assert_eq!(fk.referred_columns, ["u.a", "u.b"]);
+        let raw: Vec<&str> = fk
+            .referred_columns
+            .iter()
+            .map(|r| r.raw_text.as_str())
+            .collect();
+        assert_eq!(raw, ["u.a", "u.b"]);
         assert_eq!(m.schema.as_deref(), Some("billing"));
     }
 

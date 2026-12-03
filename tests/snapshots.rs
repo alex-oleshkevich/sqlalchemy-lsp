@@ -80,12 +80,16 @@ fn cli_full_reporter_frames_the_offending_source() {
         text.contains("SQLA-E301: Foreign key references unknown table `user`"),
         "{text}"
     );
-    assert!(text.contains("--> model.py:17:55"), "{text}");
+    // The squiggle sits on the table half (`user`), not the whole literal.
+    assert!(text.contains("--> model.py:17:56"), "{text}");
     assert!(
         text.contains("17 |     author_id: Mapped[int] = mapped_column(ForeignKey(\"user.id\"))"),
         "{text}"
     );
-    assert!(text.contains("^^^^^^^^^"), "{text}");
+    assert!(
+        text.contains(" ^^^^\n") && !text.contains("^^^^^"),
+        "{text}"
+    );
     assert!(text.contains("Found 1 problem"), "{text}");
     assert!(!out.status.success(), "findings make check exit non-zero");
 }

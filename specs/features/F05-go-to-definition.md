@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.2   ·   **Last updated:** 2026-12-01
+> **Version:** 0.2   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** Jump from a SQLAlchemy or Alembic reference to the thing it names — a foreign key to its target column, a relationship to its target model, a `back_populates` to its counterpart, a `__table_args__` column to its definition, and a migration's table or column to the model behind it.
 >
@@ -57,11 +57,13 @@ A foreign key is the most common jump: from the string that names another table 
 
 **REQ-DEF-01 — A cursor on a foreign-key reference resolves to the target column's definition.**
 
-When the cursor lands inside a column's `ForeignKeyRef.range`, the server splits the reference into its table and column halves, resolves the table to a model through `table_index`, and returns the location of that model's matching column. Take `Post.author_id` in the `clean-blog` cast: the cursor sits on `ForeignKey("users.id")`, the server resolves `"users"` → `User` and returns the range of `User.id`.
+When the cursor lands inside a column's `ForeignKeyRef.range`, the server splits the reference into its table and column halves at the last dot and resolves the half under the cursor: on the **table half** (`users`, or `schema.users`, or `User` in `ForeignKey(User.id)`) it returns the target model's class-name range; on the **column half** (`id`) it resolves the table to a model through `table_index` and returns the location of that model's matching column. Take `Post.author_id` in the `clean-blog` cast: the cursor sits on `id` in `ForeignKey("users.id")`, the server resolves `"users"` → `User` and returns the range of `User.id`; with the cursor on `users` it returns `class User`. The dot belongs to the table half; the quotes, and any reference whose source text cannot be split (an `Annotated` alias FK, a literal with escapes), resolve as the column half.
 
 Both spellings resolve the same way. A string FK (`ForeignKey("users.id")`) names a table; an attribute FK (`ForeignKey(User.id)`) names a model — [E30](../foundations/E30-extraction-and-indexing.md) reconciles both into the one `ForeignKeyRef` shape, and this feature resolves it through the index at jump time.
 
 Inherited columns resolve to where they are written: a column the model inherits from a base or mixin in another file carries its `origin` file, and the jump lands in that file (`"users.id"` with `id` declared on the shared `Base` lands in `base.py`). The FK's column half is matched by **database** column name (`Column::db_name()`), so `mapped_column("user_id", …)` named `uid` in Python is found by `"users.user_id"`.
+
+The same per-half rule applies to every `"table.column"` reference outside a mapped column: the referred columns of a `ForeignKeyConstraint([...], ["users.id"])` in `__table_args__`, and the `ForeignKey("users.id")` of a Core `Table(..., Column(..., ForeignKey(...)))` column. A table half that names no model but a Core `Table(...)` resolves to that table's declaration.
 
 **REQ-DEF-02 — A foreign key whose table resolves but whose column does not falls back to the model.**
 
@@ -73,7 +75,7 @@ A relationship names another model; the jump lands on that model's class.
 
 **REQ-DEF-03 — A cursor on a relationship's target resolves to the target model's class.**
 
-When the cursor is inside a relationship's `target_range` — the written target, whether `relationship("User")`, `relationship(User)`, or a lambda — the server looks up the resolved `target_model` in `model_index` and returns the model's class-name range. On `Post.author`'s `relationship("User", …)`, the jump lands on `class User`.
+When the cursor is inside a relationship's `target_range` — the written target, whether `relationship("User")`, `relationship(User)`, or a lambda — the server looks up the resolved `target_model` in `model_index` and returns the model's class-name range. On `Post.author`'s `relationship("User", …)`, the jump lands on `class User`. A dotted string target (`relationship("models.user.User")`) resolves on its class segment (`User`) only; its module path is not a model and returns `null`.
 
 The resolved `target_model` is what the index keys on, so a forward reference (`relationship("User")`), a lambda (`relationship(lambda: User)`), and a bare annotation all reach the same class ([E30 REQ-EXTRACT-08c](../foundations/E30-extraction-and-indexing.md)).
 
@@ -103,7 +105,7 @@ Inside a migration, a table or column named in an `op.*` call jumps to the model
 
 **REQ-DEF-06 — A cursor on an Alembic operation's table reference resolves to the model behind that table.**
 
-When the file is a migration and the cursor is inside an `OpCall`'s table reference, the server resolves the table name through `table_index` and returns the target model's class-name range. So in `op.add_column("posts", …)`, clicking `"posts"` lands on `class Post`.
+When the file is a migration and the cursor is inside an `OpCall`'s table reference — including the referent table of `op.create_foreign_key(...)` — the server resolves the table name through `table_index` and returns the target model's class-name range. So in `op.add_column("posts", …)`, clicking `"posts"` lands on `class Post`, and in `op.create_foreign_key(None, "posts", "users", …)` clicking `"users"` lands on `class User`.
 
 **REQ-DEF-07 — A cursor on an Alembic operation's column reference resolves to that column on the operation's model.**
 
@@ -148,7 +150,7 @@ The table below maps each navigable reference to what it resolves to and the ind
 
 | Cursor is on | Resolves to | Index path |
 |---|---|---|
-| FK string/attr (`ForeignKey("users.id")`) | target column (`User.id`) | `table_index["users"]` → `model_index["User"]` → column |
+| FK string/attr (`ForeignKey("users.id")`) | table half → model (`User`); column half → target column (`User.id`) | `table_index["users"]` → `model_index["User"]` → column |
 | FK whose column is missing | target model class | `table_index` → `model_index` |
 | Relationship target (`relationship("User")`) | target model class | `model_index["User"]` |
 | `back_populates="posts"` | counterpart relationship (`User.posts`) | `model_index[target]` → relationship by name |
@@ -287,6 +289,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 ## 17. Changelog
 
 - **2026-12-01** — v0.2: added §5.9 — definition on revision strings (REQ-DEF-11) and on `Model.col` mentions in string-evaluated relationship kwargs (REQ-DEF-12). Beads `njq.1`, `njq.3`.
+- **2026-12-03** — REQ-DEF-01: the FK reference resolves per half — the table half to the model, the column half to the column (previously the whole literal jumped to the column).
+- **2026-12-03** — REQ-DEF-01/03/06: `ForeignKeyConstraint` referred columns and Core `Table` column FKs resolve per half (a Core-table table half falls back to its `Table(...)`); a dotted relationship target resolves on its class segment only; `op.create_foreign_key`'s referent table resolves to its model.
 - **2026-12-01** — REQ-DEF-01/-03/-07/-08: caret at the end of an identifier now resolves (end-inclusive ranges); inherited columns/relationships resolve to the base file (`origin`); FK columns and Alembic columns match by DB name; `Model.col` attribute expressions resolve to the model/column; Alembic containment no longer ignores the end column on single-line ranges (clicking right of `"posts"` no longer jumps to the class).
 
 - **2026-06-18** — Removed [F08-symbols](F08-symbols.md) from the Related list: F08 is now narrowed to Alembic-revision workspace symbols and no longer relates to model navigation.

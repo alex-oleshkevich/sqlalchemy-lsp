@@ -306,6 +306,30 @@ fn fk_string_card(fk: &ForeignKeyRef, state: &WorkspaceState) -> String {
     md
 }
 
+/// FK string hover: the target model's card on the table half, the target column's card on the
+/// column half; the FK card when the half does not resolve or the literal cannot be split.
+fn fk_hover(fk: &ForeignKeyRef, pos: Position, state: &WorkspaceState) -> Hover {
+    if let Some((table, column)) = fk.halves {
+        let target = state.resolve_fk_target(fk);
+        if pos_in(pos, table) {
+            let md = match &target {
+                Some((_, model, _)) => model_card(model, state),
+                None => fk_string_card(fk, state),
+            };
+            return hover_response(md, table);
+        }
+        if pos_in(pos, column) {
+            let md = target
+                .as_ref()
+                .and_then(|(_, m, c)| c.as_ref().map(|c| column_card(m, &c.name, state)))
+                .filter(|md| !md.is_empty())
+                .unwrap_or_else(|| fk_string_card(fk, state));
+            return hover_response(md, column);
+        }
+    }
+    hover_response(fk_string_card(fk, state), fk.range)
+}
+
 fn cardinality(rel: &Relationship) -> String {
     if let Some(ref sec) = rel.secondary {
         format!("list[{}] (m2m via `{}`)", rel.target_model, sec)
@@ -1007,7 +1031,7 @@ pub fn provide_hover(uri: &Uri, pos: Position, state: &WorkspaceState) -> Option
                         {
                             continue;
                         }
-                        return Some(hover_response(fk_string_card(fk, state), fk.range));
+                        return Some(fk_hover(fk, pos, state));
                     }
                 }
             }
@@ -1227,6 +1251,7 @@ mod tests {
             column: "id".to_string(),
             raw_text: "users.id".to_string(),
             range: fk_range,
+            halves: None,
         };
         let col = Column {
             name: "author_id".to_string(),
@@ -1283,6 +1308,7 @@ mod tests {
             column: "id".to_string(),
             raw_text: "missing_table.id".to_string(),
             range: fk_range,
+            halves: None,
         };
         let col = Column {
             name: "ref_id".to_string(),
@@ -1573,6 +1599,7 @@ mod tests {
             column: "id".to_string(),
             raw_text: "users.id".to_string(),
             range: fk_range,
+            halves: None,
         };
         let col = Column {
             name: "author_id".to_string(),
@@ -1852,6 +1879,7 @@ mod tests {
             column: "id".to_string(),
             raw_text: "User.id".to_string(),
             range: rng(0, 15, 0, 22),
+            halves: None,
         });
         state.update_file(&post_uri, vec![post]);
         state
@@ -1893,6 +1921,7 @@ mod tests {
             column: "id".to_string(),
             raw_text: "User.id".to_string(),
             range: rng(0, 15, 0, 22),
+            halves: None,
         });
         let md = column_card(&post, "author_id", &state);
         assert!(!md.contains("not in workspace"), "{md}");
@@ -1947,6 +1976,7 @@ mod tests {
                 column: "id".into(),
                 raw_text: "nodes.id".into(),
                 range: rng(line, 20, line, 30),
+                halves: None,
             });
             node.columns.insert(n.into(), c);
         }
@@ -2389,5 +2419,42 @@ class Post(Base):
         let h = provide_hover(&b, at(b_src, "\"ñame\"", 4), &state).unwrap();
         assert_eq!(hovered(b_src, &h), "ñame");
         assert!(md_of(&h).contains("ñame"), "{}", md_of(&h));
+    }
+
+    const FK_SRC: &str = r#"from sqlalchemy import ForeignKey
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    ghost_id: Mapped[int] = mapped_column(ForeignKey("users.nope"))
+"#;
+
+    // REQ-HOV-04: the table half shows the model card, the column half the column card; an
+    // unresolved column half falls back to the FK card.
+    #[test]
+    fn fk_string_hover_per_half() {
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", FK_SRC);
+        let table = provide_hover(&u, at(FK_SRC, "\"users.id\"", 2), &state).unwrap();
+        assert_eq!(hovered(FK_SRC, &table), "users");
+        assert!(md_of(&table).contains("class User"), "{}", md_of(&table));
+        let column = provide_hover(&u, at(FK_SRC, "\"users.id\"", 8), &state).unwrap();
+        assert_eq!(hovered(FK_SRC, &column), "id");
+        assert!(md_of(&column).contains("**User.id**"), "{}", md_of(&column));
+        let missing = provide_hover(&u, at(FK_SRC, "\"users.nope\"", 8), &state).unwrap();
+        assert_eq!(hovered(FK_SRC, &missing), "nope");
+        assert!(md_of(&missing).contains("not found"), "{}", md_of(&missing));
     }
 }

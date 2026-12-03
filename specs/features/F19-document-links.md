@@ -2,7 +2,7 @@
 
 > **Status:** Draft
 >
-> **Version:** 0.1   ·   **Last updated:** 2026-12-01
+> **Version:** 0.1   ·   **Last updated:** 2026-12-03
 >
 > **Purpose:** `textDocument/documentLink` on foreign-key strings, relationship target strings, and `op.*` table strings — each a clickable link to the target model's file and line.
 >
@@ -21,7 +21,7 @@ Covered: the three link sites, the URI fragment contract, and the unresolved-tar
 ## 2. Non-Goals / Out of Scope
 
 - Links for URLs in comments or docstrings — the Python LSP owns those (P5).
-- Links on column strings in `op.*`, `back_populates`, `__table_args__` — v1 links only the three sites; navigation there stays go-to-definition ([F05](F05-go-to-definition.md)). OQ-LNK-1.
+- Links on column strings in `op.*`, `back_populates`, and the own-column strings of `__table_args__` — navigation there stays go-to-definition ([F05](F05-go-to-definition.md)). OQ-LNK-1.
 - `documentLink/resolve` — targets are computed eagerly (cheap index lookups), so `resolveProvider` is `false`.
 
 ## 3. Background & Rationale
@@ -41,9 +41,9 @@ Each site already resolves to a `Location` in F05. A link needs a *URI* only, so
 
 `documentLinkProvider: { resolveProvider: false }`. For a file the handler returns a `DocumentLink` for each site that resolves:
 
-1. **FK string** — the whole `"table.column"` literal content range of `ForeignKey("users.id")`. Target: the column's definition, falling back to the model's class line when the table resolves but the column does not ([REQ-DEF-02](F05-go-to-definition.md)).
-2. **Relationship target string** — the string content of `relationship("Post")` (positional or `argument=`). Target: the target model's class line.
-3. **`op.*` table string** — the `TableRef.range` of an `OpCall` in an Alembic-candidate file. Target: the owning model's class line via `table_index` ([REQ-DEF-06](F05-go-to-definition.md)).
+1. **FK string** — two links on each `"table.column"` literal, split at the last dot: the **table half** (`users`; `schema.users` stays one half) targets the model's class line, the **column half** (`id`) targets the column's definition ([REQ-DEF-01](F05-go-to-definition.md)). When the table resolves but the column does not, only the table half is a link. A literal whose text cannot be split (escapes) links whole: to the column, else the model's class line. The literal is the argument of a mapped column's `ForeignKey(...)`, a referred column of a `ForeignKeyConstraint` in `__table_args__`, or the `ForeignKey(...)` of a Core `Table(...)` column. A table half naming no model (a Core-only table) is not a link.
+2. **Relationship target string** — the string content of `relationship("Post")` (positional or `argument=`); for a dotted target (`"models.user.User"`) only the class segment (`User`). Target: the target model's class line.
+3. **`op.*` table string** — the `TableRef.range` of an `OpCall` in an Alembic-candidate file: the operation's table and, for `op.create_foreign_key`, its referent table. Target: the owning model's class line via `table_index` ([REQ-DEF-06](F05-go-to-definition.md)).
 
 Attribute-form FKs (`ForeignKey(User.id)`) and class-symbol relationship targets are not strings and are not links (go-to-definition covers them).
 
@@ -51,7 +51,7 @@ Attribute-form FKs (`ForeignKey(User.id)`) and class-symbol relationship targets
 
 **REQ-LNK-02 — `target` is the target file's `file://` URI with a `#L<n>` line fragment; `tooltip` names the symbol.**
 
-`target` = the file URI as stored in the index (percent-encoded exactly once) + `#L` + the 1-based target line. Example: `file:///clean-blog/models/user.py#L9`. `tooltip` is ``Open `User.id` `` (FK with resolved column), ``Open `User` `` (model/class fallback and relationship), or ``Open model `Post` for table `posts` `` (`op.*`). No column fragment is added — line only.
+`target` = the file URI as stored in the index (percent-encoded exactly once) + `#L` + the 1-based target line. Example: `file:///clean-blog/models/user.py#L9`. `tooltip` is ``Open `User.id` `` (FK column half), ``Open `User` `` (FK table half and relationship), or ``Open model `Post` for table `posts` `` (`op.*`). No column fragment is added — line only.
 
 ### 5.3 Unresolved and degenerate targets
 
@@ -67,15 +67,15 @@ Only constructs resolved as SQLAlchemy (`ForeignKey`, `relationship` via the sym
 
 ```
   author_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
-                                                     ‾‾‾‾‾‾‾‾‾   <- underlined link
-                                          tooltip: Open `User.id`
+                                                     ‾‾‾‾‾ ‾‾   <- two underlined links
+                                   tooltip: Open `User`   Open `User.id`
 ```
 
 ## 7. Visualizations
 
 | Site | Resolver | Target line |
 |---|---|---|
-| `ForeignKey("users.id")` | F05 REQ-DEF-01/02 | column def, else class |
+| `ForeignKey("users.id")` | F05 REQ-DEF-01/02 | `users` → class; `id` → column def |
 | `relationship("Post")` | F05 REQ-DEF-03 | class |
 | `op.add_column("posts", …)` | F05 REQ-DEF-06 | class |
 
@@ -83,7 +83,7 @@ Only constructs resolved as SQLAlchemy (`ForeignKey`, `relationship` via the sym
 
 ```json
 {
-  "range": { "start": { "line": 11, "character": 61 }, "end": { "line": 11, "character": 69 } },
+  "range": { "start": { "line": 11, "character": 67 }, "end": { "line": 11, "character": 69 } },
   "target": "file:///clean-blog/models/user.py#L9",
   "tooltip": "Open `User.id`"
 }
@@ -91,14 +91,14 @@ Only constructs resolved as SQLAlchemy (`ForeignKey`, `relationship` via the sym
 
 ## 9. Examples & Use Cases
 
-Open `post.py` in a Markdown-capable diff viewer: `ForeignKey("users.id")` underlines; clicking opens `models/user.py` at the `id` line. In `0002_add_posts.py`, `"posts"` in `op.add_column("posts", …)` links to `class Post`.
+Open `post.py` in a Markdown-capable diff viewer: in `ForeignKey("users.id")`, `users` underlines and opens `class User`; `id` underlines and opens `models/user.py` at the `id` line. In `0002_add_posts.py`, `"posts"` in `op.add_column("posts", …)` links to `class Post`.
 
 ## 10. Edge Cases & Failure Modes
 
 - FK to an unindexed table → no link.
-- FK where table resolves but column missing → link to class line, tooltip names the model.
+- FK where table resolves but column missing → table half links to the class line; column half has no link.
 - `relationship("Missing")` → no link (the `SQLA-W3xx` diagnostic reports it).
-- Forward reference with module path (`"models.user.User"`) → resolved by trailing class name when unique, else no link.
+- Forward reference with module path (`"models.user.User"`) → resolved by trailing class name when unique, else no link; only the class segment `User` is linked.
 - Two sites on one line → two non-overlapping links.
 - Same-file target → link to own file.
 - Non-ASCII path → URI percent-encoded; fragment unaffected.
@@ -165,3 +165,5 @@ Shared only (linked above).
 
 - **2026-12-01** — Initial draft (REQ-LNK-01..04). Moves "Document Links" out of the roadmap's parked list. Bead `njq.8`.
 - **2026-12-01** — Implementation status: `features/document_link.rs`. Link ranges are normalised from the extractor's string range to the literal's content range (quotes stripped; attribute, f-string and multi-line sites are skipped); links also cover mixin-declared FK/relationship strings; requires the file's source in `file_sources`.
+- **2026-12-03** — REQ-LNK-01/02: the FK string is two links — table half → model class line, column half → column line — instead of one link over the whole literal.
+- **2026-12-03** — REQ-LNK-01: FK-string links also cover `ForeignKeyConstraint` referred columns and Core `Table` column FKs; a dotted relationship target links its class segment only; `op.create_foreign_key`'s referent table string links to its model.

@@ -101,7 +101,7 @@ async def test_diagnostic_ranges_land_on_the_right_characters(
     uri = await _open(client, tmp_path)
 
     fk_line = _line_of('"inconnue.id"')
-    want_fk = _span(client, fk_line, '"inconnue.id"')
+    want_fk = _span(client, fk_line, "inconnue")  # E301 marks the table half
     bp_line = _line_of('back_populates="absent"')
     want_bp = _span(client, bp_line, '"absent"')
 

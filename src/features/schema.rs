@@ -744,6 +744,7 @@ mod tests {
                 column: c.to_string(),
                 raw_text: format!("{t}.{c}"),
                 range: r,
+                halves: None,
             }),
             doc: None,
             name_range: r,
