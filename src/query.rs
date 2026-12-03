@@ -112,22 +112,32 @@ pub fn file_module_segments(file: &Uri) -> Vec<String> {
     }))
 }
 
-/// Importable module path of `file` relative to the outermost root containing it, with everything
-/// up to and including the last `src` segment dropped (src layout). `None` when outside every root.
-pub fn root_module_segments(file: &Uri, roots: &[Uri]) -> Option<Vec<String>> {
+/// Importable module path of `file` relative to the outermost root containing it. A `src` segment
+/// is dropped (src layout) unless that `src` directory is itself a package (its `__init__.py` is
+/// indexed in `state`), in which case it is part of the import path. `None` when outside every root.
+pub fn root_module_segments(
+    file: &Uri,
+    roots: &[Uri],
+    state: &WorkspaceState,
+) -> Option<Vec<String>> {
     let path = file.to_file_path()?;
-    let rel = roots
+    let (root, rel) = roots
         .iter()
         .filter_map(|r| r.to_file_path())
         .filter_map(|root| {
-            path.strip_prefix(root.as_ref())
-                .ok()
-                .map(|p| p.to_path_buf())
+            let rel = path.strip_prefix(root.as_ref()).ok()?.to_path_buf();
+            Some((root.into_owned(), rel))
         })
-        .max_by_key(|rel| rel.components().count())?;
+        .max_by_key(|(_, rel)| rel.components().count())?;
     let mut segs = module_segments(rel.components().map(|c| c.as_os_str()));
     if let Some(i) = segs.iter().rposition(|s| s == "src") {
-        segs.drain(..=i);
+        // `segs[i]` is the i-th component of `rel`: module_segments only rewrites the last one.
+        let src_dir = root.join(rel.components().take(i + 1).collect::<std::path::PathBuf>());
+        let is_package = Uri::from_file_path(src_dir.join("__init__.py"))
+            .is_some_and(|init| state.file_sources.contains_key(&init));
+        if !is_package {
+            segs.drain(..=i);
+        }
     }
     Some(segs)
 }
@@ -1710,15 +1720,22 @@ fn is_forward_ref(n: Node, ancestors: &[Node], src: &[u8]) -> bool {
         }
         cur = p;
     }
-    in_type
-        && ancestors
-            .iter()
-            .rev()
-            .find(|p| p.kind() == "expression_statement")
-            .and_then(|s| s.parent())
-            .filter(|b| b.kind() == "block")
-            .and_then(|b| b.parent())
-            .is_some_and(|c| c.kind() == "class_definition")
+    // The annotation is a class attribute when the nearest enclosing scope is a class body, however
+    // many `if` / `try` / `with` blocks sit between them.
+    let Some(stmt) = ancestors
+        .iter()
+        .rev()
+        .find(|p| p.kind() == "expression_statement")
+    else {
+        return false;
+    };
+    let scope = std::iter::successors(stmt.parent(), |p| p.parent()).find(|p| {
+        matches!(
+            p.kind(),
+            "class_definition" | "function_definition" | "module"
+        )
+    });
+    in_type && scope.is_some_and(|s| s.kind() == "class_definition")
 }
 
 /// `Literal` / `typing.Literal` (any qualifier).
@@ -2517,12 +2534,86 @@ v: "User" = None
     }
 
     #[test]
-    fn req_cmp_24_root_module_segments_drop_everything_through_the_last_src() {
+    fn req_cmp_24_root_module_segments_drop_the_src_layout_prefix() {
+        let state = WorkspaceState::new();
         let file: Uri = "file:///work/backend/src/app/models.py".parse().unwrap();
         let root: Uri = "file:///work".parse().unwrap();
         assert_eq!(
-            root_module_segments(&file, &[root]),
+            root_module_segments(&file, &[root], &state),
             Some(vec!["app".to_string(), "models".to_string()])
         );
+    }
+
+    #[test]
+    fn req_cmp_24_root_module_segments_keep_a_src_directory_that_is_a_package() {
+        let state = WorkspaceState::new();
+        let init: Uri = "file:///w/mylib/src/__init__.py".parse().unwrap();
+        state.file_sources.insert(init, String::new());
+        let file: Uri = "file:///w/mylib/src/utils.py".parse().unwrap();
+        let root: Uri = "file:///w".parse().unwrap();
+        assert_eq!(
+            root_module_segments(&file, &[root], &state),
+            Some(vec![
+                "mylib".to_string(),
+                "src".to_string(),
+                "utils".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn req_cmp_24_root_module_segments_drop_a_src_directory_without_init() {
+        let state = WorkspaceState::new();
+        let file: Uri = "file:///w/mylib/src/utils.py".parse().unwrap();
+        let root: Uri = "file:///w".parse().unwrap();
+        assert_eq!(
+            root_module_segments(&file, &[root], &state),
+            Some(vec!["utils".to_string()])
+        );
+    }
+
+    const TC_BLOCKS: &str = r#"from typing import TYPE_CHECKING
+from sqlalchemy.orm import DeclarativeBase, Mapped
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+
+
+class P(Base):
+    __tablename__ = "p"
+    if TYPE_CHECKING:
+        tc: Mapped['User']
+    else:
+        ec: Mapped['User']
+    try:
+        tr: Mapped['User']
+    except ImportError:
+        pass
+
+    def method(self):
+        if TYPE_CHECKING:
+            local: Mapped['User']
+"#;
+
+    #[test]
+    fn req_data_16_20_forward_refs_in_class_body_if_and_try_blocks_are_sites() {
+        let sites = sites_of(TC_BLOCKS);
+        for ctx in [
+            "tc: Mapped['User']",
+            "ec: Mapped['User']",
+            "tr: Mapped['User']",
+        ] {
+            assert_eq!(
+                site(&sites, at(TC_BLOCKS, ctx, "User")).target,
+                model("User"),
+                "{ctx}"
+            );
+        }
+        no_site_at(&sites, at(TC_BLOCKS, "local: Mapped['User']", "User"));
     }
 }

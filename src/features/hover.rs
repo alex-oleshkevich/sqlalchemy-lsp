@@ -414,15 +414,11 @@ fn column_card(
         for cand in candidates {
             // Schema-exact: only the FKs the shared resolver sends to this very column.
             let here = state
-                .resolve_fk_with(
-                    &cand.fk.table,
-                    &cand.fk.column,
-                    cand.fk.attribute,
-                    |_, _, decl| {
-                        decl.is_some_and(|(_, owner, c)| owner == model.name && c.name == col_name)
-                    },
-                )
-                .unwrap_or(false);
+                .resolve_fk(&cand.fk.table, &cand.fk.column, cand.fk.attribute)
+                .and_then(|t| t.column)
+                .is_some_and(|c| {
+                    c.class_uri == *uri && c.owner == model.name && c.column.name == col_name
+                });
             if here {
                 fk_lines.push(cand.label);
                 rel_lines.extend(cand.rel_lines);
@@ -484,7 +480,7 @@ fn fk_string_card(fk: &ForeignKeyRef, state: &WorkspaceState) -> String {
 /// Card of the column an FK resolved to, on the class that declares it (an STI subclass may
 /// declare a column of its base's table). Empty when the declaring class is not indexed.
 fn fk_column_card(target: &FkTarget, col: &FkColumn, state: &WorkspaceState) -> String {
-    if col.owner == target.model.name {
+    if col.owner == target.model.name && col.class_uri == target.uri {
         return column_card(
             &target.uri,
             &target.model,
@@ -495,10 +491,10 @@ fn fk_column_card(target: &FkTarget, col: &FkColumn, state: &WorkspaceState) -> 
     }
     let declaring = state
         .file_models
-        .get(&col.uri)
+        .get(&col.class_uri)
         .and_then(|models| models.iter().find(|m| m.name == col.owner).cloned());
     match declaring {
-        Some(m) => column_card(&col.uri, &m, Owner::Model, &col.column.name, state),
+        Some(m) => column_card(&col.class_uri, &m, Owner::Model, &col.column.name, state),
         None => String::new(),
     }
 }
@@ -2790,6 +2786,55 @@ class Post(Base):
             "{}",
             md_of(&column)
         );
+    }
+
+    // REQ-HOV-04: an STI subclass in another file whose column comes from a mixin in a third
+    // file still shows the column card (the declaring class is `Admin`, not the mixin's file).
+    #[test]
+    fn req_hov_04_06_fk_string_sti_subclass_column_inherited_from_another_file() {
+        const MIXIN: &str = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass LevelMixin:\n    level: Mapped[int] = mapped_column()\n";
+        const USERS: &str = "from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\nclass User(Base):\n    __tablename__ = \"users\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n";
+        const ADMIN: &str = "from app.mixin import LevelMixin\nfrom app.users import User\n\n\nclass Admin(User, LevelMixin):\n    pass\n";
+        const POST: &str = "from sqlalchemy import ForeignKey\nfrom sqlalchemy.orm import Mapped, mapped_column\n\nfrom app.users import Base\n\n\nclass Post(Base):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    lvl: Mapped[int] = mapped_column(ForeignKey(\"users.level\"))\n";
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/mixin.py", MIXIN);
+        index_py(&state, "file:///app/users.py", USERS);
+        index_py(&state, "file:///app/admin.py", ADMIN);
+        let u = index_py(&state, "file:///app/post.py", POST);
+        state.link_inheritance();
+        let column = provide_hover(&u, at(POST, "\"users.level\"", 8), &state).unwrap();
+        assert!(
+            md_of(&column).contains("**Admin.level**"),
+            "{}",
+            md_of(&column)
+        );
+    }
+
+    // REQ-HOV-03: "used by" compares the declaring class by (file, name): a same-named `User`
+    // in another file does not collect the FKs of the first.
+    #[test]
+    fn req_hov_03_03_used_by_distinguishes_same_named_classes_across_files() {
+        const HDR: &str = "from sqlalchemy import ForeignKey\nfrom sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column\n\n\nclass Base(DeclarativeBase):\n    pass\n\n\n";
+        let user = |t: &str| {
+            format!(
+                "{HDR}class User(Base):\n    __tablename__ = \"{t}\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+            )
+        };
+        let (a, b) = (user("users_a"), user("users_b"));
+        let p = format!(
+            "{HDR}class P(Base):\n    __tablename__ = \"p\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    a_id: Mapped[int] = mapped_column(ForeignKey(\"users_a.id\"))\n"
+        );
+        let state = WorkspaceState::new();
+        let ua = index_py(&state, "file:///a.py", &a);
+        let ub = index_py(&state, "file:///b.py", &b);
+        index_py(&state, "file:///p.py", &p);
+        state.link_inheritance();
+        let needle = "id: Mapped[int] = mapped_column(primary_key=True)";
+        let hb = provide_hover(&ub, at(&b, needle, 0), &state).unwrap();
+        assert!(md_of(&hb).starts_with("**User.id**"), "{}", md_of(&hb));
+        assert!(!md_of(&hb).contains("p.a_id"), "{}", md_of(&hb));
+        let ha = provide_hover(&ua, at(&a, needle, 0), &state).unwrap();
+        assert!(md_of(&ha).contains("p.a_id"), "{}", md_of(&ha));
     }
 
     // REQ-HOV-03: "used by" matches FKs schema-exactly: `p.a_id → s2.users.id` is not listed

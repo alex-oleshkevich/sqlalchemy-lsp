@@ -600,7 +600,7 @@ impl Toggles<'_> {
                 let Some((decl_uri, decl)) = self
                     .models_named(&target.owner)
                     .into_iter()
-                    .find(|(file, _)| *file == target.uri)
+                    .find(|(file, _)| *file == target.class_uri)
                 else {
                     return;
                 };
@@ -1565,6 +1565,31 @@ mod tests {
             // An expression has no module-qualified string form: its module path is not known.
             assert!(toggles_at(&state, &u, "=User.name").is_empty());
         }
+    }
+
+    #[test]
+    fn req_ca_27_13_inherited_cross_file_column_offers_the_declaring_class() {
+        let state = WorkspaceState::new();
+        let base = format!(
+            "{TOGGLE_HDR}class Model:\n    __abstract__ = True\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+        );
+        let users = format!(
+            "{TOGGLE_HDR}from app.base import Model\n\n\nclass User(Model):\n    __tablename__ = \"users\"\n"
+        );
+        drop(index_into(&state, "file:///app/base.py", &base));
+        drop(index_into(&state, "file:///app/users.py", &users));
+        let src = format!(
+            "{TOGGLE_HDR}from app.base import Model\nfrom app.users import User\n\n\nclass Post(Model):\n    __tablename__ = \"posts\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    author_id: Mapped[int] = mapped_column(ForeignKey(\"users.id\"))\n"
+        );
+        let u = index_into(&state, "file:///app/posts.py", &src);
+        state.link_inheritance();
+        assert_eq!(
+            toggles_at(&state, &u, "\"users.id\""),
+            one(
+                "Convert to `ForeignKey(User.id)`",
+                src.replace("ForeignKey(\"users.id\")", "ForeignKey(User.id)")
+            )
+        );
     }
 
     #[test]

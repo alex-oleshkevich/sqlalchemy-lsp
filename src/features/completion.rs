@@ -893,7 +893,7 @@ fn complete_dotted_target(
     }
     let mut items = Vec::new();
     for entry in state.file_models.iter() {
-        let Some(segs) = root_module_segments(entry.key(), roots) else {
+        let Some(segs) = root_module_segments(entry.key(), roots, state) else {
             continue;
         };
         for model in entry.value() {
