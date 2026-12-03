@@ -1316,7 +1316,11 @@ class Lonely(Base):
         // The renamed FKs resolve to the new column; nothing resolves to the old one.
         let (_, post) = state.find_model("Post").expect("Post");
         let fk = post.columns["author_id"].foreign_key.clone().expect("fk");
-        let (_, _, col) = state.resolve_fk_target(&fk).expect("fk target");
+        let col = state
+            .resolve_fk_target(&fk)
+            .expect("fk target")
+            .column
+            .map(|c| c.column);
         assert_eq!(col.map(|c| c.name), Some("uid".to_string()));
         assert!(compute_rename(&u, at(&renamed, "uid: Mapped", 1), "id", &state).is_some());
         assert!(!renamed.contains("users.id"));

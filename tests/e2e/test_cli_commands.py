@@ -168,8 +168,19 @@ async def _full_schema(client: LanguageClient, *arguments):
             types.ExecuteCommandParams(command="sqlalchemy.showSchema", arguments=list(arguments))
         )
 
-    # The startup scan runs in the background; wait until it has indexed the models.
-    return await wait_until_async(fetch, lambda r: r and "user" in r.lower(), timeout=15.0)
+    # The startup scan runs in the background. Take the schema only once every
+    # clean_blog model is present and the output is unchanged across two
+    # consecutive fetches, so the scan has stopped growing.
+    models = ("user", "profile", "post", "comment", "tag")
+    previous: str | None = None
+
+    def scan_settled(schema: str | None) -> bool:
+        nonlocal previous
+        stable = bool(schema) and schema == previous
+        previous = schema
+        return stable and all(m in schema.lower() for m in models)
+
+    return await wait_until_async(fetch, scan_settled, timeout=15.0)
 
 
 async def test_execute_show_schema_matches_the_cli(client: LanguageClient):

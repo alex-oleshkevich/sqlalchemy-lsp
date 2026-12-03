@@ -112,8 +112,8 @@ pub fn file_module_segments(file: &Uri) -> Vec<String> {
     }))
 }
 
-/// Importable module path of `file` relative to the outermost root containing it, with a leading
-/// `src` segment dropped (src layout). `None` when outside every root.
+/// Importable module path of `file` relative to the outermost root containing it, with everything
+/// up to and including the last `src` segment dropped (src layout). `None` when outside every root.
 pub fn root_module_segments(file: &Uri, roots: &[Uri]) -> Option<Vec<String>> {
     let path = file.to_file_path()?;
     let rel = roots
@@ -126,10 +126,82 @@ pub fn root_module_segments(file: &Uri, roots: &[Uri]) -> Option<Vec<String>> {
         })
         .max_by_key(|rel| rel.components().count())?;
     let mut segs = module_segments(rel.components().map(|c| c.as_os_str()));
-    if segs.first().is_some_and(|s| s == "src") {
-        segs.remove(0);
+    if let Some(i) = segs.iter().rposition(|s| s == "src") {
+        segs.drain(..=i);
     }
     Some(segs)
+}
+
+/// `file` is a package's `__init__.py`.
+fn is_init(file: &Uri) -> bool {
+    file.to_file_path()
+        .is_some_and(|p| p.file_name().is_some_and(|f| f == "__init__.py"))
+}
+
+/// The module `from <module> import ...` written in `importer` is the file `target`. `module`
+/// keeps its leading dots (the relative level, resolved against the importer's package).
+/// Absolute modules match a path suffix (source roots are unknown).
+pub fn module_is(importer: &Uri, module: &str, target: &Uri) -> bool {
+    let name = module.trim_start_matches('.');
+    let level = module.len() - name.len();
+    let segs: Vec<&str> = name.split('.').filter(|s| !s.is_empty()).collect();
+    let target = file_module_segments(target);
+    if level == 0 {
+        return !segs.is_empty()
+            && target.len() >= segs.len()
+            && target[target.len() - segs.len()..]
+                .iter()
+                .zip(&segs)
+                .all(|(a, b)| a == b);
+    }
+    // One dot is the importer's own package, each further dot its parent.
+    let mut want = file_module_segments(importer);
+    if !is_init(importer) {
+        want.pop();
+    }
+    if level - 1 > want.len() {
+        return false;
+    }
+    want.truncate(want.len() - (level - 1));
+    want.extend(segs.iter().map(|s| (*s).to_string()));
+    want == target
+}
+
+/// `from <module> import <name>` written in `importer` gets the class `name` declared in
+/// `model_uri`: the module is that file, or a package whose `__init__.py` re-exports it.
+pub fn import_reaches(
+    state: &WorkspaceState,
+    importer: &Uri,
+    module: &str,
+    name: &str,
+    model_uri: &Uri,
+) -> bool {
+    if module_is(importer, module, model_uri) {
+        return true;
+    }
+    let inits: Vec<Uri> = state
+        .file_sources
+        .iter()
+        .map(|e| e.key().clone())
+        .filter(|k| is_init(k) && module_is(importer, module, k))
+        .collect();
+    inits.iter().any(|init| {
+        let Some(tree) = state.tree_for(init) else {
+            return false;
+        };
+        let Some(src) = state.file_sources.get(init) else {
+            return false;
+        };
+        let root = tree.root_node();
+        let mut c = root.walk();
+        // The last top-level `from ... import` of `name` is what the package exports.
+        let binding = root
+            .named_children(&mut c)
+            .filter(|s| s.kind() == "import_from_statement")
+            .filter_map(|s| build_symbol_table(s, src.as_bytes()).bindings.remove(name))
+            .last();
+        binding.is_some_and(|b| b.name == name && module_is(init, &b.module, model_uri))
+    })
 }
 
 // ── Borrowing lookups (shared with hover / references) ────────────────────────
@@ -445,22 +517,21 @@ fn found_on(m: &Model, attr: &str) -> Option<Found> {
 
 /// A foreign key's target as [`WorkspaceState::resolve_fk`] found it.
 struct FkHit {
-    uri: Uri,
-    /// Model the column lives on (an STI subclass when it declares the column).
-    model: String,
-    /// Model owning the table: `model`, or for a table-less subclass the base declaring it.
+    /// Model owning the table: the model mapping it, or the class named in attribute form.
     table_model: String,
-    column: Option<Found>,
+    /// The column: file and name of its declaring class (an STI subclass may differ from
+    /// `table_model`), and the column itself.
+    column: Option<(Uri, String, Found)>,
 }
 
 /// File → (range, name) of every model and mixin, sorted by start.
 type ClassRanges = HashMap<Uri, Rc<Vec<(Range, String)>>>;
 /// (table, column, attribute form) → the FK resolution, memoised per call.
 type FkCache = HashMap<(String, String, bool), Option<Rc<FkHit>>>;
-/// Table name → the model a string-form FK to it lands on, memoised per call.
+/// Table name → the model a string-form FK or DB-name lookup to it lands on, memoised per call.
 type FkOwners = HashMap<String, Option<Rc<FkOwner>>>;
 
-/// The model a string-form FK to a table lands on.
+/// The model a string-form lookup of a table lands on.
 struct FkOwner {
     uri: Uri,
     name: String,
@@ -470,6 +541,28 @@ struct FkOwner {
     classes: Rc<Vec<(Range, String)>>,
     /// Table-less subclasses, found on the first column the model lacks.
     subs: OnceCell<Vec<(Uri, String)>>,
+    /// Whether no column of the model has a `table_key`.
+    plain: OnceCell<bool>,
+}
+
+impl FkOwner {
+    fn plain(&self, model: &Model) -> bool {
+        *self
+            .plain
+            .get_or_init(|| model.all_columns().all(|c| c.table_key.is_none()))
+    }
+}
+
+/// How a column probe of a table's model ended.
+enum Probe {
+    /// The column, declared in the owner's own file.
+    Hit(SiteTarget),
+    /// The column, declared elsewhere: file and class it is found on, attribute name, range.
+    Far(Uri, String, String, Range),
+    /// The model has no such column (no table keys, no subclasses: the key lookup is exact).
+    Miss,
+    /// Not decidable from the key lookup alone (miss, or a column with a distinct table key).
+    Slow,
 }
 
 /// Resolves names against the workspace index. Holds no guard between calls; the Core-table
@@ -640,26 +733,41 @@ impl<'a> Resolver<'a> {
         unpack(hit)
     }
 
-    /// First base chain model that declares `__tablename__`: where a table-less subclass's rows live.
-    fn table_owner(&self, name: &str) -> String {
-        let mut cur = name.to_string();
-        for _ in 0..32 {
-            let step = self.with_model(&cur, |_, m| {
-                if m.table_name.is_some() {
-                    return None;
-                }
-                m.bases
-                    .iter()
-                    .map(|b| short_name(b))
-                    .find(|b| self.state.model_index.contains_key(*b))
-                    .map(str::to_string)
-            });
-            match step.flatten() {
-                Some(next) => cur = next,
-                None => break,
-            }
+    /// [`WorkspaceState::resolve_fk`], the single source of truth for FK targets, memoised.
+    fn resolve_fk(&self, table: &str, column: &str, attribute: bool) -> Option<Rc<FkHit>> {
+        let key = (table.to_string(), column.to_string(), attribute);
+        if let Some(hit) = self.fks.borrow().get(&key) {
+            return hit.clone();
         }
-        cur
+        let hit = self
+            .state
+            .resolve_fk_with(table, column, attribute, |_, model, col| {
+                let column = col.map(|(uri, owner, c)| {
+                    let found = Found {
+                        kind: SiteKind::Column,
+                        name: c.name.clone(),
+                        origin: c.origin.clone(),
+                        at: c.name_range,
+                    };
+                    (uri.clone(), owner.to_string(), found)
+                });
+                Rc::new(FkHit {
+                    table_model: model.name.clone(),
+                    column,
+                })
+            });
+        self.fks.borrow_mut().insert(key, hit.clone());
+        hit
+    }
+
+    /// The column of an FK hit, named by its declaring class.
+    fn hit_column(&self, hit: &FkHit) -> Option<SiteTarget> {
+        let (uri, owner, f) = hit.column.as_ref()?;
+        let model = self.declarer(uri, owner, f.origin.as_ref(), f.at);
+        Some(SiteTarget::Column {
+            model,
+            attr: f.name.clone(),
+        })
     }
 
     /// [`WorkspaceState::fk_table_owner`], memoised: every column of a table shares it.
@@ -669,124 +777,94 @@ impl<'a> Resolver<'a> {
                 return owner.clone();
             }
         }
-        let owner = self.fk_owner_slow(table);
+        let cached = self.fk_owners.borrow().get(table).cloned();
+        let owner = cached.unwrap_or_else(|| {
+            let owner = self.state.fk_table_owner(table).map(|(uri, name)| {
+                let at = self.positions(&uri).and_then(|p| p.get(&name).copied());
+                let classes = self.classes(&uri);
+                Rc::new(FkOwner {
+                    uri,
+                    name,
+                    at,
+                    classes,
+                    subs: OnceCell::new(),
+                    plain: OnceCell::new(),
+                })
+            });
+            self.fk_owners
+                .borrow_mut()
+                .insert(table.to_string(), owner.clone());
+            owner
+        });
         *self.last_owner.borrow_mut() = Some((table.to_string(), owner.clone()));
         owner
     }
 
-    fn fk_owner_slow(&self, table: &str) -> Option<Rc<FkOwner>> {
-        if let Some(owner) = self.fk_owners.borrow().get(table) {
-            return owner.clone();
-        }
-        let owner = self.state.fk_table_owner(table).map(|(uri, name)| {
-            let at = self.positions(&uri).and_then(|p| p.get(&name).copied());
-            let classes = self.classes(&uri);
-            Rc::new(FkOwner {
-                uri,
-                name,
-                at,
-                classes,
-                subs: OnceCell::new(),
-            })
-        });
-        self.fk_owners
-            .borrow_mut()
-            .insert(table.to_string(), owner.clone());
-        owner
-    }
-
-    /// [`WorkspaceState::resolve_fk_in`] for a memoised owner.
-    fn resolve_in<R>(
-        &self,
-        owner: &FkOwner,
-        column: &str,
-        f: impl FnOnce(&Uri, &Model, Option<&Column>) -> R,
-    ) -> Option<R> {
+    /// Column with DB name `column` of the table `table` (its model, else its Core table). A
+    /// migration or DDL string names the database column, never its attribute key.
+    fn table_column(&self, table: &str, column: &str) -> Option<SiteTarget> {
+        let Some(owner) = self.fk_owner(table) else {
+            return self.core_column(table, column);
+        };
+        // Look the column up by key without copying the model; only a plain column whose DB
+        // name is `column` is answered here, anything else takes the exact DB-name lookup.
         let subs = || {
             owner
                 .subs
                 .get_or_init(|| self.state.sti_subclasses(&owner.name))
         };
-        self.state
-            .resolve_fk_in(&owner.uri, &owner.name, owner.at, column, subs, f)
-    }
-
-    /// [`WorkspaceState::resolve_fk`], the single source of truth for FK targets, memoised.
-    fn resolve_fk(&self, table: &str, column: &str, attribute: bool) -> Option<Rc<FkHit>> {
-        let key = (table.to_string(), column.to_string(), attribute);
-        if let Some(hit) = self.fks.borrow().get(&key) {
-            return hit.clone();
+        let probe = self.state.resolve_fk_in(
+            &owner.uri,
+            &owner.name,
+            owner.at,
+            column,
+            subs,
+            |_, model, col| match col {
+                Some((cu, class, c))
+                    if c.table_key.is_none() && c.db_name() == column && owner.plain(model) =>
+                {
+                    if *cu == owner.uri {
+                        Probe::Hit(SiteTarget::Column {
+                            model: declarer_in(&owner.classes, class, c.name_range),
+                            attr: c.name.clone(),
+                        })
+                    } else {
+                        Probe::Far(cu.clone(), class.to_string(), c.name.clone(), c.name_range)
+                    }
+                }
+                None if owner.subs.get().is_some_and(|s| s.is_empty()) && owner.plain(model) => {
+                    Probe::Miss
+                }
+                _ => Probe::Slow,
+            },
+        );
+        match probe {
+            Some(Probe::Hit(target)) => return Some(target),
+            Some(Probe::Miss) => return None,
+            Some(Probe::Far(uri, class, attr, at)) => {
+                let model = self.declarer(&uri, &class, None, at);
+                return Some(SiteTarget::Column { model, attr });
+            }
+            _ => {}
         }
-        let pick = |uri: &Uri, model: &Model, col: Option<&Column>| {
-            let column = col.map(|c| Found {
-                kind: SiteKind::Column,
-                name: c.name.clone(),
-                origin: c.origin.clone(),
-                at: c.name_range,
-            });
-            (
-                uri.clone(),
-                model.name.clone(),
-                model.table_name.is_some(),
-                column,
-            )
-        };
-        let found = if attribute {
-            self.state.resolve_fk_with(table, column, true, pick)
-        } else {
-            self.fk_owner(table)
-                .and_then(|owner| self.resolve_in(&owner, column, pick))
-        };
-        let hit = found.map(|(uri, model, has_table, column)| {
-            let table_model = if attribute || has_table {
-                model.clone()
-            } else {
-                self.table_owner(&model)
-            };
-            Rc::new(FkHit {
-                uri,
-                table_model,
-                column,
+        if let Some(target) = self.state.resolve_db_column(table, column) {
+            let c = target.column?;
+            let model = self.declarer(
+                &c.uri,
+                &c.owner,
+                c.column.origin.as_ref(),
+                c.column.name_range,
+            );
+            return Some(SiteTarget::Column {
                 model,
-            })
-        });
-        self.fks.borrow_mut().insert(key, hit.clone());
-        hit
-    }
-
-    /// The column of an FK hit, named by its declaring class.
-    fn hit_column(&self, hit: &FkHit) -> Option<SiteTarget> {
-        let f = hit.column.as_ref()?;
-        let model = self.declarer(&hit.uri, &hit.model, f.origin.as_ref(), f.at);
-        Some(SiteTarget::Column {
-            model,
-            attr: f.name.clone(),
-        })
-    }
-
-    /// Column with DB name `column` of the table `table` (its model, else its Core table).
-    fn table_column(&self, table: &str, column: &str) -> Option<SiteTarget> {
-        // Not through the memoised `resolve_fk`: most (table, column) pairs are asked once, and
-        // only the target's own names are copied out of the model.
-        let resolved = self.fk_owner(table).and_then(|owner| {
-            self.resolve_in(&owner, column, |uri, model, col| {
-                // A table-less subclass declaring the column lives elsewhere than the owner.
-                let sub = (*uri != owner.uri || model.name != owner.name)
-                    .then(|| (uri.clone(), model.name.clone()));
-                let col = col.map(|c| (c.name.clone(), c.origin.clone(), c.name_range));
-                (sub, col)
-            })
-            .map(|(sub, col)| (owner, sub, col))
-        });
-        if let Some((owner, sub, col)) = resolved {
-            let (name, origin, at) = col?;
-            let model = match (&sub, &origin) {
-                (None, None) => declarer_in(&owner.classes, &owner.name, at),
-                (Some((uri, model)), _) => self.declarer(uri, model, origin.as_ref(), at),
-                (None, Some(_)) => self.declarer(&owner.uri, &owner.name, origin.as_ref(), at),
-            };
-            return Some(SiteTarget::Column { model, attr: name });
+                attr: c.column.name,
+            });
         }
+        self.core_column(table, column)
+    }
+
+    /// Column `column` of the Core table `table`.
+    fn core_column(&self, table: &str, column: &str) -> Option<SiteTarget> {
         let t = short_name(table);
         self.core()
             .get(t)
@@ -1576,9 +1654,9 @@ fn call_has_quote(call: Node, src: &[u8]) -> bool {
         .is_some_and(|text| text.iter().any(|b| matches!(b, b'"' | b'\'')))
 }
 
-/// Whether the string `n` sits in an annotation as a forward reference: a class-body or local
-/// annotation (`x: Mapped["User"]`), not a `Literal[...]` value and not part of a function
-/// signature (parameter or return annotation).
+/// Whether the string `n` sits in a class-body annotation as a forward reference
+/// (`x: Mapped["User"]`): not a `Literal[...]` value, not `Annotated[...]` metadata, not part of
+/// a function signature, and not a module-level or function-local annotation.
 fn is_forward_ref(n: Node, ancestors: &[Node], src: &[u8]) -> bool {
     let mut in_type = false;
     let mut cur = n;
@@ -1590,11 +1668,28 @@ fn is_forward_ref(n: Node, ancestors: &[Node], src: &[u8]) -> bool {
                 if value.is_some_and(|v| v.id() != cur.id() && is_literal_head(v, src)) {
                     return false;
                 }
+                // Only the first argument of `Annotated[...]` is a type.
+                if value.is_some_and(|v| v.id() != cur.id() && is_annotated_head(v, src))
+                    && p.children_by_field_name("subscript", &mut p.walk())
+                        .next()
+                        .is_some_and(|first| first.id() != cur.id())
+                {
+                    return false;
+                }
             }
             "generic_type" => {
                 if p.named_child(0)
                     .is_some_and(|v| v.id() != cur.id() && is_literal_head(v, src))
                 {
+                    return false;
+                }
+            }
+            "type_parameter" => {
+                let annotated = p
+                    .parent()
+                    .and_then(|g| g.named_child(0))
+                    .is_some_and(|v| is_annotated_head(v, src));
+                if annotated && p.named_child(0).is_some_and(|first| first.id() != cur.id()) {
                     return false;
                 }
             }
@@ -1616,11 +1711,24 @@ fn is_forward_ref(n: Node, ancestors: &[Node], src: &[u8]) -> bool {
         cur = p;
     }
     in_type
+        && ancestors
+            .iter()
+            .rev()
+            .find(|p| p.kind() == "expression_statement")
+            .and_then(|s| s.parent())
+            .filter(|b| b.kind() == "block")
+            .and_then(|b| b.parent())
+            .is_some_and(|c| c.kind() == "class_definition")
 }
 
 /// `Literal` / `typing.Literal` (any qualifier).
 fn is_literal_head(head: Node, src: &[u8]) -> bool {
     short_name(node_text(head, src)) == "Literal"
+}
+
+/// `Annotated` / `typing.Annotated` (any qualifier).
+fn is_annotated_head(head: Node, src: &[u8]) -> bool {
+    short_name(node_text(head, src)) == "Annotated"
 }
 
 /// Per-file lookup tables for the call scan, built once so each call costs a binary search or a
@@ -2297,5 +2405,124 @@ class User(Base):
         no_site_at(&sites, at(ANNOT, "other: \"User\"", "User"));
         no_site_at(&sites, at(ANNOT, "third: \"User\"", "User"));
         no_site_at(&sites, at(ANNOT, "-> list[\"User\"]", "User"));
+    }
+
+    const LEGACY: &str = r#"from sqlalchemy import Column, String
+from sqlalchemy.orm import DeclarativeBase
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Legacy(Base):
+    __tablename__ = "legacy"
+    code = Column("code", String, key="kode")
+"#;
+
+    const MIG_LEGACY: &str = r#"from alembic import op
+
+revision = "r1"
+down_revision = None
+
+
+def upgrade():
+    op.create_index("ix_legacy_code", "legacy", ["code"])
+    op.create_index("ix_legacy_kode", "legacy", ["kode"])
+"#;
+
+    #[test]
+    fn req_data_16_17_migration_column_strings_resolve_by_db_name_not_key() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/models.py", LEGACY);
+        let u = index_mig(&state, "file:///app/versions/r1.py", MIG_LEGACY);
+        let sites = file_sites(&u, &state);
+        let by_db = site(&sites, at(MIG_LEGACY, "[\"code\"]", "code"));
+        assert!(
+            matches!(&by_db.target, Some(SiteTarget::Column { model, .. }) if model == "Legacy"),
+            "{by_db:?}"
+        );
+        let by_key = site(&sites, at(MIG_LEGACY, "[\"kode\"]", "kode"));
+        assert_eq!(by_key.target, None);
+    }
+
+    const DUP_DB_NAME: &str = r#"from sqlalchemy import Column, String
+from sqlalchemy.orm import DeclarativeBase
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Dup(Base):
+    __tablename__ = "dup"
+    first = Column("name", String, key="k1")
+    second = Column("name", String)
+"#;
+
+    const MIG_DUP_DB_NAME: &str = r#"from alembic import op
+
+revision = "r1"
+down_revision = None
+
+
+def upgrade():
+    op.create_index("ix_dup_name", "dup", ["name"])
+"#;
+
+    #[test]
+    fn req_data_16_19_migration_column_strings_use_db_name_when_model_has_table_keys() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/models.py", DUP_DB_NAME);
+        let u = index_mig(&state, "file:///app/versions/r1.py", MIG_DUP_DB_NAME);
+        let sites = file_sites(&u, &state);
+        // The key lookup would find `second` (key "name"); the DB-name lookup finds `first`.
+        let s = site(&sites, at(MIG_DUP_DB_NAME, "[\"name\"]", "name"));
+        assert!(
+            matches!(&s.target, Some(SiteTarget::Column { attr, .. }) if attr == "first"),
+            "{s:?}"
+        );
+    }
+
+    const ANNOT_SCOPES: &str = r#"from typing import Annotated, Optional
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    tag: Mapped[Annotated[str, "User"]] = mapped_column()
+    boss: Mapped[Optional["User"]] = relationship()
+
+    def me(self):
+        u: "User" = self
+        return u
+
+
+v: "User" = None
+"#;
+
+    #[test]
+    fn req_data_16_18_annotated_metadata_local_and_module_annotations_are_not_forward_references() {
+        let sites = sites_of(ANNOT_SCOPES);
+        let boss = site(&sites, at(ANNOT_SCOPES, "Optional[\"User\"]", "User"));
+        assert_eq!(boss.target, model("User"));
+        no_site_at(&sites, at(ANNOT_SCOPES, "Annotated[str, \"User\"", "User"));
+        no_site_at(&sites, at(ANNOT_SCOPES, "u: \"User\"", "User"));
+        no_site_at(&sites, at(ANNOT_SCOPES, "v: \"User\"", "User"));
+    }
+
+    #[test]
+    fn req_cmp_24_root_module_segments_drop_everything_through_the_last_src() {
+        let file: Uri = "file:///work/backend/src/app/models.py".parse().unwrap();
+        let root: Uri = "file:///work".parse().unwrap();
+        assert_eq!(
+            root_module_segments(&file, &[root]),
+            Some(vec!["app".to_string(), "models".to_string()])
+        );
     }
 }

@@ -52,6 +52,9 @@ pub struct WorkspaceState {
     /// Names of the models `link_inheritance` promoted from table-less classes, per file. Undone
     /// at the start of every link run and by `update_file`.
     promoted: DashMap<Uri, Vec<String>>,
+    /// Same-file attributes a cross-file base displaced from a model by MRO order (see
+    /// `reconcile_mro`), per file, so every link run restores them before settling again.
+    demoted: DashMap<Uri, Vec<(String, Attributes)>>,
     /// Active workspace config, loaded from pyproject.toml / sqlalchemy-lsp.toml at startup
     /// and reloaded whenever those files change.
     pub config: RwLock<Config>,
@@ -77,6 +80,7 @@ impl WorkspaceState {
             annotated_alias_index: DashMap::new(),
             file_aliases: DashMap::new(),
             promoted: DashMap::new(),
+            demoted: DashMap::new(),
             config: RwLock::new(Config::default()),
         }
     }
@@ -86,6 +90,7 @@ impl WorkspaceState {
     /// defines is restored when this file stops defining it.
     pub fn update_file(&self, uri: &Uri, models: FileModels) {
         self.promoted.remove(uri);
+        self.demoted.remove(uri);
         let (gone_names, gone_tables) = match self.file_models.get(uri) {
             Some(old) => self.drop_index_entries(uri, &old),
             None => (Vec::new(), Vec::new()),
@@ -365,31 +370,26 @@ impl WorkspaceState {
     /// String form (`attribute == false`): the model whose (schema, table) equals the FK's
     /// exactly (an unqualified FK matches a model with no schema); with no exact match, the
     /// single model mapping that bare table name; several candidates and no exact match → None.
-    /// The column is matched by SQLAlchemy key (`Column::db_name`); when the table's model lacks
-    /// it, a table-less single-table-inheritance subclass declaring it is returned instead. A
+    /// The column is matched by SQLAlchemy key (`Column::table_key`, else the DB name); when the
+    /// table's model lacks it, the table-less single-table-inheritance subclass declaring it
+    /// first (by file, then line) supplies the column while the table owner stays the model. A
     /// class name is not a table here.
     ///
     /// Attribute form: `table` is a class name (last dotted segment; a trailing `.c` is dropped),
-    /// falling back to a table name; the column is matched by attribute name first, then key.
-    pub fn resolve_fk(
-        &self,
-        table: &str,
-        column: &str,
-        attribute: bool,
-    ) -> Option<(Uri, Model, Option<Column>)> {
-        self.resolve_fk_with(table, column, attribute, |uri, model, col| {
-            (uri.clone(), model.clone(), col.cloned())
-        })
+    /// falling back to a table name; the column is matched by attribute name first, then DB name.
+    pub fn resolve_fk(&self, table: &str, column: &str, attribute: bool) -> Option<FkTarget> {
+        self.resolve_fk_with(table, column, attribute, owned_target)
     }
 
-    /// [`Self::resolve_fk`] without copying the model: `f` sees the resolved model and column
-    /// while one `file_models` guard is held, so it must not touch the workspace maps.
+    /// [`Self::resolve_fk`] without copying the model: `f` sees the table owner and the column
+    /// (with its declaring file and class) while one `file_models` guard is held, so it must not
+    /// touch the workspace maps.
     pub fn resolve_fk_with<R>(
         &self,
         table: &str,
         column: &str,
         attribute: bool,
-        f: impl FnOnce(&Uri, &Model, Option<&Column>) -> R,
+        f: impl FnOnce(&Uri, &Model, Option<(&Uri, &str, &Column)>) -> R,
     ) -> Option<R> {
         if attribute {
             let class = short_name(table.strip_suffix(".c").unwrap_or(table));
@@ -407,11 +407,35 @@ impl WorkspaceState {
                 let col = model
                     .column(column)
                     .or_else(|| model.column_by_db_name(column));
-                f(&uri, model, col)
+                f(&uri, model, col.map(|c| col_site(&uri, &model.name, c)))
             });
         }
         let (uri, name) = self.fk_table_owner(table)?;
-        self.resolve_fk_in(&uri, &name, None, column, || self.sti_subclasses(&name), f)
+        self.resolve_in_owner(
+            &uri,
+            &name,
+            None,
+            column,
+            false,
+            || self.sti_subclasses(&name),
+            f,
+        )
+    }
+
+    /// DB-level column lookup for migration and DDL strings: `table` (schema-qualified allowed,
+    /// resolved like a string-form FK) and the column's DB name (`Column::db_name`), single-table
+    /// inheritance subclasses included. `column` is None when the table has no such column.
+    pub fn resolve_db_column(&self, table: &str, db_name: &str) -> Option<FkTarget> {
+        let (uri, name) = self.fk_table_owner(table)?;
+        self.resolve_in_owner(
+            &uri,
+            &name,
+            None,
+            db_name,
+            true,
+            || self.sti_subclasses(&name),
+            owned_target,
+        )
     }
 
     /// (file, class name) of the model a string-form FK to `table` (maybe `schema.table`)
@@ -431,8 +455,8 @@ impl WorkspaceState {
 
     /// The string-form column step of [`Self::resolve_fk_with`] for the table owner `name` in
     /// `uri` found by [`Self::fk_table_owner`], at position `hint` of its file when known. When
-    /// the owner lacks the column, the first of `subs` (its [`Self::sti_subclasses`]) declaring
-    /// it is returned instead.
+    /// the owner lacks the column, the first-declared of `subs` (its [`Self::sti_subclasses`])
+    /// declaring it supplies it.
     pub fn resolve_fk_in<R, S: AsRef<[(Uri, String)]>>(
         &self,
         uri: &Uri,
@@ -440,28 +464,82 @@ impl WorkspaceState {
         hint: Option<usize>,
         column: &str,
         subs: impl FnOnce() -> S,
-        f: impl FnOnce(&Uri, &Model, Option<&Column>) -> R,
+        f: impl FnOnce(&Uri, &Model, Option<(&Uri, &str, &Column)>) -> R,
+    ) -> Option<R> {
+        self.resolve_in_owner(uri, name, hint, column, false, subs, f)
+    }
+
+    /// Shared column step: `by_db` matches the DB name, else the SQLAlchemy key.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_in_owner<R, S: AsRef<[(Uri, String)]>>(
+        &self,
+        uri: &Uri,
+        name: &str,
+        hint: Option<usize>,
+        column: &str,
+        by_db: bool,
+        subs: impl FnOnce() -> S,
+        f: impl FnOnce(&Uri, &Model, Option<(&Uri, &str, &Column)>) -> R,
     ) -> Option<R> {
         // The table's own model, when it holds the column (or the lookup fails outright).
         let mut f = Some(f);
         let own = self.with_named_at(uri, name, hint, |model| {
-            let col = model.column_by_key(column)?;
-            f.take().map(|f| f(uri, model, Some(col)))
+            let col = find_column(model, column, by_db)?;
+            f.take()
+                .map(|f| f(uri, model, Some(col_site(uri, &model.name, col))))
         })?;
         if own.is_some() {
             return own;
         }
-        for (sub_uri, sub) in subs().as_ref() {
-            let hit = self.with_named(sub_uri, sub, |m| {
-                let col = m.column_by_key(column)?;
-                f.take().map(|f| f(sub_uri, m, Some(col)))
-            });
-            if let Some(Some(r)) = hit {
-                return Some(r);
+        // Subclass columns are cloned out so no second `file_models` guard is held at once.
+        let sub = self.sti_column(subs().as_ref(), column, by_db);
+        let f = f.take()?;
+        self.with_named_at(uri, name, hint, |model| {
+            let col = sub
+                .as_ref()
+                .map(|(sub_uri, sub_name, c)| col_site(sub_uri, sub_name, c));
+            f(uri, model, col)
+        })
+    }
+
+    /// The first-declared column among the single-table-inheritance subclasses `subs`: ordered
+    /// by the file and line the column is declared at, the declaring class before classes that
+    /// merely inherit it.
+    fn sti_column(
+        &self,
+        subs: &[(Uri, String)],
+        column: &str,
+        by_db: bool,
+    ) -> Option<(Uri, String, Column)> {
+        type Key = (String, u32, u32, bool, String);
+        let mut best: Option<(Key, (Uri, String, Column))> = None;
+        for (sub_uri, sub) in subs {
+            let Some((col, declares)) = self
+                .with_named(sub_uri, sub, |m| {
+                    find_column(m, column, by_db).map(|c| {
+                        (
+                            c.clone(),
+                            c.origin.is_none() && within(m.full_range, c.full_range),
+                        )
+                    })
+                })
+                .flatten()
+            else {
+                continue;
+            };
+            let file = col.origin.as_ref().unwrap_or(sub_uri).as_str().to_string();
+            let key: Key = (
+                file,
+                col.name_range.start_line,
+                col.name_range.start_col,
+                !declares,
+                sub.clone(),
+            );
+            if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                best = Some((key, (sub_uri.clone(), sub.clone(), col)));
             }
         }
-        let f = f.take()?;
-        self.with_named_at(uri, name, hint, |model| f(uri, model, None))
+        best.map(|(_, hit)| hit)
     }
 
     /// Table-less subclasses (transitively) of model `model`, as (file, class name) sorted.
@@ -492,7 +570,7 @@ impl WorkspaceState {
     }
 
     /// Resolve a ForeignKeyRef to its target model and column (see [`Self::resolve_fk`]).
-    pub fn resolve_fk_target(&self, fk: &ForeignKeyRef) -> Option<(Uri, Model, Option<Column>)> {
+    pub fn resolve_fk_target(&self, fk: &ForeignKeyRef) -> Option<FkTarget> {
         self.resolve_fk(&fk.table, &fk.column, fk.attribute)
     }
 
@@ -507,6 +585,7 @@ impl WorkspaceState {
     /// Idempotent: promotions of a previous run are undone first.
     pub fn link_inheritance(&self) {
         self.unpromote();
+        self.restore_demoted();
 
         let mixins: Vec<(Uri, Mixin)> = self
             .file_mixins
@@ -604,16 +683,25 @@ impl WorkspaceState {
         // 2. Inherited attributes (mixins) and declarative roots.
         let uris: Vec<Uri> = self.file_models.iter().map(|e| e.key().clone()).collect();
         for uri in &uris {
+            let mut demoted: Vec<(String, Attributes)> = Vec::new();
             let Some(mut models) = self.file_models.get_mut(uri) else {
                 continue;
             };
             for model in models.iter_mut() {
                 let mut inherited = Attributes::default();
                 inherit(&link.mixins, &model.bases, uri, model, &mut inherited);
+                let removed = reconcile_mro(model, &mut inherited);
+                if !removed.columns.is_empty() || !removed.relationships.is_empty() {
+                    demoted.push((model.name.clone(), removed));
+                }
                 model.inherited = inherited;
                 if let Some(root) = link.chain(&model.bases, uri, &mut Vec::new()).root {
                     model.declarative_root = Some(root);
                 }
+            }
+            drop(models);
+            if !demoted.is_empty() {
+                self.demoted.insert(uri.clone(), demoted);
             }
         }
 
@@ -735,6 +823,31 @@ impl WorkspaceState {
         }
     }
 
+    /// Put back the same-file attributes the previous link run displaced (`reconcile_mro`), so
+    /// each run starts from what the extractor produced.
+    fn restore_demoted(&self) {
+        let uris: Vec<Uri> = self.demoted.iter().map(|e| e.key().clone()).collect();
+        for uri in uris {
+            let Some((_, list)) = self.demoted.remove(&uri) else {
+                continue;
+            };
+            let Some(mut models) = self.file_models.get_mut(&uri) else {
+                continue;
+            };
+            for (name, attrs) in list {
+                let Some(model) = models.iter_mut().find(|m| m.name == name) else {
+                    continue;
+                };
+                for (n, c) in attrs.columns {
+                    model.columns.entry(n).or_insert(c);
+                }
+                for (n, r) in attrs.relationships {
+                    model.relationships.entry(n).or_insert(r);
+                }
+            }
+        }
+    }
+
     /// Remove the models a previous `link_inheritance` promoted from table-less classes.
     fn unpromote(&self) {
         let entries: Vec<(Uri, Vec<String>)> = self
@@ -823,6 +936,7 @@ impl WorkspaceState {
         self.file_mixins.remove(uri);
         self.file_facts.remove(uri);
         self.promoted.remove(uri);
+        self.demoted.remove(uri);
         self.update_aliases(uri, HashMap::new());
         if let Some((_, old_models)) = self.file_models.remove(uri) {
             let (names, tables) = self.drop_index_entries(uri, &old_models);
@@ -990,7 +1104,7 @@ fn inherit<'a>(
     for MixinId((uri, mixin)) in order {
         let origin = (uri != model_uri).then(|| uri.clone());
         for (name, col) in &mixin.attributes.columns {
-            if !model.columns.contains_key(name) && within(mixin.full_range, col.full_range) {
+            if !declares_column(model, name) && within(mixin.full_range, col.full_range) {
                 into.columns.entry(name.clone()).or_insert_with(|| {
                     let mut col = col.clone();
                     col.origin = origin.clone();
@@ -999,7 +1113,7 @@ fn inherit<'a>(
             }
         }
         for (name, rel) in &mixin.attributes.relationships {
-            if !model.relationships.contains_key(name) && within(mixin.full_range, rel.full_range) {
+            if !declares_relationship(model, name) && within(mixin.full_range, rel.full_range) {
                 into.relationships.entry(name.clone()).or_insert_with(|| {
                     let mut rel = rel.clone();
                     rel.origin = origin.clone();
@@ -1007,6 +1121,101 @@ fn inherit<'a>(
                 });
             }
         }
+    }
+}
+
+/// The model's class body itself declares column `name` (a same-file base's copy merged in by
+/// the extractor does not count).
+fn declares_column(model: &Model, name: &str) -> bool {
+    model
+        .columns
+        .get(name)
+        .is_some_and(|c| within(model.full_range, c.full_range))
+}
+
+/// [`declares_column`] for a relationship.
+fn declares_relationship(model: &Model, name: &str) -> bool {
+    model
+        .relationships
+        .get(name)
+        .is_some_and(|r| within(model.full_range, r.full_range))
+}
+
+/// Settle the same-file attributes the extractor merged into `model` against the whole MRO that
+/// [`inherit`] walked into `inherited`. Where a base in another file comes first in the MRO
+/// (`class A(X, L, Base)`, X elsewhere, L in this file), the other file's attribute wins: the
+/// extractor's same-file copy leaves the model, returned so the caller can restore it on the next
+/// link, and the base's one stays in `inherited`. Same-file winners stay on the model, where the
+/// extractor put them.
+fn reconcile_mro(model: &mut Model, inherited: &mut Attributes) -> Attributes {
+    let mut removed = Attributes::default();
+    inherited.columns.retain(|name, col| {
+        if col.origin.is_none() {
+            return false;
+        }
+        if let Some(own) = model.columns.remove(name) {
+            removed.columns.insert(name.clone(), own);
+        }
+        true
+    });
+    inherited.relationships.retain(|name, rel| {
+        if rel.origin.is_none() {
+            return false;
+        }
+        if let Some(own) = model.relationships.remove(name) {
+            removed.relationships.insert(name.clone(), own);
+        }
+        true
+    });
+    removed
+}
+
+/// Result of FK resolution. `model` is the TABLE OWNER (the model mapping the table, or the
+/// class named in attribute form); the column may be declared on a different class (a
+/// single-table-inheritance subclass, possibly in another file).
+#[derive(Clone, Debug)]
+pub struct FkTarget {
+    /// File of `model`.
+    pub uri: Uri,
+    pub model: Model,
+    /// None when the column is not found.
+    pub column: Option<FkColumn>,
+}
+
+/// The column of an [`FkTarget`] and where it is declared.
+#[derive(Clone, Debug)]
+pub struct FkColumn {
+    /// File the column is declared in (the declaring class's, or the base's for an inherited one).
+    pub uri: Uri,
+    /// Declaring class name: the model's own unless a single-table-inheritance subclass supplies it.
+    pub owner: String,
+    pub column: Column,
+}
+
+/// A column as the closure of [`WorkspaceState::resolve_fk_with`] sees it: the file it is
+/// declared in (the origin file of one inherited across files), the class it is found on, itself.
+fn col_site<'a>(uri: &'a Uri, owner: &'a str, c: &'a Column) -> (&'a Uri, &'a str, &'a Column) {
+    (c.origin.as_ref().unwrap_or(uri), owner, c)
+}
+
+fn owned_target(uri: &Uri, model: &Model, col: Option<(&Uri, &str, &Column)>) -> FkTarget {
+    FkTarget {
+        uri: uri.clone(),
+        model: model.clone(),
+        column: col.map(|(uri, owner, column)| FkColumn {
+            uri: uri.clone(),
+            owner: owner.to_string(),
+            column: column.clone(),
+        }),
+    }
+}
+
+/// Column of `model` by DB name (`by_db`) or SQLAlchemy key.
+fn find_column<'m>(model: &'m Model, column: &str, by_db: bool) -> Option<&'m Column> {
+    if by_db {
+        model.column_by_db_name(column)
+    } else {
+        model.column_by_key(column)
     }
 }
 
@@ -1598,27 +1807,27 @@ mod tests {
             attribute,
         };
         // table.col, matched by DB name
-        let (_, model, col) = state
+        let (_, model, col) = tri(state
             .resolve_fk_target(&fk("employees", "emp_id", false))
-            .expect("t.c");
+            .expect("t.c"));
         assert_eq!(model.name, "Employee");
         assert_eq!(col.expect("column").name, "id");
         // schema.table.col
-        let (_, model, col) = state
+        let (_, model, col) = tri(state
             .resolve_fk_target(&fk("public.employees", "emp_id", false))
-            .expect("s.t.c");
+            .expect("s.t.c"));
         assert_eq!(model.name, "Employee");
         assert!(col.is_some());
         // Model.attribute
-        let (_, model, col) = state
+        let (_, model, col) = tri(state
             .resolve_fk_target(&fk("Employee", "id", true))
-            .expect("Model.col");
+            .expect("Model.col"));
         assert_eq!(model.name, "Employee");
         assert_eq!(col.expect("column").name, "id");
         // known table, unknown column
-        let (_, _, col) = state
+        let (_, _, col) = tri(state
             .resolve_fk_target(&fk("employees", "nope", false))
-            .expect("table known");
+            .expect("table known"));
         assert!(col.is_none());
         assert!(
             state
@@ -1656,10 +1865,10 @@ mod tests {
              class Legacy(Base):\n    __table__ = Table(\"legacy\", Base.metadata, Column(\"code\", String, key=\"kode\"))\n",
         );
         state.link_inheritance();
-        let (_, model, col) = state.resolve_fk("legacy", "kode", false).expect("legacy");
+        let (_, model, col) = tri(state.resolve_fk("legacy", "kode", false).expect("legacy"));
         assert_eq!(model.name, "Legacy");
         assert_eq!(col.expect("keyed column").name, "code");
-        let (_, _, col) = state.resolve_fk("legacy", "code", false).expect("legacy");
+        let (_, _, col) = tri(state.resolve_fk("legacy", "code", false).expect("legacy"));
         assert!(col.is_none());
     }
 
@@ -1684,7 +1893,7 @@ mod tests {
         m2.columns.insert("id".into(), make_col("id", None));
         state.update_file(&make_uri("file:///p/a.py"), vec![m1]);
         state.update_file(&make_uri("file:///p/b.py"), vec![m2]);
-        let (_, model, _) = state.resolve_fk_target(&fk).expect("resolves");
+        let (_, model, _) = tri(state.resolve_fk_target(&fk).expect("resolves"));
         assert_eq!(model.name, "U2");
     }
 
@@ -1700,10 +1909,10 @@ mod tests {
         state.update_file(&make_uri("file:///p/a.py"), vec![m1]);
         state.update_file(&make_uri("file:///p/b.py"), vec![m2]);
 
-        let (_, model, col) = state.resolve_fk("s2.users", "id", false).expect("s2");
+        let (_, model, col) = tri(state.resolve_fk("s2.users", "id", false).expect("s2"));
         assert_eq!(model.name, "U2");
         assert!(col.is_some());
-        let (_, model, _) = state.resolve_fk("s1.users", "id", false).expect("s1");
+        let (_, model, _) = tri(state.resolve_fk("s1.users", "id", false).expect("s1"));
         assert_eq!(model.name, "U1");
         // No unschema'd `users` model, two candidates: not guessed.
         assert!(state.resolve_fk("users", "id", false).is_none());
@@ -1722,9 +1931,9 @@ mod tests {
                 .model_for_qualified_table(Some("s2"), "users")
                 .is_none()
         );
-        let (_, model, _) = state
+        let (_, model, _) = tri(state
             .resolve_fk("users", "id", false)
-            .expect("sole candidate");
+            .expect("sole candidate"));
         assert_eq!(model.name, "U1");
     }
 
@@ -1737,9 +1946,9 @@ mod tests {
             .insert("code".into(), make_col("code", Some("kode")));
         state.update_file(&make_uri("file:///p/legacy.py"), vec![legacy]);
 
-        let (_, _, col) = state.resolve_fk("legacy", "kode", false).expect("table");
+        let (_, _, col) = tri(state.resolve_fk("legacy", "kode", false).expect("table"));
         assert_eq!(col.expect("keyed column").name, "code");
-        let (_, _, col) = state.resolve_fk("legacy", "code", false).expect("table");
+        let (_, _, col) = tri(state.resolve_fk("legacy", "code", false).expect("table"));
         assert!(col.is_none());
     }
 
@@ -1756,10 +1965,12 @@ mod tests {
         );
         state.link_inheritance();
 
-        let (_, model, col) = state.resolve_fk("users", "level", false).expect("users");
-        assert_eq!(model.name, "Admin");
-        assert_eq!(col.expect("level").name, "level");
-        let (_, model, col) = state.resolve_fk("users", "id", false).expect("users");
+        let target = state.resolve_fk("users", "level", false).expect("users");
+        assert_eq!(target.model.name, "User");
+        let col = target.column.expect("level");
+        assert_eq!(col.owner, "Admin");
+        assert_eq!(col.column.name, "level");
+        let (_, model, col) = tri(state.resolve_fk("users", "id", false).expect("users"));
         assert_eq!(model.name, "User");
         assert!(col.is_some());
     }
@@ -1769,14 +1980,95 @@ mod tests {
         let state = WorkspaceState::new();
         index_src(&state, "file:///p/emp.py", EMP_PY);
         assert!(state.resolve_fk("Employee", "id", false).is_none());
-        let (_, model, col) = state.resolve_fk("Employee", "id", true).expect("attribute");
+        let (_, model, col) = tri(state.resolve_fk("Employee", "id", true).expect("attribute"));
         assert_eq!(model.name, "Employee");
         assert_eq!(col.expect("column").name, "id");
         // `Table.c.id` spelling and a model reached by class name or table name.
-        let (_, model, _) = state
+        let (_, model, _) = tri(state
             .resolve_fk("employees.c", "emp_id", true)
-            .expect("table.c.col");
+            .expect("table.c.col"));
         assert_eq!(model.name, "Employee");
+    }
+
+    const USER_PY: &str = "from sqlalchemy.orm import Mapped, mapped_column\nfrom base import Base\n\
+        class User(Base):\n    __tablename__ = 'users'\n    id: Mapped[int] = mapped_column(primary_key=True)\n";
+
+    #[test]
+    fn req_fk_07_sti_table_half_stays_on_the_owner_while_the_column_names_its_subclass() {
+        let state = WorkspaceState::new();
+        index_src(&state, "file:///p/base.py", BASE_PY);
+        let models = index_src(&state, "file:///p/models.py", USER_PY);
+        let admin = index_src(
+            &state,
+            "file:///p/admin.py",
+            "from sqlalchemy.orm import Mapped, mapped_column\nfrom models import User\n\
+             class Admin(User):\n    level: Mapped[int] = mapped_column()\n",
+        );
+        state.link_inheritance();
+
+        let target = state.resolve_fk("users", "level", false).expect("users");
+        assert_eq!(target.model.name, "User");
+        assert_eq!(target.uri, models);
+        let col = target.column.expect("level");
+        assert_eq!(col.owner, "Admin");
+        assert_eq!(col.uri, admin);
+        assert_eq!(col.column.name, "level");
+        assert_eq!(col.column.name_range.start_line, 3);
+
+        let seen = state
+            .resolve_fk_with("users", "level", false, |uri, model, col| {
+                let (decl, owner, c) = col.expect("level");
+                (
+                    uri.clone(),
+                    model.name.clone(),
+                    decl.clone(),
+                    owner.to_string(),
+                    c.name.clone(),
+                )
+            })
+            .expect("users");
+        let want = (models, "User".into(), admin, "Admin".into(), "level".into());
+        assert_eq!(seen, want);
+    }
+
+    #[test]
+    fn req_fk_08_first_declared_sti_column_wins() {
+        let state = WorkspaceState::new();
+        index_src(&state, "file:///p/base.py", BASE_PY);
+        index_src(
+            &state,
+            "file:///p/models.py",
+            &format!(
+                "{USER_PY}\
+                 class Zed(User):\n    status: Mapped[str] = mapped_column()\n\
+                 class Alpha(User):\n    status: Mapped[str] = mapped_column(use_existing_column=True)\n"
+            ),
+        );
+        state.link_inheritance();
+        let target = state.resolve_fk("users", "status", false).expect("users");
+        assert_eq!(target.column.expect("status").owner, "Zed");
+    }
+
+    #[test]
+    fn req_fk_09_resolve_db_column_matches_the_db_name_not_the_key() {
+        let state = WorkspaceState::new();
+        let mut legacy = make_model("Legacy", "legacy");
+        legacy
+            .columns
+            .insert("code".into(), make_col("code", Some("kode")));
+        state.update_file(&make_uri("file:///p/legacy.py"), vec![legacy]);
+
+        let hit = state.resolve_db_column("legacy", "code").expect("table");
+        assert_eq!(hit.model.name, "Legacy");
+        assert_eq!(hit.column.expect("db name").column.name, "code");
+        let miss = state.resolve_db_column("legacy", "kode").expect("table");
+        assert!(miss.column.is_none());
+        assert!(state.resolve_db_column("ghosts", "code").is_none());
+    }
+
+    /// `(uri, model, column)` of a target, the shape most assertions read.
+    fn tri(t: FkTarget) -> (Uri, Model, Option<Column>) {
+        (t.uri, t.model, t.column.map(|c| c.column))
     }
 
     #[test]
@@ -1827,6 +2119,76 @@ mod tests {
         let x = a.column("x").expect("x");
         assert_eq!(x.origin.as_ref(), Some(&mixins_uri));
         assert_eq!(x.full_range.start_line, line_of(mixins, "# m2"));
+    }
+
+    #[test]
+    fn req_inh_02_mro_spans_same_file_and_cross_file_bases() {
+        let line_of = |src: &str, marker: &str| {
+            src.lines()
+                .position(|l| l.contains(marker))
+                .expect("marker") as u32
+        };
+        let xsrc = "from sqlalchemy.orm import Mapped, mapped_column\n\
+            class X:\n    x: Mapped[int] = mapped_column(nullable=True)  # xfile\n";
+        for (bases, from_x) in [("X, L, Base", true), ("L, X, Base", false)] {
+            let state = WorkspaceState::new();
+            index_src(&state, "file:///p/base.py", BASE_PY);
+            let x_uri = index_src(&state, "file:///p/x.py", xsrc);
+            let models = format!(
+                "from sqlalchemy.orm import Mapped, mapped_column\nfrom base import Base\nfrom x import X\n\
+                 class L:\n    x: Mapped[int] = mapped_column(nullable=False)  # local\n\
+                 class A({bases}):\n    __tablename__ = 'a'\n"
+            );
+            let models_uri = index_src(&state, "file:///p/models.py", &models);
+            // Relinking is idempotent.
+            state.link_inheritance();
+            state.link_inheritance();
+            let files = state.file_models.get(&models_uri).expect("indexed");
+            let a = files.iter().find(|m| m.name == "A").expect("A");
+            let x = a.column("x").expect("x");
+            if from_x {
+                assert_eq!(x.origin.as_ref(), Some(&x_uri), "{bases}");
+                assert_eq!(x.full_range.start_line, line_of(xsrc, "# xfile"));
+                assert!(x.args.nullable);
+            } else {
+                assert_eq!(x.origin, None, "{bases}");
+                assert_eq!(x.full_range.start_line, line_of(&models, "# local"));
+            }
+        }
+    }
+
+    #[test]
+    fn req_inh_03_mro_link_is_reproducible_across_file_removal_and_readd() {
+        let xsrc = "from sqlalchemy.orm import Mapped, mapped_column\n\
+            class X:\n    x: Mapped[int] = mapped_column(nullable=True)  # xfile\n";
+        let asrc = "from sqlalchemy.orm import Mapped, mapped_column\nfrom base import Base\nfrom base_x import X\n\
+            class L:\n    x: Mapped[int] = mapped_column(nullable=False)  # local\n\
+            class A(X, L, Base):\n    __tablename__ = 'a'\n";
+        let state = WorkspaceState::new();
+        index_src(&state, "file:///p/base.py", BASE_PY);
+        let x_uri = index_src(&state, "file:///p/base_x.py", xsrc);
+        let a_uri = index_src(&state, "file:///p/a.py", asrc);
+        let x_of = |state: &WorkspaceState| {
+            let files = state.file_models.get(&a_uri).expect("a.py");
+            let a = files.iter().find(|m| m.name == "A").expect("A");
+            a.column("x").expect("x").clone()
+        };
+        state.link_inheritance();
+        let x = x_of(&state);
+        assert_eq!(x.origin.as_ref(), Some(&x_uri));
+        assert!(x.args.nullable);
+
+        state.remove_file(&x_uri);
+        state.link_inheritance();
+        let x = x_of(&state);
+        assert_eq!(x.origin, None);
+        assert!(!x.args.nullable);
+
+        index_src(&state, "file:///p/base_x.py", xsrc);
+        state.link_inheritance();
+        let x = x_of(&state);
+        assert_eq!(x.origin.as_ref(), Some(&x_uri));
+        assert!(x.args.nullable);
     }
 
     #[test]

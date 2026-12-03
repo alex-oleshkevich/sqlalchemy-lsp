@@ -134,8 +134,10 @@ fn model_command(uri: &Uri, name: &str, state: &WorkspaceState) -> Option<Comman
         .into_iter()
         .filter(|(_, fk)| {
             state
-                .resolve_fk_target(fk)
-                .is_some_and(|(_, tm, _)| tm.name == name)
+                .resolve_fk_with(&fk.table, &fk.column, fk.attribute, |_, owner, _| {
+                    owner.name == name
+                })
+                .unwrap_or(false)
         })
         .map(|(u, fk)| Location {
             uri: u,

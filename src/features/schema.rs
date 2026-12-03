@@ -307,12 +307,17 @@ struct FkTarget {
 /// Resolve `ForeignKey("table.col")` and `ForeignKey(Model.col)` alike; unresolved keys keep their raw halves.
 fn resolve_fk(fk: &ForeignKeyRef, state: &WorkspaceState) -> FkTarget {
     match state.resolve_fk_target(fk) {
-        Some((_, tm, tc)) => FkTarget {
-            table: tm.table_name.clone().unwrap_or_else(|| fk.table.clone()),
-            column: tc
-                .map(|c| c.db_name().to_string())
+        Some(t) => FkTarget {
+            table: t
+                .model
+                .table_name
+                .clone()
+                .unwrap_or_else(|| fk.table.clone()),
+            column: t
+                .column
+                .map(|c| c.column.db_name().to_string())
                 .unwrap_or_else(|| fk.column.clone()),
-            model: Some(tm.name),
+            model: Some(t.model.name),
         },
         None => FkTarget {
             model: None,

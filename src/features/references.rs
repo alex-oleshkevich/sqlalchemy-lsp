@@ -57,13 +57,18 @@ fn collect_fk_refs(
     out: &mut Vec<Location>,
 ) {
     for site in fk_sites(state) {
-        let Some((_, model, col)) = state.resolve_fk_target(&site.fk) else {
+        let Some(target) = state.resolve_fk_target(&site.fk) else {
             continue;
         };
-        let col = col.map(|c| c.name);
-        let model = model.name;
-        let col_ok = col_name.is_none_or(|n| col.as_deref() == Some(n));
-        if model == target_model && col_ok {
+        // A model is referenced through its table half (the table owner); a column through the
+        // class declaring it, which for a single-table-inheritance subclass is not the owner.
+        let hit = match col_name {
+            None => target.model.name == target_model,
+            Some(n) => target
+                .column
+                .is_some_and(|c| c.owner == target_model && c.column.name == n),
+        };
+        if hit {
             let range = match site.fk.halves {
                 Some((table, _)) if col_name.is_none() => table,
                 Some((_, column)) => column,

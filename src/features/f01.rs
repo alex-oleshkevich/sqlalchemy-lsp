@@ -3,13 +3,16 @@
 /// Pure function of the workspace index — takes the models for one file plus
 /// a per-pass [`Pass2Index`] and returns LSP diagnostics.  Runs in Pass 2 so that
 /// cross-file lookups (FK/relationship resolution) see the full index.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 
 use crate::{
     model::types::{Column, ForeignKeyRef, MappedType, Model},
-    state::{WorkspaceState, short_name},
+    state::{FkTarget, WorkspaceState, short_name},
 };
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -121,9 +124,13 @@ fn fk_points_at(fk: &ForeignKeyRef, model: &Model) -> bool {
 /// (declarative root, schema, table)
 type TableKey = (Option<String>, Option<String>, String);
 
+/// (table, column, attribute form) → memoised FK resolution.
+type FkCache = HashMap<(String, String, bool), Option<Arc<FkTarget>>>;
+
 /// Lookups F01 needs, built once per pass from the workspace state so each rule resolves a
 /// target in O(1) instead of re-walking model_index → file_models per relationship/FK.
-pub struct Pass2Index {
+pub struct Pass2Index<'a> {
+    state: &'a WorkspaceState,
     /// Indexed models by class name (the one `model_index` points at).
     models: HashMap<String, Model>,
     /// ORM table name → owning class name (snapshot of `table_index`).
@@ -132,10 +139,13 @@ pub struct Pass2Index {
     core_tables: HashSet<String>,
     /// Table identity → every class claiming it (E102).
     owners: HashMap<TableKey, Vec<String>>,
+    /// Memoised [`WorkspaceState::resolve_fk`] results keyed by (table, column, attribute):
+    /// E301, E302 and W303 ask the same question for every FK.
+    fk_cache: Mutex<FkCache>,
 }
 
-impl Pass2Index {
-    pub fn build(state: &WorkspaceState) -> Self {
+impl<'a> Pass2Index<'a> {
+    pub fn build(state: &'a WorkspaceState) -> Self {
         let mut models = HashMap::new();
         let mut owners: HashMap<TableKey, Vec<String>> = HashMap::new();
         for entry in state.file_models.iter() {
@@ -175,19 +185,17 @@ impl Pass2Index {
             })
             .collect();
         Self {
+            state,
             models,
             tables,
             core_tables,
             owners,
+            fk_cache: Mutex::new(HashMap::new()),
         }
     }
 
     fn model(&self, name: &str) -> Option<&Model> {
         self.models.get(name)
-    }
-
-    fn model_for_table(&self, table: &str) -> Option<&Model> {
-        self.tables.get(table).and_then(|n| self.models.get(n))
     }
 
     /// ORM or Core table (schema prefix tolerated).
@@ -199,18 +207,28 @@ impl Pass2Index {
             || self.core_tables.contains(short)
     }
 
-    /// Target model and column of a FK, matched by database column name (a class-name target
-    /// also matches by attribute name). `None` when the target model is unknown.
-    fn resolve_fk(&self, fk: &ForeignKeyRef) -> Option<(&Model, Option<&Column>)> {
-        let table = short_name(&fk.table);
-        let (model, by_class) = match self.model_for_table(table) {
-            Some(m) => (m, false),
-            None => (self.model(table)?, true),
-        };
-        let column = model
-            .column_by_db_name(&fk.column)
-            .or_else(|| by_class.then(|| model.column(&fk.column)).flatten());
-        Some((model, column))
+    /// Target of a FK through the workspace's single resolver. `None` when the table owner is
+    /// unknown (or, in string form, several tables share the bare name).
+    fn resolve_fk(&self, fk: &ForeignKeyRef) -> Option<Arc<FkTarget>> {
+        let key = (fk.table.clone(), fk.column.clone(), fk.attribute);
+        let mut cache = self.fk_cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = cache.get(&key) {
+            return hit.clone();
+        }
+        let hit = self
+            .state
+            .resolve_fk(&fk.table, &fk.column, fk.attribute)
+            .map(Arc::new);
+        cache.insert(key, hit.clone());
+        hit
+    }
+
+    /// True when the FK's table resolves, or names an existing ORM/Core table the resolver
+    /// declined (ambiguous bare name, Core table). A class name in string form is not a table.
+    fn fk_table_known(&self, fk: &ForeignKeyRef) -> bool {
+        self.resolve_fk(fk).is_some()
+            || self.table_exists(&fk.table)
+            || (fk.attribute && self.model(short_name(&fk.table)).is_some())
     }
 }
 
@@ -364,10 +382,10 @@ fn w201_nullable_not_optional(model: &Model, out: &mut Vec<Diagnostic>) {
 
 fn e301_unknown_fk_table(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for col in model.columns.values() {
-        let Some(ref fk) = col.foreign_key else {
+        let Some(fk) = &col.foreign_key else {
             continue;
         };
-        if !index.table_exists(&fk.table) && index.model(short_name(&fk.table)).is_none() {
+        if !index.fk_table_known(fk) {
             out.push(d(
                 "SQLA-E301",
                 DiagnosticSeverity::ERROR,
@@ -380,10 +398,13 @@ fn e301_unknown_fk_table(model: &Model, index: &Pass2Index, out: &mut Vec<Diagno
 
 fn e302_fk_column_not_found(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for col in model.columns.values() {
-        let Some(ref fk) = col.foreign_key else {
+        let Some(fk) = &col.foreign_key else {
             continue;
         };
-        if let Some((_, None)) = index.resolve_fk(fk) {
+        if index
+            .resolve_fk(fk)
+            .is_some_and(|target| target.column.is_none())
+        {
             out.push(d(
                 "SQLA-E302",
                 DiagnosticSeverity::ERROR,
@@ -400,13 +421,16 @@ fn e302_fk_column_not_found(model: &Model, index: &Pass2Index, out: &mut Vec<Dia
 
 fn w303_fk_type_mismatch(model: &Model, index: &Pass2Index, out: &mut Vec<Diagnostic>) {
     for col in model.columns.values() {
-        let Some(ref fk) = col.foreign_key else {
+        let Some(fk) = &col.foreign_key else {
             continue;
         };
-        let Some((_, Some(target_col))) = index.resolve_fk(fk) else {
+        let Some(target) = index.resolve_fk(fk) else {
             continue;
         };
-        let (own, target) = (effective_type(col), effective_type(target_col));
+        let Some(target_col) = &target.column else {
+            continue;
+        };
+        let (own, target) = (effective_type(col), effective_type(&target_col.column));
         let (Some(a), Some(b)) = (family_of_type(own), family_of_type(target)) else {
             continue; // unknown on either side: silence (P4)
         };
@@ -1658,6 +1682,89 @@ mod tests {
         assert_eq!(messages(&diags, "SQLA-E301").len(), 1, "{diags:?}");
     }
 
+    // ── FK resolution is the workspace resolver (review finding 3) ────────────
+
+    fn schema_user(name: &str, schema: &str, id_type: MappedType) -> Model {
+        let mut m = bare_model(name, Some("users"));
+        m.schema = Some(schema.to_string());
+        let mut id = int_col("id");
+        id.mapped_type = id_type;
+        m.columns.insert("id".to_string(), id);
+        m
+    }
+
+    fn fk_diags(state: &WorkspaceState, table: &str, column: &str) -> Vec<Diagnostic> {
+        let mut p = bare_model("P", Some("p"));
+        p.columns
+            .insert("a_id".to_string(), fk_col("a_id", table, column, false));
+        check_file(&[p], state)
+    }
+
+    #[test]
+    fn req_diag_06_schema_qualified_fk_picks_exact_schema_in_either_index_order() {
+        for u1_first in [true, false] {
+            let state = WorkspaceState::new();
+            let u1 = schema_user("U1", "s1", MappedType::Str);
+            let u2 = schema_user("U2", "s2", MappedType::Int);
+            let (f1, f2) = (uri("file:///u1.py"), uri("file:///u2.py"));
+            if u1_first {
+                populate_state(&state, &f1, vec![u1]);
+                populate_state(&state, &f2, vec![u2]);
+            } else {
+                populate_state(&state, &f2, vec![u2]);
+                populate_state(&state, &f1, vec![u1]);
+            }
+            let diags = fk_diags(&state, "s2.users", "id");
+            for c in ["SQLA-E301", "SQLA-E302", "SQLA-W303"] {
+                assert!(
+                    !diags.iter().any(|d| code(d) == c),
+                    "u1_first={u1_first} {c}: {diags:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn req_diag_07_sti_subclass_column_satisfies_fk() {
+        let state = WorkspaceState::new();
+        let mut user = bare_model("User", Some("users"));
+        user.columns.insert("id".to_string(), int_col("id"));
+        populate_state(&state, &uri("file:///user.py"), vec![user]);
+        let mut admin = bare_model("Admin", None);
+        admin.bases = vec!["User".to_string()];
+        admin.columns.insert("level".to_string(), int_col("level"));
+        populate_state(&state, &uri("file:///admin.py"), vec![admin]);
+
+        let diags = fk_diags(&state, "users", "level");
+        assert!(!diags.iter().any(|d| code(d) == "SQLA-E302"), "{diags:?}");
+        let diags = fk_diags(&state, "users", "missing");
+        assert_eq!(messages(&diags, "SQLA-E302").len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn req_diag_07_fk_matches_column_key() {
+        let state = WorkspaceState::new();
+        let mut legacy = bare_model("Legacy", Some("legacy"));
+        let mut code_col = int_col("code");
+        code_col.key = Some("code".to_string());
+        code_col.table_key = Some("kode".to_string());
+        legacy.columns.insert("code".to_string(), code_col);
+        populate_state(&state, &uri("file:///legacy.py"), vec![legacy]);
+
+        let diags = fk_diags(&state, "legacy", "kode");
+        assert!(!diags.iter().any(|d| code(d) == "SQLA-E302"), "{diags:?}");
+    }
+
+    #[test]
+    fn req_diag_06_string_fk_naming_a_class_is_unknown_table() {
+        let state = WorkspaceState::new();
+        let mut user = bare_model("User", Some("users"));
+        user.columns.insert("id".to_string(), int_col("id"));
+        populate_state(&state, &uri("file:///user.py"), vec![user]);
+
+        let diags = fk_diags(&state, "User", "id");
+        assert_eq!(messages(&diags, "SQLA-E301").len(), 1, "{diags:?}");
+    }
     // ── W303 type families ────────────────────────────────────────────────────
 
     fn sql(name: &str) -> MappedType {

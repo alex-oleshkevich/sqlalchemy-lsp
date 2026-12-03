@@ -435,10 +435,10 @@ Every load-bearing requirement maps to a test — this table is the proof.
 
 | Requirement | Covered by |
 |---|---|
-| REQ-HOV-01 | `req_hov_01_no_model_returns_none`, `req_hov_01_fk_string_more_specific_than_col_name`, `req_hov_01_02_two_models_same_file_dispatch_returns_correct_card`, `req_hov_01_03_attribute_fk_hover_shows_column_card`, `req_hov_08_range_is_byte_columns_and_converts_to_utf16` |
+| REQ-HOV-01 | `req_hov_01_no_model_returns_none`, `req_hov_01_fk_string_more_specific_than_col_name`, `req_hov_01_02_two_models_same_file_dispatch_returns_correct_card`, `req_hov_01_03_attribute_fk_hover_shows_column_card`, `req_hov_01_04_word_at_does_not_panic_mid_multibyte_char`, `req_hov_01_05_word_at_after_multibyte_separator`, `req_hov_01_range_is_byte_columns_and_converts_to_utf16`, `req_hov_01_06_multibyte_revision_and_op_sites_hover_with_byte_ranges` |
 | REQ-HOV-02 | `req_hov_02_column_card_basic_facts`, `req_hov_02_aliased_column_shows_db_name`, `req_hov_02_sa_prefixed_column_shows_sql_type_and_index_by_db_name`, `req_hov_02_03_attribute_expr_in_order_by_shows_column_card`, `req_hov_02_04_column_card_rows_comment_server_default_uselist` |
-| REQ-HOV-03 | `req_hov_03_used_by_empty_state_for_any_column`, `req_hov_03_used_by_caps_at_six_with_more_line`, `req_hov_03_01_used_by_includes_self_reference_without_duplicates` |
-| REQ-HOV-04 | `req_hov_04_fk_string_card_resolved`, `req_hov_04_fk_string_unresolved`, `req_hov_04_03_fk_target_resolved_attribute_not_flagged`, `req_hov_04_04_fk_string_hover_per_half` |
+| REQ-HOV-03 | `req_hov_03_used_by_empty_state_for_any_column`, `req_hov_03_used_by_caps_at_six_with_more_line`, `req_hov_03_01_used_by_includes_self_reference_without_duplicates`, `req_hov_03_02_used_by_is_schema_exact` |
+| REQ-HOV-04 | `req_hov_04_fk_string_card_resolved`, `req_hov_04_fk_string_unresolved`, `req_hov_04_03_fk_target_resolved_attribute_not_flagged`, `req_hov_04_04_fk_string_hover_per_half`, `req_hov_04_05_fk_string_sti_subclass_column_table_half_shows_owner_card` |
 | REQ-HOV-05 | `req_hov_05_relationship_card` |
 | REQ-HOV-06 | `req_hov_06_cascade_card_known_tokens`, `req_hov_06_cascade_card_unknown_token` |
 | REQ-HOV-07 | `req_hov_07_back_populates_card`, `req_hov_07_back_populates_missing_counterpart`, `req_hov_07_03_back_populates_counterpart_inherited_with_secondary` |

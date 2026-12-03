@@ -14,7 +14,7 @@ use crate::{
     },
     parsing::{extractor::build_symbol_table, python::ts_range},
     query,
-    state::WorkspaceState,
+    state::{FkTarget, WorkspaceState},
 };
 
 /// Relationship kwargs SQLAlchemy takes either as an expression or as a string it evaluates
@@ -199,12 +199,6 @@ impl Bindings {
     }
 }
 
-/// `file` is a package's `__init__.py`.
-fn is_init(file: &Uri) -> bool {
-    file.to_file_path()
-        .is_some_and(|p| p.file_name().is_some_and(|f| f == "__init__.py"))
-}
-
 /// `module` (dotted) ends the module path `file` (segments).
 fn ends_with_module(file: &[String], module: &str) -> bool {
     let segs: Vec<&str> = module.split('.').collect();
@@ -213,34 +207,6 @@ fn ends_with_module(file: &[String], module: &str) -> bool {
             .iter()
             .zip(&segs)
             .all(|(a, b)| a == b)
-}
-
-/// The module `from <module> import ...` written in `importer` is the file `target`. `module`
-/// keeps its leading dots. Absolute modules match a path suffix (source roots are unknown).
-fn module_is(importer: &Uri, module: &str, target: &Uri) -> bool {
-    let name = module.trim_start_matches('.');
-    let level = module.len() - name.len();
-    let segs: Vec<&str> = name.split('.').filter(|s| !s.is_empty()).collect();
-    let target = query::file_module_segments(target);
-    if level == 0 {
-        return !segs.is_empty()
-            && target.len() >= segs.len()
-            && target[target.len() - segs.len()..]
-                .iter()
-                .zip(&segs)
-                .all(|(a, b)| a == b);
-    }
-    // One dot is the importer's own package, each further dot its parent.
-    let mut want = query::file_module_segments(importer);
-    if !is_init(importer) {
-        want.pop();
-    }
-    if level - 1 > want.len() {
-        return false;
-    }
-    want.truncate(want.len() - (level - 1));
-    want.extend(segs.iter().map(|s| (*s).to_string()));
-    want == target
 }
 
 /// Refactors toggling a reference between its string and expression forms, for every site
@@ -330,40 +296,12 @@ impl Toggles<'_> {
             Some(Origin::Import {
                 module,
                 name: imported,
-            }) => *imported == model.name && self.import_reaches(module, &model.name, model_uri),
+            }) => {
+                *imported == model.name
+                    && query::import_reaches(self.state, self.uri, module, &model.name, model_uri)
+            }
             _ => false,
         }
-    }
-
-    /// `from <module> import <name>` in this file gets the class `name` declared in
-    /// `model_uri`: the module is that file, or a package whose `__init__.py` imports it.
-    fn import_reaches(&self, module: &str, name: &str, model_uri: &Uri) -> bool {
-        if module_is(self.uri, module, model_uri) {
-            return true;
-        }
-        let inits: Vec<Uri> = self
-            .state
-            .file_sources
-            .iter()
-            .map(|e| e.key().clone())
-            .filter(|k| is_init(k) && module_is(self.uri, module, k))
-            .collect();
-        inits.iter().any(|init| {
-            let Some(tree) = self.state.tree_for(init) else {
-                return false;
-            };
-            let Some(src) = self.state.file_sources.get(init) else {
-                return false;
-            };
-            let b = Bindings::new(&tree, src.as_str(), &[]);
-            match b.latest(name, (usize::MAX, usize::MAX)) {
-                Some(Origin::Import {
-                    module,
-                    name: imported,
-                }) => imported == name && module_is(init, module, model_uri),
-                _ => false,
-            }
-        })
     }
 
     /// Every indexed model called `name`, in any file.
@@ -423,7 +361,7 @@ impl Toggles<'_> {
             if !rest.is_empty() {
                 full = format!("{full}.{rest}");
             }
-            found.retain(|(file, _)| module_is(self.uri, &full, file));
+            found.retain(|(file, _)| query::module_is(self.uri, &full, file));
         } else {
             found.retain(|(file, m)| {
                 self.bound_model(file, m, at)
@@ -650,16 +588,27 @@ impl Toggles<'_> {
                 if self.state.model_for_qualified_table(schema, bare).is_none() {
                     return;
                 }
-                let Some((model_uri, model, Some(col))) =
-                    self.state.resolve_fk(table, column, false)
+                let Some(FkTarget {
+                    column: Some(target),
+                    ..
+                }) = self.state.resolve_fk(table, column, false)
                 else {
                     return;
                 };
-                if !self.bound_model(&model_uri, &model, at) {
+                // The class the expression names declares the column (an STI subclass, when
+                // the table's own model lacks it).
+                let Some((decl_uri, decl)) = self
+                    .models_named(&target.owner)
+                    .into_iter()
+                    .find(|(file, _)| *file == target.uri)
+                else {
+                    return;
+                };
+                if !self.bound_model(&decl_uri, &decl, at) {
                     return;
                 }
-                let attr = self.attribute_of(&model_uri, &model, &col);
-                let expr = format!("{}.{attr}", model.name);
+                let attr = self.attribute_of(&decl_uri, &decl, &target.column);
+                let expr = format!("{}.{attr}", decl.name);
                 self.push(node, title(&expr), &expr);
             }
             "attribute" => {
@@ -792,7 +741,10 @@ impl Toggles<'_> {
         else {
             return None;
         };
-        if imported != name || module.starts_with('.') || !module_is(self.uri, module, model_uri) {
+        if imported != name
+            || module.starts_with('.')
+            || !query::module_is(self.uri, module, model_uri)
+        {
             return None;
         }
         let path = format!("{module}.{name}");

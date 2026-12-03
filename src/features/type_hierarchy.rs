@@ -5,7 +5,7 @@ use tower_lsp_server::ls_types::{Position, SymbolKind, TypeHierarchyItem, Uri};
 
 use crate::{
     parsing::{extractor::build_symbol_table, python::ts_range},
-    query::{file_module_segments, lsp_range, pos_in},
+    query::{import_reaches, lsp_range, pos_in},
     state::{WorkspaceState, pick, short_name},
 };
 
@@ -101,8 +101,9 @@ fn base_name(base: &str) -> Option<&str> {
     Some(short_name(head)).filter(|n| !n.is_empty())
 }
 
-/// The class `name` (a base name used in file `from`) was imported as: the candidate whose
-/// module path ends with the module the file imports `name` from.
+/// The class `name` (a base name used in file `from`) was imported as: the candidate the file's
+/// `from <module> import name` reaches, directly or through a package `__init__` re-export.
+/// Relative imports resolve against the importing file's package.
 fn imported<'a>(
     candidates: &[&(Uri, &'a Class)],
     name: &str,
@@ -113,23 +114,12 @@ fn imported<'a>(
     let source = state.file_sources.get(from)?;
     let table = build_symbol_table(tree.root_node(), source.as_bytes());
     let binding = table.bindings.get(name).filter(|b| b.name == name)?;
-    let module: Vec<&str> = binding
-        .module
-        .trim_start_matches('.')
-        .split('.')
-        .filter(|s| !s.is_empty())
-        .collect();
-    if module.is_empty() {
+    if binding.module.is_empty() {
         return None;
     }
-    let mut hits = candidates.iter().filter(|(uri, _)| {
-        let segs = file_module_segments(uri);
-        segs.len() >= module.len()
-            && segs[segs.len() - module.len()..]
-                .iter()
-                .zip(&module)
-                .all(|(a, b)| a == b)
-    });
+    let mut hits = candidates
+        .iter()
+        .filter(|(uri, _)| import_reaches(state, from, &binding.module, name, uri));
     let first = hits.next()?;
     hits.next().is_none().then_some(first.1)
 }
@@ -625,6 +615,43 @@ class N(ZMixin, Base, AMixin, Unknown):
         let item = one(prepare(&admin, at(src, "Admin(", 1), &state));
         assert!(supertypes(&item, &state).is_none());
         assert!(prepare(&admin, at(src, "(Model)", 3), &state).is_none());
+    }
+
+    const AUDIT: &str = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass Audit:\n    id: Mapped[int] = mapped_column(primary_key=True)\n";
+
+    #[test]
+    fn req_thi_03_07_relative_import_follows_package_reexport() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/accounts/models.py", AUDIT);
+        let base = index_py(&state, "file:///app/billing/models/base.py", AUDIT);
+        index_py(
+            &state,
+            "file:///app/billing/models/__init__.py",
+            "from .base import Audit\n",
+        );
+        let src = "from .models import Audit\n\n\nclass Post(Audit):\n    pass\n";
+        let post = index_py(&state, "file:///app/billing/post.py", src);
+        state.link_inheritance();
+        let item = one(prepare(&post, at(src, "Post(", 1), &state));
+        let supers = supertypes(&item, &state).unwrap();
+        assert_eq!(names(&supers), ["Audit"]);
+        assert_eq!(supers[0].uri, base);
+        let header = one(prepare(&post, at(src, "(Audit)", 3), &state));
+        assert_eq!(header.uri, base);
+    }
+
+    #[test]
+    fn req_thi_03_08_parent_relative_import_resolves() {
+        let state = WorkspaceState::new();
+        index_py(&state, "file:///app/accounts/models.py", AUDIT);
+        let mixins = index_py(&state, "file:///app/mixins.py", AUDIT);
+        let src = "from ..mixins import Audit\n\n\nclass Post(Audit):\n    pass\n";
+        let post = index_py(&state, "file:///app/billing/post.py", src);
+        state.link_inheritance();
+        let item = one(prepare(&post, at(src, "Post(", 1), &state));
+        let supers = supertypes(&item, &state).unwrap();
+        assert_eq!(names(&supers), ["Audit"]);
+        assert_eq!(supers[0].uri, mixins);
     }
 
     #[test]

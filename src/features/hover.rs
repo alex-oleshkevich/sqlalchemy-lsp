@@ -10,7 +10,7 @@ use crate::query::{content_of, op_column_mentions, revision_site, with_model, wi
 use crate::{
     alembic::DownRevision,
     model::types::{Column, ForeignKeyRef, Model, Relationship},
-    state::WorkspaceState,
+    state::{FkColumn, FkTarget, WorkspaceState},
 };
 
 // ── Range helpers ─────────────────────────────────────────────────────────────
@@ -299,31 +299,37 @@ fn column_card(
     }
 
     // Cross-file FK target (table string or `Model.col` attribute form)
-    if let Some(ref fk) = col.foreign_key {
+    if let Some(fk) = &col.foreign_key {
         let resolved = state.resolve_fk_target(fk);
         let target_line = match &resolved {
-            Some((_, tm, tc)) => {
+            Some(t) => {
+                let tm = &t.model;
                 let tbl = tm.table_name.as_deref().unwrap_or(&tm.name);
-                let (db, attr) = match tc {
-                    Some(c) => (c.db_name().to_string(), c.name.clone()),
-                    None => (fk.column.clone(), fk.column.clone()),
+                let (db, owner, attr) = match &t.column {
+                    Some(c) => (c.column.db_name(), c.owner.as_str(), c.column.name.as_str()),
+                    None => (fk.column.as_str(), tm.name.as_str(), fk.column.as_str()),
                 };
-                let missing = if tc.is_none() {
+                let missing = if t.column.is_none() {
                     " *(column not found)*"
                 } else {
                     ""
                 };
-                format!("→ `{}.{}` ({}.{}){}", tbl, db, tm.name, attr, missing)
+                format!("→ `{}.{}` ({}.{}){}", tbl, db, owner, attr, missing)
             }
             None => format!("→ `{}.{}` *(target not in workspace)*", fk.table, fk.column),
         };
         md.push_str(&format!("| foreign | {} |\n", target_line));
 
         // Relationships that ride on this FK
-        if let (Owner::Model, Some((_, tm, _))) = (owner, &resolved) {
+        if let (Owner::Model, Some(t)) = (owner, &resolved) {
             let backing: Vec<String> = ordered_relationships(model)
                 .into_iter()
-                .filter(|rel| rel.target_model == tm.name)
+                .filter(|rel| {
+                    rel.target_model == t.model.name
+                        || t.column
+                            .as_ref()
+                            .is_some_and(|c| rel.target_model == c.owner)
+                })
                 .map(|rel| {
                     let counterpart = rel.back_populates.as_deref().unwrap_or("?");
                     format!(
@@ -348,11 +354,18 @@ fn column_card(
     // relationships that target this model. Sorted and de-duplicated.
     {
         let db_name = col.db_name();
-        let mut fk_lines: Vec<String> = Vec::new();
-        let mut rel_lines: Vec<String> = Vec::new();
+        // Phase 1 (under the map guard): FKs whose column half could name this column, with the
+        // relationship lines of their model. The resolver re-locks the map, so phase 2 runs
+        // after the guard is gone.
+        struct Candidate {
+            fk: ForeignKeyRef,
+            label: String,
+            rel_lines: Vec<String>,
+        }
+        let mut candidates: Vec<Candidate> = Vec::new();
         for entry in state.file_models.iter() {
             for other_model in entry.value().iter() {
-                let mut points_here = false;
+                let mut rel_lines: Option<Vec<String>> = None;
                 for other_col in other_model.all_columns() {
                     if other_model.name == model.name && other_col.name == col_name {
                         continue;
@@ -360,12 +373,28 @@ fn column_card(
                     let Some(fk) = &other_col.foreign_key else {
                         continue;
                     };
-                    let fk_table = fk.table.rsplit('.').next().unwrap_or(&fk.table);
-                    if (fk_table == table || fk_table == model.name)
-                        && (fk.column == col_name || fk.column == db_name)
+                    if fk.column != col_name
+                        && fk.column != db_name
+                        && col.table_key.as_deref() != Some(fk.column.as_str())
                     {
-                        points_here = true;
-                        fk_lines.push(format!(
+                        continue;
+                    }
+                    let rels = rel_lines.get_or_insert_with(|| {
+                        ordered_relationships(other_model)
+                            .into_iter()
+                            .filter(|rel| rel.target_model == model.name)
+                            .map(|rel| {
+                                let bp = rel.back_populates.as_deref().unwrap_or("?");
+                                format!(
+                                    "rel `{}.{}` ↔ `{}.{}`",
+                                    other_model.name, rel.name, model.name, bp
+                                )
+                            })
+                            .collect()
+                    });
+                    candidates.push(Candidate {
+                        fk: fk.clone(),
+                        label: format!(
                             "FK  `{}.{}` → `{}.{}`",
                             other_model
                                 .table_name
@@ -374,20 +403,29 @@ fn column_card(
                             other_col.db_name(),
                             table,
                             db_name
-                        ));
-                    }
+                        ),
+                        rel_lines: rels.clone(),
+                    });
                 }
-                if points_here {
-                    for rel in ordered_relationships(other_model) {
-                        if rel.target_model == model.name {
-                            let bp = rel.back_populates.as_deref().unwrap_or("?");
-                            rel_lines.push(format!(
-                                "rel `{}.{}` ↔ `{}.{}`",
-                                other_model.name, rel.name, model.name, bp
-                            ));
-                        }
-                    }
-                }
+            }
+        }
+        let mut fk_lines: Vec<String> = Vec::new();
+        let mut rel_lines: Vec<String> = Vec::new();
+        for cand in candidates {
+            // Schema-exact: only the FKs the shared resolver sends to this very column.
+            let here = state
+                .resolve_fk_with(
+                    &cand.fk.table,
+                    &cand.fk.column,
+                    cand.fk.attribute,
+                    |_, _, decl| {
+                        decl.is_some_and(|(_, owner, c)| owner == model.name && c.name == col_name)
+                    },
+                )
+                .unwrap_or(false);
+            if here {
+                fk_lines.push(cand.label);
+                rel_lines.extend(cand.rel_lines);
             }
         }
         fk_lines.sort();
@@ -417,20 +455,21 @@ fn fk_string_card(fk: &ForeignKeyRef, state: &WorkspaceState) -> String {
     let (table, column) = (&fk.table, &fk.column);
     let mut md = format!("**ForeignKey(`\"{}.{}\"`)**\n\n---\n", table, column);
     match state.resolve_fk_target(fk) {
-        Some((target_uri, tm, tc)) => {
+        Some(target) => {
+            let tm = &target.model;
             let tbl = tm.table_name.as_deref().unwrap_or(&tm.name);
-            let (db, attr) = match &tc {
-                Some(c) => (c.db_name().to_string(), c.name.clone()),
-                None => (column.clone(), column.clone()),
+            let (db, owner, attr) = match &target.column {
+                Some(c) => (c.column.db_name(), c.owner.as_str(), c.column.name.as_str()),
+                None => (column.as_str(), tm.name.as_str(), column.as_str()),
             };
-            md.push_str(&format!("→ `{}.{}` ({}.{})\n", tbl, db, tm.name, attr));
-            if tc.is_none() {
+            md.push_str(&format!("→ `{}.{}` ({}.{})\n", tbl, db, owner, attr));
+            if target.column.is_none() {
                 md.push_str(&format!(
                     "\n*Column `{}` not found on `{}`.*\n",
                     column, tm.name
                 ));
             }
-            md.push_str(&format!("\nDefined in `{}`", target_uri.as_str()));
+            md.push_str(&format!("\nDefined in `{}`", target.uri.as_str()));
         }
         None => {
             md.push_str(&format!(
@@ -442,14 +481,36 @@ fn fk_string_card(fk: &ForeignKeyRef, state: &WorkspaceState) -> String {
     md
 }
 
-/// FK string hover: the target model's card on the table half, the target column's card on the
-/// column half; the FK card when the half does not resolve or the literal cannot be split.
+/// Card of the column an FK resolved to, on the class that declares it (an STI subclass may
+/// declare a column of its base's table). Empty when the declaring class is not indexed.
+fn fk_column_card(target: &FkTarget, col: &FkColumn, state: &WorkspaceState) -> String {
+    if col.owner == target.model.name {
+        return column_card(
+            &target.uri,
+            &target.model,
+            Owner::Model,
+            &col.column.name,
+            state,
+        );
+    }
+    let declaring = state
+        .file_models
+        .get(&col.uri)
+        .and_then(|models| models.iter().find(|m| m.name == col.owner).cloned());
+    match declaring {
+        Some(m) => column_card(&col.uri, &m, Owner::Model, &col.column.name, state),
+        None => String::new(),
+    }
+}
+
+/// FK string hover: the table owner's card on the table half, the declaring class's column card
+/// on the column half; the FK card when the half does not resolve or the literal cannot be split.
 fn fk_hover(fk: &ForeignKeyRef, pos: Position, state: &WorkspaceState) -> Hover {
     if let Some((table, column)) = fk.halves {
         let target = state.resolve_fk_target(fk);
         if pos_in(pos, table) {
             let md = match &target {
-                Some((_, model, _)) => model_card(model, state),
+                Some(t) => model_card(&t.model, state),
                 None => fk_string_card(fk, state),
             };
             return hover_response(md, table);
@@ -457,10 +518,7 @@ fn fk_hover(fk: &ForeignKeyRef, pos: Position, state: &WorkspaceState) -> Hover 
         if pos_in(pos, column) {
             let md = target
                 .as_ref()
-                .and_then(|(u, m, c)| {
-                    c.as_ref()
-                        .map(|c| column_card(u, m, Owner::Model, &c.name, state))
-                })
+                .and_then(|t| t.column.as_ref().map(|c| fk_column_card(t, c, state)))
                 .filter(|md| !md.is_empty())
                 .unwrap_or_else(|| fk_string_card(fk, state));
             return hover_response(md, column);
@@ -2025,14 +2083,14 @@ mod tests {
     }
 
     #[test]
-    fn req_hov_08_01_word_at_does_not_panic_mid_multibyte_char() {
+    fn req_hov_01_04_word_at_does_not_panic_mid_multibyte_char() {
         // "х" (Cyrillic) occupies bytes 2..4; character=3 lands inside it.
         let src = "x х y";
         let _ = word_at(src, pos(0, 3));
     }
 
     #[test]
-    fn req_hov_08_02_word_at_after_multibyte_separator() {
+    fn req_hov_01_05_word_at_after_multibyte_separator() {
         // `€` is three bytes (4..7); the word after it starts at byte 7, not inside `€`.
         let (word, _) = word_at("x = €abc", pos(0, 8)).expect("word after separator");
         assert_eq!(word, "abc");
@@ -2622,7 +2680,7 @@ class Post(Base):
     }
 
     #[test]
-    fn req_hov_08_range_is_byte_columns_and_converts_to_utf16() {
+    fn req_hov_01_range_is_byte_columns_and_converts_to_utf16() {
         let src = "import sqlalchemy as sa\nfrom sqlalchemy.orm import DeclarativeBase\n\nclass Base(DeclarativeBase):\n    pass\n\nclass User(Base):\n    __tablename__ = \"users\"\n    naïve = sa.Column(sa.Integer)\n";
         let state = WorkspaceState::new();
         let u = index_py(&state, "file:///m.py", src);
@@ -2639,7 +2697,7 @@ class Post(Base):
     }
 
     #[test]
-    fn req_hov_08_03_multibyte_revision_and_op_sites_hover_with_byte_ranges() {
+    fn req_hov_01_06_multibyte_revision_and_op_sites_hover_with_byte_ranges() {
         let state = WorkspaceState::new();
         let post_src = "from sqlalchemy.orm import Mapped, mapped_column\n\n\nclass Post(Base):\n    __tablename__ = \"posts\"\n    ñame: Mapped[str] = mapped_column()\n";
         index_py(&state, "file:///post.py", post_src);
@@ -2691,6 +2749,105 @@ class Post(Base):
         let missing = provide_hover(&u, at(FK_SRC, "\"users.nope\"", 8), &state).unwrap();
         assert_eq!(hovered(FK_SRC, &missing), "nope");
         assert!(md_of(&missing).contains("not found"), "{}", md_of(&missing));
+    }
+
+    // REQ-HOV-04: `users.level` lives on the STI subclass `Admin(User)`: the table half shows
+    // the table owner's (User) card, the column half the declaring class's column.
+    #[test]
+    fn req_hov_04_05_fk_string_sti_subclass_column_table_half_shows_owner_card() {
+        const SRC: &str = r#"from sqlalchemy import ForeignKey
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+
+
+class Admin(User):
+    level: Mapped[int] = mapped_column()
+
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    lvl: Mapped[int] = mapped_column(ForeignKey("users.level"))
+"#;
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SRC);
+        state.link_inheritance();
+        let table = provide_hover(&u, at(SRC, "\"users.level\"", 2), &state).unwrap();
+        assert_eq!(hovered(SRC, &table), "users");
+        assert!(md_of(&table).contains("class User"), "{}", md_of(&table));
+        let column = provide_hover(&u, at(SRC, "\"users.level\"", 8), &state).unwrap();
+        assert_eq!(hovered(SRC, &column), "level");
+        assert!(
+            md_of(&column).contains("**Admin.level**"),
+            "{}",
+            md_of(&column)
+        );
+    }
+
+    // REQ-HOV-03: "used by" matches FKs schema-exactly: `p.a_id → s2.users.id` is not listed
+    // on `U1.id` (schema s1) but is on `U2.id`.
+    #[test]
+    fn req_hov_03_02_used_by_is_schema_exact() {
+        const SRC: &str = r#"from sqlalchemy import ForeignKey
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class U1(Base):
+    __tablename__ = "users"
+    __table_args__ = {"schema": "s1"}
+    id: Mapped[int] = mapped_column(primary_key=True)  # u1
+
+
+class U2(Base):
+    __tablename__ = "users"
+    __table_args__ = {"schema": "s2"}
+    id: Mapped[int] = mapped_column(primary_key=True)  # u2
+
+
+class P(Base):
+    __tablename__ = "p"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    a_id: Mapped[int] = mapped_column(ForeignKey("s2.users.id"))
+"#;
+        let state = WorkspaceState::new();
+        let u = index_py(&state, "file:///m.py", SRC);
+        state.link_inheritance();
+        let u1 = provide_hover(
+            &u,
+            at(
+                SRC,
+                "id: Mapped[int] = mapped_column(primary_key=True)  # u1",
+                0,
+            ),
+            &state,
+        )
+        .unwrap();
+        assert!(md_of(&u1).starts_with("**U1.id**"), "{}", md_of(&u1));
+        assert!(!md_of(&u1).contains("p.a_id"), "{}", md_of(&u1));
+        let u2 = provide_hover(
+            &u,
+            at(
+                SRC,
+                "id: Mapped[int] = mapped_column(primary_key=True)  # u2",
+                0,
+            ),
+            &state,
+        )
+        .unwrap();
+        assert!(md_of(&u2).starts_with("**U2.id**"), "{}", md_of(&u2));
+        assert!(md_of(&u2).contains("p.a_id"), "{}", md_of(&u2));
     }
 
     const INH_BASE: &str = r#"from datetime import datetime

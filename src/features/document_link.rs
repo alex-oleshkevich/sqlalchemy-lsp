@@ -34,24 +34,26 @@ fn fk_links(source: &str, fk: &ForeignKeyRef, state: &WorkspaceState, out: &mut 
     let Some(range) = content_range(source, fk.range) else {
         return;
     };
-    let Some((model_uri, model, target_col)) = state.resolve_fk_target(fk) else {
+    let Some(target) = state.resolve_fk_target(fk) else {
         return;
     };
+    let (model_uri, model) = (&target.uri, &target.model);
     let model_link = |r| {
         link(
             r,
-            &model_uri,
+            model_uri,
             model.name_range.start_line,
             format!("Open `{}`", model.name),
         )
     };
+    // The column opens in the file of the class declaring it (an STI subclass, a base).
     let column_link = |r| {
-        target_col.as_ref().and_then(|c| {
+        target.column.as_ref().and_then(|c| {
             link(
                 r,
-                c.origin.as_ref().unwrap_or(&model_uri),
-                c.name_range.start_line,
-                format!("Open `{}.{}`", model.name, c.name),
+                &c.uri,
+                c.column.name_range.start_line,
+                format!("Open `{}.{}`", c.owner, c.column.name),
             )
         })
     };

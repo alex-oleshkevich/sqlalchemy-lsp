@@ -51,17 +51,23 @@ fn member_location(model_name: &str, attr: &str, state: &WorkspaceState) -> Opti
 
 /// Resolve a foreign key to its target column, falling back to the target model's class.
 fn resolve_fk(fk: &ForeignKeyRef, state: &WorkspaceState) -> Option<Location> {
-    let (uri, model, col) = state.resolve_fk_target(fk)?;
-    match col {
-        Some(c) => Some(column_loc(&uri, &c)),
-        None => model_location(&model.name, state),
+    let target = state.resolve_fk_target(fk)?;
+    match target.column {
+        Some(c) => Some(column_loc(&c.uri, &c.column)),
+        None => Some(Location {
+            uri: target.uri,
+            range: lsp_range(target.model.name_range),
+        }),
     }
 }
 
 /// Resolve a foreign key's table half to the model owning it, else to a Core `Table(...)`.
 fn resolve_fk_table(fk: &ForeignKeyRef, state: &WorkspaceState) -> Option<Location> {
     match state.resolve_fk_target(fk) {
-        Some((_, model, _)) => model_location(&model.name, state),
+        Some(target) => Some(Location {
+            uri: target.uri,
+            range: lsp_range(target.model.name_range),
+        }),
         None => core_table_location(fk.table.rsplit('.').next()?, state),
     }
 }

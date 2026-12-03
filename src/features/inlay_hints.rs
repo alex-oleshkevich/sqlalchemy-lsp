@@ -194,13 +194,17 @@ fn push_fk_hint(
     state: &WorkspaceState,
     hints: &mut Vec<InlayHint>,
 ) {
-    let Some((_, model, Some(col))) = state.resolve_fk_target(fk) else {
+    let Some(target) = state.resolve_fk_target(fk) else {
         return;
     };
+    let Some(col) = target.column else {
+        return;
+    };
+    // Spelled on the class declaring the column (an STI subclass, not the table owner).
     hints.push(hint(
         at,
-        format!("→ {}.{}", model.name, col.name),
-        format!("Foreign key to {}.{}", model.name, col.name),
+        format!("→ {}.{}", col.owner, col.column.name),
+        format!("Foreign key to {}.{}", col.owner, col.column.name),
     ));
 }
 

@@ -222,15 +222,30 @@ async def _workspace_pull(client: LanguageClient, previous: dict[str, str]):
 async def test_workspace_diagnostic_reports_unchanged_for_known_result_ids(
     client: LanguageClient, tmp_path: pathlib.Path
 ):
-    models = {
+    expected = {
         workspace_uri(tmp_path, "models", name)
         for name in ("user.py", "post.py", "comment.py", "tag.py")
+    } | {
+        workspace_uri(tmp_path, "migrations", "versions", name)
+        for name in ("a1b2c3d4_initial.py", "b2c3d4e5_add_posts.py")
     }
 
     async def fetch():
         return _ws_reports(await _workspace_pull(client, {}))
 
-    first = await wait_until_async(fetch, lambda r: models <= set(r), timeout=15.0)
+    # The background scan indexes files incrementally. Take `first` only once
+    # every expected file is present AND the URI set is unchanged across two
+    # consecutive pulls, so the scan has stopped growing.
+    previous: set[str] | None = None
+
+    def scan_settled(reports: dict[str, object]) -> bool:
+        nonlocal previous
+        current = set(reports)
+        stable = current == previous
+        previous = current
+        return expected <= current and stable
+
+    first = await wait_until_async(fetch, scan_settled, timeout=15.0)
     assert all(isinstance(r, types.WorkspaceFullDocumentDiagnosticReport) for r in first.values())
     ids = {u: r.result_id for u, r in first.items()}
     assert all(ids.values())
