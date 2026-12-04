@@ -446,11 +446,12 @@ async def test_completion_after_applying_fk_item(
     users_id = next((item for item in items if item.label == "users.id"), None)
     assert users_id is not None, f"'users.id' not found in {[i.label for i in items]}"
 
-    # Simulate applying the completion: replace the prefix with the label
-    # The completion should insert "users.id" — verify the label is correct
-    assert users_id.label == "users.id"
-
-    # label == "users.id" is the meaningful assertion — insert_text would complete the string
+    # Apply it as the client does: the textEdit replaces the typed `us` with `users.id`.
+    edit = users_id.text_edit
+    assert edit is not None, "FK items must carry a textEdit (REQ-CMP-25)"
+    line = prefix_text.split("\n")[-1]
+    applied = line[: edit.range.start.character] + edit.new_text + line[edit.range.end.character :]
+    assert applied.endswith('ForeignKey("users.id'), applied
 
 
 # ── Rename ────────────────────────────────────────────────────────────────────

@@ -315,7 +315,7 @@ pub fn provide_code_actions(
 
     // REQ-CA-21: the document-wide fixAll action, only on request and only with a Safe fix.
     let fix_all_kind = CodeActionKind::new(FIX_ALL_KIND);
-    if only.is_some() && kind_requested(only, &fix_all_kind) && has_safe_diagnostic(uri, state) {
+    if only.is_some() && kind_requested(only, &fix_all_kind) && has_safe_fix(uri, state) {
         let data = ActionData::new(FIX_ALL_ID, uri, "");
         actions.push(CodeActionOrCommand::CodeAction(meta_action(
             FIX_ALL_TITLE,
@@ -611,12 +611,10 @@ fn diag_touches(diag: &Diagnostic, r: MRange) -> bool {
     ds <= (r.end_line, r.end_col) && de >= (r.start_line, r.start_col)
 }
 
-/// True when the document's live diagnostics include a code with a Safe fix.
-fn has_safe_diagnostic(uri: &Uri, state: &WorkspaceState) -> bool {
-    state.diagnostics.get(uri).is_some_and(|ds| {
-        ds.iter()
-            .any(|d| diag_code(d).is_some_and(|c| fix_kind_for_code(c) == FixKind::Safe))
-    })
+/// True when a fix-all would change the document: a code with a Safe fix is not enough, since
+/// its fix may not apply to this finding (no candidate to suggest, say).
+fn has_safe_fix(uri: &Uri, state: &WorkspaceState) -> bool {
+    !build_fix_all(uri, state).1.is_empty()
 }
 
 fn range_overlaps_lsp(lsp: &Range, model_r: MRange) -> bool {
@@ -3282,10 +3280,11 @@ mod tests {
     #[test]
     fn fix_all_is_requested_hierarchically_and_never_unprompted() {
         let before = format!(
-            "{HDR}class A(Base):\n    __tablename__ = \"a\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n"
+            "{HDR}class A(Base):\n    __tablename__ = \"a\"\n    id: Mapped[int] = mapped_column(primary_key=True)\n    x: Mapped[int] = mapped_column(nullable=True)\n"
         );
         let (state, u) = index_src(&before);
         let name = model_of(&state, &u, "A").name_range;
+        let col = col_range(&state, &u, "A", "x");
         let fix_all_count = |only: Option<Vec<CodeActionKind>>| {
             provide_code_actions(&fix_all_params(&u, only), &state)
                 .into_iter()
@@ -3304,10 +3303,18 @@ mod tests {
             fix_all_count(Some(vec![CodeActionKind::new("source.fixAll")])),
             0
         );
-
+        // A Safe code whose fix has nothing to change here: no action, never an empty edit.
         state
             .diagnostics
             .insert(u.clone(), vec![dummy_diag("SQLA-W201", lsp_range(name))]);
+        assert_eq!(
+            fix_all_count(Some(vec![CodeActionKind::new("source.fixAll")])),
+            0
+        );
+
+        state
+            .diagnostics
+            .insert(u.clone(), vec![dummy_diag("SQLA-W201", lsp_range(col))]);
         assert_eq!(fix_all_count(None), 0);
         assert_eq!(fix_all_count(Some(vec![CodeActionKind::QUICKFIX])), 0);
         assert_eq!(

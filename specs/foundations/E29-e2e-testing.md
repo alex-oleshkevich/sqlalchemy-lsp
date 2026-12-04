@@ -65,6 +65,10 @@ The conventions that keep the E2E suite stable and readable.
 - **Drive the real surfaces.** Scenarios call the real `textDocument/*` and `workspace/executeCommand` methods, not internal helpers. If a feature can only be exercised through a private function, it isn't really tested end to end.
 - **Flake policy:** a flaky scenario is quarantined and fixed, never retried-until-green.
 
+**REQ-E2E-04 — Results a client applies or draws are verified by applying them as a client would.**
+
+A completion, code action, rename, fix-all, semantic token, selection range or inlay hint is only correct if the editor ends up with the right text or the right highlight. Asserting a label, a title or an edit count is not enough: the client may replace a different span, reject a range, or draw a token in the wrong place. Scenarios for these features apply the result with LSP client semantics (a completion without a `textEdit` replaces the client's own `[A-Za-z0-9_]` word; edits are applied bottom-up and must not overlap) and assert the resulting line or file, in both encodings, on lines that hold a non-ASCII character before the affected span. `tests/e2e/test_completion_apply.py` and `tests/e2e/test_client_invariants.py` hold the shared simulators.
+
 **REQ-E2E-03 — Protocol conformance is a shared journey set.**
 
 Every feature inherits the same protocol-conduct journeys, written once here so no feature re-tests them. They are:
@@ -96,6 +100,7 @@ Features reference these rather than re-testing them. A feature's §12 lists onl
 
 ## 9. Changelog
 
+- **2026-12-04** — v0.4: REQ-E2E-04: client-applied results (completions, edits, tokens, ranges) are asserted after applying them as a client would, after a completion that inserted `tags.tags.created_at` passed every test that only checked labels.
 - **2026-12-01** — v0.3: `qa.yml` runs e2e against the debug build (decision recorded in §3-4 above) and uploads `e2e-report.xml` + `e2e.log` as an artifact when the job fails.
 - **2026-12-01** — v0.2: added the workspace-pull conformance journey (REQ-ARCH-17: full → unchanged → changed → deleted → partial).
 - **2026-06-18** — Approved.

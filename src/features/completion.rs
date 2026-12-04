@@ -3,7 +3,8 @@
 /// Fires only inside recognized SA/Alembic call sites (the companion gate, REQ-CMP-15).
 /// Uses tree-sitter to classify the cursor's context and then returns the matching item set.
 use tower_lsp_server::ls_types::{
-    CompletionItem, CompletionItemKind, InsertTextFormat, Position, Uri,
+    CompletionItem, CompletionItemKind, CompletionTextEdit, InsertTextFormat, Position, Range,
+    TextEdit, Uri,
 };
 
 use crate::{
@@ -254,9 +255,10 @@ const OP_CATALOGUE: &[OpInfo] = &[
     },
 ];
 
-fn op_items() -> Vec<CompletionItem> {
+fn op_items(word: &str) -> Vec<CompletionItem> {
     OP_CATALOGUE
         .iter()
+        .filter(|op| op.name.starts_with(word))
         .map(|op| CompletionItem {
             label: op.name.to_string(),
             kind: Some(CompletionItemKind::FUNCTION),
@@ -549,16 +551,24 @@ fn in_line_comment(prefix: &str) -> bool {
     false
 }
 
-/// True when the text before the cursor ends in `op.` at a word boundary (`loop.` and `x.op.`
-/// do not qualify).
-fn ends_with_op_dot(prefix: &str) -> bool {
-    let Some(before) = prefix.trim_end().strip_suffix("op.") else {
-        return false;
+/// The partial operation name typed after `op.` (REQ-CMP-03), or `None` when the cursor does
+/// not follow `op.`.
+fn op_dot_word(prefix: &str) -> Option<&str> {
+    let word_start = prefix
+        .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_')
+        .len();
+    let (head, word) = prefix.split_at(word_start);
+    let head = if word.is_empty() {
+        head.trim_end()
+    } else {
+        head
     };
-    !before
+    let before = head.strip_suffix("op.")?;
+    let bare = !before
         .chars()
         .next_back()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.');
+    bare.then_some(word)
 }
 
 /// Determine the kwarg position relative to the cursor inside a call's argument list.
@@ -951,11 +961,19 @@ fn plain_string_at(site: &Site) -> bool {
 }
 
 /// REQ-SEK-02: every table name — ORM tables and Core `Table(...)` declarations — matching `prefix`.
+/// Tables are named as SQLAlchemy keys them in `MetaData.tables`: `schema.name` when the table
+/// has a schema, so the string resolves at runtime.
 fn complete_secondary_tables(prefix: &str, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
+    let key = |schema: Option<&str>, name: &str| match schema {
+        Some(s) => format!("{s}.{name}"),
+        None => name.to_string(),
+    };
     let mut tables: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for e in state.table_index.iter() {
-        if e.key().starts_with(prefix) {
-            tables.insert(e.key().clone(), format!("Model {}", e.value()));
+        let schema = with_model(state, e.value(), |_, m| m.schema.clone()).flatten();
+        let name = key(schema.as_deref(), e.key());
+        if name.starts_with(prefix) {
+            tables.insert(name, format!("Model {}", e.value()));
         }
     }
     for facts in state.file_facts.iter() {
@@ -967,9 +985,10 @@ fn complete_secondary_tables(prefix: &str, state: &WorkspaceState) -> Option<Vec
             _ => String::new(),
         };
         for t in &facts.value().core_tables {
-            if t.name.starts_with(prefix) {
+            let name = key(t.schema.as_deref(), &t.name);
+            if name.starts_with(prefix) {
                 tables
-                    .entry(t.name.clone())
+                    .entry(name)
                     .or_insert_with(|| format!("Core table {} ({file})", t.name));
             }
         }
@@ -1954,7 +1973,64 @@ fn kwarg_key_for_string_value(prefix: &str) -> Option<String> {
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 /// Return completions for `pos` in `source`, or `None` outside recognized contexts (REQ-CMP-15).
+/// Every item carries a `textEdit` over the text it completes (REQ-CMP-25).
 pub fn provide_completions(
+    uri: &Uri,
+    source: &str,
+    pos: Position,
+    state: &WorkspaceState,
+    roots: &[Uri],
+) -> Option<Vec<CompletionItem>> {
+    let mut items = complete_unanchored(uri, source, pos, state, roots)?;
+    let prefix = line_prefix(source, pos.line, pos.character);
+    let typed_string = is_in_open_string(&prefix).then(|| string_prefix_at_cursor(source, pos));
+    let word = current_word(source, pos.line, pos.character);
+    let cursor = Position {
+        line: pos.line,
+        character: prefix.len() as u32,
+    };
+    anchor_items(&mut items, cursor, typed_string.as_deref(), &word);
+    Some(items)
+}
+
+/// REQ-CMP-25: replace exactly what the user typed. Without a `textEdit` a client replaces only
+/// its own word (`[A-Za-z0-9_]`) before the cursor, so a value with a `.`, `-` or `, ` in it
+/// (`tags.created_at`, `delete-orphan`) would land after the part already typed.
+///
+/// In a string the item completes the longest tail of the string text that its filter key
+/// starts with (the whole `tags.cr`, the `na` of `Tag.na`); elsewhere it completes the word.
+fn anchor_items(
+    items: &mut [CompletionItem],
+    pos: Position,
+    typed_string: Option<&str>,
+    word: &str,
+) {
+    for item in items {
+        let key = item.filter_text.as_deref().unwrap_or(&item.label);
+        let typed = match typed_string {
+            Some(text) => text
+                .char_indices()
+                .map(|(i, _)| &text[i..])
+                .find(|tail| key.starts_with(tail))
+                .unwrap_or(""),
+            None => word,
+        };
+        let start = Position {
+            line: pos.line,
+            character: pos.character.saturating_sub(typed.len() as u32),
+        };
+        let new_text = item
+            .insert_text
+            .take()
+            .unwrap_or_else(|| item.label.clone());
+        item.text_edit = Some(CompletionTextEdit::Edit(TextEdit {
+            range: Range { start, end: pos },
+            new_text,
+        }));
+    }
+}
+
+fn complete_unanchored(
     uri: &Uri,
     source: &str,
     pos: Position,
@@ -1967,8 +2043,9 @@ pub fn provide_completions(
     let in_open_str = is_in_open_string(&prefix);
 
     // REQ-CMP-03: `op.` → Alembic operation names.
-    if ends_with_op_dot(&prefix) && state.migration_files.contains_key(uri) {
-        return Some(op_items());
+    if let Some(word) = op_dot_word(&prefix).filter(|_| state.migration_files.contains_key(uri)) {
+        let items = op_items(word);
+        return (!items.is_empty()).then_some(items);
     }
 
     let source_bytes = source.as_bytes();
@@ -2284,6 +2361,77 @@ mod tests {
         )
     }
 
+    /// The text an item's `textEdit` writes.
+    fn new_text(item: &CompletionItem) -> Option<&str> {
+        match item.text_edit.as_ref()? {
+            CompletionTextEdit::Edit(e) => Some(&e.new_text),
+            CompletionTextEdit::InsertAndReplace(e) => Some(&e.new_text),
+        }
+    }
+
+    /// The cursor line after accepting `label` the way a client applies a `textEdit`.
+    fn accept(marked: &str, label: &str, u: &Uri, state: &WorkspaceState) -> String {
+        let (src, pos) = cursor(marked);
+        let items = complete_at(marked, u, state).unwrap_or_default();
+        let item = items
+            .iter()
+            .find(|i| i.label == label)
+            .unwrap_or_else(|| panic!("{label} not offered: {items:?}"));
+        let Some(CompletionTextEdit::Edit(e)) = &item.text_edit else {
+            panic!("{label} has no textEdit");
+        };
+        assert_eq!(e.range.end, pos, "the edit ends at the cursor");
+        let line = src.lines().nth(pos.line as usize).unwrap_or_default();
+        let (s, end) = (
+            e.range.start.character as usize,
+            e.range.end.character as usize,
+        );
+        format!("{}{}{}", &line[..s], e.new_text, &line[end..])
+    }
+
+    #[test]
+    fn req_cmp_25_accepting_an_item_replaces_exactly_the_typed_text() {
+        let state = string_kwarg_state();
+        let u = uri("file:///models/post.py");
+        // A dotted FK value replaces the whole typed `table.col` prefix (byte columns, so the
+        // non-ASCII identifier before it must not shift the edit).
+        assert_eq!(
+            accept(
+                "ü_id = mapped_column(ForeignKey(\"users.i¦\"))",
+                "users.id",
+                &u,
+                &state
+            ),
+            "ü_id = mapped_column(ForeignKey(\"users.id\"))"
+        );
+        let rel = "    author = relationship(\"User\", ";
+        // A hyphenated cascade token after a comma.
+        assert_eq!(
+            accept(
+                &format!("{REL_HEAD}cascade=\"all, delete-or¦\")"),
+                "delete-orphan",
+                &u,
+                &state
+            ),
+            format!("{rel}cascade=\"all, delete-orphan\")")
+        );
+        // A column after `Model.` inside an expression string.
+        assert_eq!(
+            accept(
+                &format!("{REL_HEAD}order_by=\"Tag.la¦\")"),
+                "label",
+                &u,
+                &state
+            ),
+            format!("{rel}order_by=\"Tag.label\")")
+        );
+        // Outside a string the quoted value replaces the typed word.
+        assert_eq!(
+            accept(&format!("{REL_HEAD}secondary=¦"), "tags", &u, &state),
+            format!("{rel}secondary=\"tags\"")
+        );
+    }
+
     fn complete_at(marked: &str, u: &Uri, state: &WorkspaceState) -> Option<Vec<CompletionItem>> {
         complete_at_in(marked, u, state, &[])
     }
@@ -2408,7 +2556,7 @@ mod tests {
             .find(|i| i.label == "back_populates=")
             .expect("back_populates= offered");
         assert_eq!(bp.filter_text.as_deref(), Some("back_populates"));
-        assert_eq!(bp.insert_text.as_deref(), Some("back_populates=\"$1\""));
+        assert_eq!(new_text(bp), Some("back_populates=\"$1\""));
     }
 
     #[test]
@@ -2439,6 +2587,11 @@ mod tests {
         let (state, u) = migration_with_users();
         let items = complete_at("def upgrade():\n    op.¦", &u, &state).unwrap();
         let add = items.iter().find(|i| i.label == "add_column").unwrap();
+        // A partial name after `op.` keeps completing, filtered (clients re-request per key).
+        let partial = labels(&complete_at("def upgrade():\n    op.add_¦", &u, &state));
+        assert_eq!(partial, vec!["add_column"]);
+        assert!(complete_at("def upgrade():\n    op.zzz¦", &u, &state).is_none());
+        assert!(complete_at("def upgrade():\n    foo.op.add¦", &u, &state).is_none());
         assert!(
             add.detail
                 .as_deref()
@@ -2735,7 +2888,7 @@ mod tests {
             .into_iter()
             .find(|i| i.label == "selectin")
             .unwrap();
-        assert_eq!(sel.insert_text.as_deref(), Some("\"selectin\""));
+        assert_eq!(new_text(&sel), Some("\"selectin\""));
 
         let items = complete_at("author = relationship(\"User\", cascade=¦)", &u, &state);
         assert!(labels(&items).contains(&"delete-orphan".to_string()));
@@ -2814,7 +2967,7 @@ mod tests {
         let src =
             "class Post(Base):\n    author: Mapped[\"User\"] = relationship(back_populates=¦)";
         let items = complete_at(src, &u, &state).unwrap();
-        assert_eq!(items[0].insert_text.as_deref(), Some("\"audit\""));
+        assert_eq!(new_text(&items[0]), Some("\"audit\""));
     }
 
     // ── 95p.4: snippets ───────────────────────────────────────────────────────
@@ -2941,9 +3094,53 @@ mod tests {
         let u = uri("file:///models/post.py");
         let items = complete_at(&format!("{REL_HEAD}secondary=¦"), &u, &state).unwrap();
         let tags = items.iter().find(|i| i.label == "tags").unwrap();
-        assert_eq!(tags.insert_text.as_deref(), Some("\"tags\""));
+        assert_eq!(new_text(tags), Some("\"tags\""));
         // A typed identifier is a Core table variable: the Python LSP's.
         assert!(complete_at(&format!("{REL_HEAD}secondary=po¦"), &u, &state).is_none());
+    }
+
+    #[test]
+    fn req_cmp_17_schema_tables_complete_as_schema_dot_name() {
+        use crate::model::types::{CoreTable, FileFacts};
+        let state = string_kwarg_state();
+        state.file_facts.insert(
+            uri("file:///models/audit.py"),
+            FileFacts {
+                core_tables: vec![CoreTable {
+                    name: "link".to_string(),
+                    schema: Some("s".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let u = uri("file:///models/post.py");
+        assert_eq!(
+            labels(&complete_at(
+                &format!("{REL_HEAD}secondary=\"s.li¦"),
+                &u,
+                &state
+            )),
+            vec!["s.link"]
+        );
+        assert_eq!(
+            accept(
+                &format!("{REL_HEAD}secondary=\"s.li¦\")"),
+                "s.link",
+                &u,
+                &state
+            ),
+            "    author = relationship(\"User\", secondary=\"s.link\")"
+        );
+        // The bare name is not how SQLAlchemy keys a schema table.
+        assert!(
+            !labels(&complete_at(
+                &format!("{REL_HEAD}secondary=\"li¦"),
+                &u,
+                &state
+            ))
+            .contains(&"link".to_string())
+        );
     }
 
     #[test]

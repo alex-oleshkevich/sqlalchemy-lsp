@@ -21,7 +21,7 @@ use tower_lsp_server::{
     ls_types::{
         CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
         CodeActionProviderCapability, CodeLens, CodeLensOptions, CodeLensParams, CompletionOptions,
-        CompletionParams, CompletionResponse, Diagnostic, DiagnosticOptions,
+        CompletionParams, CompletionResponse, CompletionTextEdit, Diagnostic, DiagnosticOptions,
         DiagnosticServerCapabilities, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
         DidChangeWatchedFilesRegistrationOptions, DidChangeWorkspaceFoldersParams,
         DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
@@ -650,6 +650,71 @@ fn if_closed<R>(state: &WorkspaceState, uri: &Uri, f: impl FnOnce() -> R) -> Opt
     }
 }
 
+/// The Pass 1 runs asked for one file and the newest edit the stored facts cover.
+struct FileTickets {
+    requested: AtomicU64,
+    covered: tokio::sync::watch::Sender<u64>,
+}
+
+/// Lets a request wait until the facts it reads cover every edit the client sent before it.
+///
+/// Edits land in `file_sources` synchronously, but Pass 1 extracts them in a spawned task and
+/// Pass 2 relinks after a debounce. A request answered in between would read facts from the
+/// old text and convert their byte columns against the new text: shifted ranges, `null`
+/// answers and stale findings.
+struct Freshness {
+    files: DashMap<Uri, Arc<FileTickets>>,
+    /// Highest Pass 2 generation that finished without being superseded.
+    linked: tokio::sync::watch::Sender<u64>,
+}
+
+/// How long a request waits for a pass before answering from what is there.
+const FRESHNESS_WAIT: Duration = Duration::from_secs(3);
+
+impl Freshness {
+    fn new() -> Self {
+        Self {
+            files: DashMap::new(),
+            linked: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    /// Ask for one more Pass 1 of `uri`; call after its new text is stored.
+    fn ticket(&self, uri: &Uri) -> Arc<FileTickets> {
+        let t = Arc::clone(&*self.files.entry(uri.clone()).or_insert_with(|| {
+            Arc::new(FileTickets {
+                requested: AtomicU64::new(0),
+                covered: tokio::sync::watch::Sender::new(0),
+            })
+        }));
+        t.requested.fetch_add(1, Ordering::SeqCst);
+        t
+    }
+
+    /// Wait until Pass 1 covers every edit of `uri` stored before this call.
+    async fn facts(&self, uri: &Uri) {
+        let Some(t) = self.files.get(uri).map(|t| Arc::clone(&*t)) else {
+            return;
+        };
+        let target = t.requested.load(Ordering::SeqCst);
+        let mut rx = t.covered.subscribe();
+        let _ = tokio::time::timeout(FRESHNESS_WAIT, rx.wait_for(|c| *c >= target)).await;
+    }
+
+    /// Wait until a relink at least as new as `generation` has finished.
+    async fn linked(&self, generation: u64) {
+        let mut rx = self.linked.subscribe();
+        let _ = tokio::time::timeout(FRESHNESS_WAIT, rx.wait_for(|g| *g >= generation)).await;
+    }
+
+    /// Drop the tickets of a closed file once no run is pending and nobody waits on them.
+    fn forget_settled(&self, uri: &Uri) {
+        self.files.remove_if(uri, |_, t| {
+            Arc::strong_count(t) == 1 && *t.covered.borrow() >= t.requested.load(Ordering::SeqCst)
+        });
+    }
+}
+
 /// Everything a spawned Pass 1 / Pass 2 task needs, cheap to clone.
 #[derive(Clone)]
 struct Env {
@@ -679,6 +744,7 @@ struct Env {
     /// debounce window.
     pending_rerun: Arc<Mutex<HashSet<Uri>>>,
     rerun_scheduled: Arc<AtomicBool>,
+    fresh: Arc<Freshness>,
 }
 
 impl Env {
@@ -741,16 +807,29 @@ impl Env {
     fn spawn_pass1(&self, uri: Uri) {
         let env = self.clone();
         let lock = self.uri_lock(&uri);
+        let tickets = self.fresh.ticket(&uri);
         tokio::spawn(async move {
             let guard = lock.lock().await;
+            // Every ticket issued so far had its text stored first; this run reads that text.
+            let covered = tickets.requested.load(Ordering::SeqCst);
             let deps = env.pass1_stored(&uri).await;
             drop(guard);
             drop(lock);
+            env.rerun(deps);
+            // Relink first, so a woken diagnostics pull waits for this edit's generation.
+            env.schedule_relink();
+            tickets.covered.send_if_modified(|c| {
+                let newer = covered > *c;
+                if newer {
+                    *c = covered;
+                }
+                newer
+            });
+            drop(tickets);
             if !env.state.open_uris.contains_key(&uri) {
                 evict_uri_lock(&env.uri_locks, &uri);
+                env.fresh.forget_settled(&uri);
             }
-            env.rerun(deps);
-            env.schedule_relink();
             env.refresh_semantic_tokens().await;
         });
     }
@@ -817,7 +896,8 @@ impl Env {
         }
     }
 
-    /// One serialized Pass 2 run for the generation `expected`.
+    /// One serialized Pass 2 run for the generation `expected`; marks it linked unless a newer
+    /// change superseded it.
     async fn pass2(&self, expected: u64) {
         let roots = lock(&self.roots).clone();
         run_pass2(
@@ -835,6 +915,15 @@ impl Env {
             },
         )
         .await;
+        if self.generation.load(Ordering::SeqCst) == expected {
+            self.fresh.linked.send_if_modified(|g| {
+                let newer = expected > *g;
+                if newer {
+                    *g = expected;
+                }
+                newer
+            });
+        }
     }
 }
 
@@ -879,6 +968,8 @@ pub struct Backend {
     supports_show_document: Arc<AtomicBool>,
     /// Opt-in features from `initializationOptions`.
     init_options: Mutex<InitOptions>,
+    /// What document requests wait on so they answer for the text the client has.
+    fresh: Arc<Freshness>,
 }
 
 impl Backend {
@@ -904,6 +995,7 @@ impl Backend {
             rerun_scheduled: Arc::new(AtomicBool::new(false)),
             supports_show_document: Arc::new(AtomicBool::new(false)),
             init_options: Mutex::new(InitOptions::default()),
+            fresh: Arc::new(Freshness::new()),
         }
     }
 
@@ -940,6 +1032,7 @@ impl Backend {
             stale: Arc::clone(&self.stale),
             pending_rerun: Arc::clone(&self.pending_rerun),
             rerun_scheduled: Arc::clone(&self.rerun_scheduled),
+            fresh: Arc::clone(&self.fresh),
         }
     }
 
@@ -1477,6 +1570,13 @@ impl LanguageServer for Backend {
         params: DocumentDiagnosticParams,
     ) -> Result<DocumentDiagnosticReportResult> {
         let uri = params.text_document.uri;
+        self.fresh.facts(&uri).await;
+        // Findings come from the relink, which runs after the edit's Pass 1.
+        if self.stale.contains_key(&uri) {
+            self.fresh
+                .linked(self.generation.load(Ordering::SeqCst))
+                .await;
+        }
         let result_id = diagnostics_result_id_of(&self.state, &uri);
         if params.previous_result_id.as_deref() == Some(result_id.as_str()) {
             return Ok(DocumentDiagnosticReportResult::Report(
@@ -1553,6 +1653,7 @@ impl LanguageServer for Backend {
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
         let uri = params.text_document_position.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1566,10 +1667,19 @@ impl LanguageServer for Backend {
             .map(|s| s.clone())
             .unwrap_or_default();
         let roots = self.roots();
-        let items = guarded("completion", || {
+        let mut items = guarded("completion", || {
             completion::provide_completions(&uri, &source, pos, &self.state, &roots)
         })
         .flatten();
+        if let Some(items) = items.as_mut() {
+            conv.out_ranges_with(&uri, |out| {
+                for item in items.iter_mut() {
+                    if let Some(CompletionTextEdit::Edit(e)) = item.text_edit.as_mut() {
+                        out(&mut e.range);
+                    }
+                }
+            });
+        }
         tracing::debug!(
             uri = uri.as_str(),
             line = pos.line,
@@ -1587,6 +1697,7 @@ impl LanguageServer for Backend {
         params: SignatureHelpParams,
     ) -> Result<Option<tower_lsp_server::ls_types::SignatureHelp>> {
         let uri = params.text_document_position_params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let pos = Conv {
             state: &self.state,
@@ -1609,6 +1720,7 @@ impl LanguageServer for Backend {
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
         let uri = params.text_document_position_params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1637,6 +1749,7 @@ impl LanguageServer for Backend {
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
         let uri = params.text_document_position_params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1674,6 +1787,7 @@ impl LanguageServer for Backend {
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
         let uri = params.text_document_position.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1705,6 +1819,7 @@ impl LanguageServer for Backend {
         mut params: CodeActionParams,
     ) -> Result<Option<Vec<CodeActionOrCommand>>> {
         let uri = params.text_document.uri.clone();
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1738,6 +1853,14 @@ impl LanguageServer for Backend {
         // Actions listed with their edit (no `data`) are already in the client's encoding.
         if action.data.is_none() {
             return Ok(action);
+        }
+        if let Some(uri) = action
+            .data
+            .clone()
+            .and_then(|d| serde_json::from_value::<code_action::ActionData>(d).ok())
+            .and_then(|d| d.uri.parse::<Uri>().ok())
+        {
+            self.fresh.facts(&uri).await;
         }
         let fallback = action.clone();
         let resolve_state = Arc::clone(&self.state);
@@ -1775,6 +1898,7 @@ impl LanguageServer for Backend {
 
     async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
         let uri = params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1795,6 +1919,7 @@ impl LanguageServer for Backend {
 
     async fn code_lens(&self, params: CodeLensParams) -> Result<Option<Vec<CodeLens>>> {
         let uri = params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1833,6 +1958,7 @@ impl LanguageServer for Backend {
 
     async fn document_link(&self, params: DocumentLinkParams) -> Result<Option<Vec<DocumentLink>>> {
         let uri = params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1855,6 +1981,7 @@ impl LanguageServer for Backend {
         params: DocumentHighlightParams,
     ) -> Result<Option<Vec<DocumentHighlight>>> {
         let uri = params.text_document_position_params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1878,6 +2005,7 @@ impl LanguageServer for Backend {
         params: SelectionRangeParams,
     ) -> Result<Option<Vec<SelectionRange>>> {
         let uri = params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1908,6 +2036,7 @@ impl LanguageServer for Backend {
             return Ok(None);
         }
         let uri = params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -1945,6 +2074,7 @@ impl LanguageServer for Backend {
             return Ok(None);
         }
         let uri = params.text_document_position_params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -2090,6 +2220,7 @@ impl LanguageServer for Backend {
         params: TextDocumentPositionParams,
     ) -> Result<Option<PrepareRenameResponse>> {
         let uri = params.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,
@@ -2112,6 +2243,7 @@ impl LanguageServer for Backend {
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
         let uri = params.text_document_position.text_document.uri;
+        self.fresh.facts(&uri).await;
         let enc = self.encoding();
         let conv = Conv {
             state: &self.state,

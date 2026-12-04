@@ -188,6 +188,7 @@ When the user corrects your approach, append a one-line rule here before ending 
 - In GitHub Actions `publish-aur`, clone the AUR remote first; fall back to `git init` only if clone fails — pushing to an existing remote from a fresh `git init` is always rejected.
 - `uv publish` uses `--check-url <simple-url>` to skip existing files, not `--skip-existing`; but `--check-url` fails on hash mismatch when wheels are rebuilt. Absorb "already exists" in the shell instead.
 - `softprops/action-gh-release` requires explicit `tag_name` when triggered via `workflow_dispatch` — without it the step fails with "GitHub Releases requires a tag".
+- Test any result the editor applies or draws (completions, edits, tokens, ranges) by applying it as a client would (E29 REQ-E2E-04, `tests/e2e/test_completion_apply.py`, `test_client_invariants.py`), never by asserting labels or titles; completion items always carry a `textEdit`. Skill: `lsp-client-semantics-testing`.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:ca08a54f -->
 ## Beads Issue Tracker

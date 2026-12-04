@@ -74,7 +74,7 @@ Inside a migration, the server completes both the operation name and its argumen
 
 **REQ-CMP-03 — `op.` completes the Alembic operation names.**
 
-When the text before the cursor ends in `op.` **at a word boundary** — the character before `op` is neither an identifier character nor `.`, so `loop.` and `x.op.` do not qualify — the handler offers the Alembic operations as method snippets — `add_column`, `drop_column`, `alter_column`, `create_table`, `drop_table`, `create_index`, `drop_index`, `create_unique_constraint`, `drop_constraint`, `create_foreign_key`, `rename_table`, `execute`, `bulk_insert`. Each carries a one-line detail and a snippet body with tab stops.
+When the text before the cursor ends in `op.` **at a word boundary**, optionally followed by a partly typed name (`op.add_`), the handler offers the Alembic operations whose names start with that partial name as method snippets. The character before `op` must be neither an identifier character nor `.`, so `loop.` and `x.op.` do not qualify. The operations are `add_column`, `drop_column`, `alter_column`, `create_table`, `drop_table`, `create_index`, `drop_index`, `create_unique_constraint`, `drop_constraint`, `create_foreign_key`, `rename_table`, `execute`, `bulk_insert`. Each carries a one-line detail and a snippet body with tab stops. A partial name that matches nothing offers nothing.
 
 **REQ-CMP-04 — Op string arguments complete table and column names from the index.**
 
@@ -164,7 +164,7 @@ The server advertises a small set of completion trigger characters so the editor
 
 **REQ-CMP-17 — `secondary="…"` and the expression kwargs (`foreign_keys`, `order_by`, `remote_side`, `primaryjoin`, `secondaryjoin`) complete inside their strings.**
 
-Inside the string value of these `relationship(...)` kwargs the handler offers: for `secondary`, every table name from `table_index` plus Core `Table(...)` names; for the expression kwargs, indexed model names at head positions and the model's columns after `Model.` (`foreign_keys="[Post.` → `Post`'s columns). Triggers are the existing `"`/`'`/`.` characters ([REQ-CMP-16](#510-trigger-characters)); the enclosing call is resolved by [REQ-CMP-02](#51-trigger-classification--the-companion-gate). The normative rules — tokenizing, head/after-dot/second-dot classification, Core-table sources, silence on unresolved heads — are [F21 REQ-SEK-02/03](F21-relationship-string-expressions.md#52-secondary-completion); this spec owns only the trigger registration and the items' LSP shape (`CompletionItemKind::Field` for columns, `Class` for models, `Struct` for tables).
+Inside the string value of these `relationship(...)` kwargs the handler offers: for `secondary`, every table name from `table_index` plus Core `Table(...)` names, written `schema.name` when the table has a schema (the key SQLAlchemy resolves the string against in `MetaData.tables`); for the expression kwargs, indexed model names at head positions and the model's columns after `Model.` (`foreign_keys="[Post.` → `Post`'s columns). Triggers are the existing `"`/`'`/`.` characters ([REQ-CMP-16](#510-trigger-characters)); the enclosing call is resolved by [REQ-CMP-02](#51-trigger-classification--the-companion-gate). The normative rules — tokenizing, head/after-dot/second-dot classification, Core-table sources, silence on unresolved heads — are [F21 REQ-SEK-02/03](F21-relationship-string-expressions.md#52-secondary-completion); this spec owns only the trigger registration and the items' LSP shape (`CompletionItemKind::Field` for columns, `Class` for models, `Struct` for tables).
 
 ### 5.12 Constraint, op-list, proxy, validator, annotation, and dotted-target strings
 
@@ -197,6 +197,10 @@ A string inside the `Mapped[...]` annotation of a class-body assignment, directl
 **REQ-CMP-24 — A dotted `relationship("pkg.…")` target completes module path segments, then the class.**
 
 When the relationship target string (REQ-CMP-10) has a `.` before the cursor, the typed text is a module path. Each indexed model — every class in every file, so same-named classes in different files all contribute — contributes the path segments of its file relative to the workspace root (the outermost workspace folder containing the file; files outside every folder contribute nothing): directories, then the file stem, with `.py` dropped and an `__init__` stem dropped, and with a leading `src` directory dropped (src layout). Its class name follows those segments. The typed complete segments must match a contiguous run of a model's segments. The handler then offers the segment after that run, or the model's class name when the run ends at the file stem. Segments are `Module` items and classes `Class` items, deduplicated and sorted. Example: `models/user.py` with `class User`: `"models.` offers `user`, `"models.user.` offers `User`. Under a `src/app/models/user.py` layout, `"app.models.` offers `user`, while `"src.` offers nothing because the `src` segment is not a module path segment. Only the text after the last `.` is replaced.
+
+**REQ-CMP-25 — Every item replaces exactly the text the user typed.**
+
+Each item carries a `textEdit` from the start of the typed text to the cursor. A client that gets no `textEdit` replaces only its own word (`[A-Za-z0-9_]`) before the cursor, so a value containing `.`, `-` or `, ` would be inserted after the part already typed: `ForeignKey("tags.` + `tags.created_at` became `"tags.tags.created_at"`. Inside a string the typed text is the longest tail of the string's text that the item's filter key starts with: all of `tags.cr` for an FK target, the `na` of `Tag.na` in an expression, the `delete-or` after the comma in a cascade list. Elsewhere it is the identifier before the cursor, which a quoted value (`back_populates=` → `"posts"`) or a kwarg snippet replaces. Ranges are converted to the negotiated encoding like every other range.
 
 
 ## 6. UI Mockups
@@ -461,6 +465,7 @@ Each row is a behavior under test. Shared fixtures link to the registry in [E17]
 | `@validates("…")` → columns + relationships; kwargs → nothing | unit | [string-sites](F22-semantic-tokens.md#113-fixtures) | REQ-CMP-22 |
 | `Mapped["…"]` and nested annotation strings → model names | unit | [clean-blog](../foundations/E17-testing.md#5-fixtures-registry) | REQ-CMP-23 |
 | Dotted relationship target: path segments, then class; `src/` layout; no match → nothing | unit | [clean-blog](../foundations/E17-testing.md#5-fixtures-registry) | REQ-CMP-24 |
+| Accepting an item yields the intended line: dotted, hyphenated and comma-separated values, quoted values, snippets, non-ASCII before the cursor, both encodings | unit, E2E | inline | REQ-CMP-25 |
 
 ### 11.3 Fixtures
 
@@ -496,6 +501,7 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-CMP-22 | `req_cmp_22_validates`; `req_cmp_22_validates_ignores_nested_functions` |
 | REQ-CMP-23 | `req_cmp_23_mapped_annotation_strings`; `req_cmp_23_mapped_annotation_strings_only_in_class_body_code` |
 | REQ-CMP-24 | `req_cmp_24_dotted_relationship_target`; `req_cmp_24_dotted_target_keeps_same_named_classes`; `req_cmp_24_dotted_target_uses_outermost_root`; E2E `test_dotted_relationship_target_completes_module_path` |
+| REQ-CMP-25 | `req_cmp_25_accepting_an_item_replaces_exactly_the_typed_text`; E2E `test_req_cmp_25_*` in `tests/e2e/test_completion_apply.py` |
 
 ## 12. End-to-End Test Plan
 
