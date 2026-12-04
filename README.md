@@ -4,30 +4,27 @@ A language server for SQLAlchemy ORM and Alembic, plus a `check` command that ru
 
 ## Features
 
-| | |
-|---|---|
-| Diagnostics | 51 checks: model and table structure, columns and types, foreign keys, relationships, legacy APIs, ORM extensions, Alembic migration history |
-| Quick fixes | per-finding fixes marked safe or unsafe, plus "fix all" (`source.fixAll.sqlalchemy`) for the safe ones |
-| Completions | FK strings, `relationship()` and `mapped_column()` arguments and values, cascade tokens, `__table_args__` columns, model constructor keywords, Alembic `op.*` calls, table and column names inside string arguments such as `secondary="..."` and `primaryjoin="..."` |
-| Hover | model, column, relationship and FK cards, cascade tokens, `back_populates` counterparts, Alembic revision ids, table and column names in `op.*` calls |
-| Navigation | go to definition, find references and rename for models, columns, relationships and FK targets; revision ids in `down_revision` and `depends_on` |
-| Code lens | per model: incoming FKs, relationships and migrations that mention it; per migration: head or child count |
-| Document links | FK strings, relationship targets and `op.*` table names link to the model |
-| Document highlight | other mentions of the model, table, column or relationship named in the string under the cursor, within the file |
-| Selection range | expand selection from a name inside a reference string (`users` → `users.id` → the string → the call) |
-| Semantic tokens (opt-in) | model, table, column, relationship and revision names inside strings, colored by what they resolve to |
-| Type hierarchy (opt-in) | supertypes and subtypes of mapped classes and mixins |
-| Inlay hints | resolved FK targets, relationship types, the database column name when it differs from the attribute, the model behind a table name in migrations |
-| Signature help | model constructors and `relationship()` |
-| Symbols | Alembic revisions in the workspace symbol picker |
-| Schema | ER diagram of the workspace (Mermaid, Graphviz or ASCII), the whole schema or one model's neighborhood, and a Mermaid graph of the migration history |
-| Diagnostics delivery | pushed after every change, plus document and workspace pull diagnostics |
+SQLAlchemy keeps a lot of its wiring in strings: `ForeignKey("users.id")`, `relationship("User")`, `back_populates="posts"`, `op.add_column("users", ...)`. Your Python language server sees those as plain text. sqlalchemy-lsp resolves them across the whole workspace, so you can navigate, complete and check them like code.
 
-The server indexes the whole workspace, so a foreign key, relationship or base class in another file resolves the same way as one in the same file. Positions are negotiated as UTF-8 or UTF-16.
+- Go to definition, find references and rename work through these strings. Renaming a model or column also updates the strings that name it. Migrations are never rewritten.
+- Hover shows a card for models, columns, relationships and FK targets: type, table, nullability, which FKs point at a column, and which base class an inherited column comes from.
+- Completions inside strings: table and column names, relationship targets, cascade options, constructor keywords and `op.*` arguments in migrations.
+- Inlay hints show what an FK string points to, relationship types like `list[Post]`, and the database column name when it differs from the attribute.
+- Code actions fix diagnostics one at a time or all safe ones at once. They also switch `ForeignKey("users.id")` to `ForeignKey(User.id)` and back (likewise `relationship`, `order_by` and `secondary`), but only when both forms mean the same thing to SQLAlchemy.
+- Code lens above each model counts incoming FKs, relationships and migrations. Above each migration it tells you whether it's the head.
+- Alembic support: jump through `down_revision` and `depends_on`, find revisions in the workspace symbol picker, and see the history as a Mermaid graph.
+- ER diagrams of the schema in Mermaid, Graphviz or ASCII, from the editor or the CLI.
+- Smaller things: document links from strings to the models they name, highlighting of other mentions of the name under the cursor, selection that expands from `id` to `users.id`, and signature help for model constructors and `relationship()`.
+- Off by default: semantic tokens that color names inside strings, and a type hierarchy for models and mixins. See [Opt-in features](#opt-in-features).
 
 ### Diagnostics
 
-Every code below is on by default except the ones marked off. Codes marked off are enabled through `select`.
+51 checks cover table structure, column types, foreign keys, relationships, legacy APIs and migration history. The editor shows them as you type, and `sqlalchemy-lsp check` reports the same findings in CI.
+
+<details>
+<summary>All diagnostic codes</summary>
+
+Codes marked off are enabled through `select`.
 
 | Code | Name | Default |
 |------|------|---------|
@@ -84,6 +81,8 @@ Every code below is on by default except the ones marked off. Codes marked off a
 | `SQLA-W901` | unused-noqa | on |
 
 The letter after `SQLA-` is the default severity: E error, W warning, H hint, I info. The first digit is the family, so `SQLA-3xx` selects every foreign-key check.
+
+</details>
 
 ## Installation
 
