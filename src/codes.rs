@@ -131,6 +131,7 @@ pub const REGISTRY: &[CodeInfo] = &[
     // Model ↔ migration-history consistency (F20, ADR-011)
     off("SQLA-I705", "model-table-never-migrated", 'I'),
     off("SQLA-I706", "model-column-never-migrated", 'I'),
+    on("SQLA-W707", "duplicate-revision", 'W'),
     // tooling (9xx)
     on("SQLA-W901", "unused-noqa", 'W'),
 ];

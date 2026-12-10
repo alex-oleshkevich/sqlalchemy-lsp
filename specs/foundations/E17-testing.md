@@ -216,6 +216,10 @@ The constitution's example cast as a fully consistent, lint-clean SQLAlchemy 2.0
 
 `clean-blog` with a migration that drops a constraint without naming it — `op.drop_constraint(None, "posts", type_="foreignkey")` (the shape Alembic's autogenerate emits when it can't determine the name), plus an `op.create_foreign_key(None, ...)` to cover the create side — triggers `SQLA-W704`. Reused by [F13](../features/F13-alembic-support.md).
 
+### duplicate-revision
+
+`clean-blog` whose Alembic history has two files declaring the same `revision` id — a migration copied to start a new one without a fresh id — triggers `SQLA-W707` on both. Reused by [F13](../features/F13-alembic-support.md).
+
 ### model-never-migrated
 
 `clean-blog` with a `Post.subtitle` column no migration creates and a new `Badge` model (`badges`) no migration creates — triggers `SQLA-I706` and `SQLA-I705` (both off by default; tests enable them via `diagnostics.select`). Reused by [F20](../features/F20-model-migration-consistency.md), [F13](../features/F13-alembic-support.md). Defined in [F20 §11.3](../features/F20-model-migration-consistency.md#113-fixtures).
@@ -337,6 +341,8 @@ The rule extends to fixes. `sqlalchemy-lsp check --fix` must produce **byte-iden
 - **Related:** [E29-e2e-testing](E29-e2e-testing.md) — the protocol-journey foundation; [E03-tech-stack](E03-tech-stack.md) — pinned tool versions; [F01](../features/F01-orm-correctness-diagnostics.md), [F02](../features/F02-best-practice-lints.md), [F11](../features/F11-code-actions.md), [F14](../features/F14-cli-linter.md) — the per-code fixtures, the quick-fix parity, and the CLI parity test.
 
 ## 9. Changelog
+
+- **2026-12-10** — Registered the `duplicate-revision` Alembic fixture (`SQLA-W707`, [F13](../features/F13-alembic-support.md)).
 
 - **2026-12-01** — Registered the `model-never-migrated` fixture (`SQLA-I705`/`I706`, default off) and indexed the feature-local `fork-history`, `column-db-name`, `opaque-history`, and `string-kwargs` fixtures (F17/F20/F21).
 - **2026-06-18** — v0.3: added the **null-constraint-name** Alembic fixture — a `clean-blog` migration variant that passes `None` as a constraint name (`op.drop_constraint(None, ...)`, `op.create_foreign_key(None, ...)`) to trigger `SQLA-W704` ([F13](../features/F13-alembic-support.md)).
