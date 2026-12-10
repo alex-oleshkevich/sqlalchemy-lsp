@@ -135,7 +135,7 @@ revision = "0003a_add_tags"      # ← SQLA-W702: also a head: 0003b_add_comment
 down_revision = "0002_add_posts"
 ```
 
-- **Detectability:** workspace-wide and exact. The head set is computed across every `migration_files` entry, so the count is real. We report on *each* head file so the user sees the fork from either branch; the fix is an Alembic merge migration, not something we auto-apply (P4 — there's no single correct merge).
+- **Detectability:** workspace-wide and exact. The head set is computed across every `migration_files` entry, so the count is real. We report on *each* head file so the user sees the fork from either branch. We never write a merge migration (P4 — there's no single correct merge), but [F11 REQ-CA-28](F11-code-actions.md#54-the-new-lint-fixes) offers an Unsafe quick fix that points a head's `down_revision` at another head, the linear repair for a branch that hasn't been applied anywhere yet.
 
 **REQ-ALM-05 — `SQLA-H703` unknown-migration-table (hint).**
 
@@ -446,6 +446,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 - **Testing:** [E17-testing](../foundations/E17-testing.md#5-fixtures-registry) — the [broken-migration-chain](../foundations/E17-testing.md#broken-migration-chain), [multiple-heads](../foundations/E17-testing.md#multiple-heads), and [unknown-migration-table](../foundations/E17-testing.md#unknown-migration-table) fixtures; [E29-e2e-testing](../foundations/E29-e2e-testing.md#2-coverage-policy) — the journey harness §12 drives.
 
 ## 17. Changelog
+
+- **2026-12-10** — REQ-ALM-04: `SQLA-W702` now has an Unsafe quick fix, re-pointing a head's `down_revision` at another head ([F11 REQ-CA-28](F11-code-actions.md)). OQ-ALM-1 (a merge-migration action) stays deferred.
 
 - **2026-12-01** — REQ-ALM-12 implemented: `create_table` columns, `opaque_columns`, `new_column_name`, batch `add_column` column, and `RevisionRef`s for `down_revision` / `depends_on` (string, tuple, list, annotated). Bead `njq.1`.
 - **2026-12-01** — v0.6: Documented in REQ-ALM-05 that `SQLA-H703` also stays silent for a table created by a `create_table` elsewhere in the same migration (decision: that table is new in this migration and cannot be indexed yet; no code change).

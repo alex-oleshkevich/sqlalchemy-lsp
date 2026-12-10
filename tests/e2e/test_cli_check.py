@@ -328,6 +328,35 @@ def test_sqla_w702_multiple_heads():
     assert "SQLA-W702" in codes(findings)
 
 
+def test_sqla_w702_unsafe_fix_repoints_one_head(tmp_path):
+    """`check --fix --unsafe` points the higher-sorted head at the other one (F11 REQ-CA-28);
+    the fix is Unsafe, so plain `--fix` leaves the history alone."""
+    import shutil
+
+    ws = tmp_path / "w702"
+    shutil.copytree(_DIAG_DIR / "w702", ws)
+    head_b = ws / "versions" / "0003_head_b.py"
+    original = head_b.read_text()
+
+    def run(*args):
+        return subprocess.run(
+            [str(_SERVER_BIN), "check", str(ws), *_STYLE_IGNORE, *args],
+            capture_output=True,
+            text=True,
+        )
+
+    run("--fix")
+    assert head_b.read_text() == original
+
+    run("--fix", "--unsafe")
+    assert head_b.read_text() == original.replace(
+        'down_revision = "base0001"', 'down_revision = "head0002a"'
+    )
+    assert (ws / "versions" / "0002_head_a.py").read_text().count('"base0001"') == 1
+    after = json.loads(run("--reporter", "json").stdout)
+    assert "SQLA-W702" not in codes(after), codes(after)
+
+
 def test_sqla_h703_unknown_table():
     """Migration references a table not in any ORM model → SQLA-H703."""
     findings = check("h703")

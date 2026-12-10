@@ -10,8 +10,9 @@ use tower_lsp_server::ls_types::{
 use tree_sitter::{Node, Point, Tree};
 
 use crate::{
+    alembic::{DownRevision, MigrationFile},
     model::types::{Column, FileFacts, FixKind, MappedType, Model, Range as MRange, Relationship},
-    query::lsp_range,
+    query::{compute_head_set, lsp_range},
     state::WorkspaceState,
 };
 
@@ -138,6 +139,7 @@ const CATALOG: &[(&str, &[&str], FixKind)] = &[
     ("CA-17", &["SQLA-H107"], FixKind::Unsafe),
     ("CA-18", &["SQLA-W304", "SQLA-W305"], FixKind::Unsafe),
     ("CA-19", &["SQLA-I505"], FixKind::Safe),
+    ("CA-28", &["SQLA-W702"], FixKind::Unsafe),
 ];
 
 const FIX_ALL_ID: &str = "FIX-ALL";
@@ -567,6 +569,20 @@ fn offers_for_diag(
         }
     }
 
+    // REQ-CA-28: point this head's down_revision at another head (Unsafe), one offer per head
+    if code == "SQLA-W702" {
+        if let Some(mf) = state.migration_files.get(uri).map(|m| m.clone()) {
+            if mf.revision_range.is_some_and(|r| diag_touches(diag, r)) {
+                for head in ca_28_targets(&mf, state) {
+                    out.push(Offer {
+                        title: format!("Point `down_revision` at `{head}`"),
+                        data: ActionData::new("CA-28", uri, "").attr(&head),
+                    });
+                }
+            }
+        }
+    }
+
     // REQ-CA-01: every fix but CA-04 (verified by its plan) is verified now so the menu never
     // offers an action that resolves to nothing (e.g. a stale squiggle).
     out.retain(|o| o.data.action_id == "CA-04" || build_edit(&o.data, state).is_some());
@@ -755,6 +771,7 @@ fn build_edit(data: &ActionData, state: &WorkspaceState) -> Option<WorkspaceEdit
         "CA-17" => build_ca_17_edit(&uri, attr, state),
         "CA-18" => build_ca_18_edit(&uri, model, rel, state),
         "CA-19" => build_ca_19_edit(&uri, attr, state),
+        "CA-28" => build_ca_28_edit(&uri, attr, state),
         _ => None,
     }
 }
@@ -850,6 +867,42 @@ fn build_fix_all(uri: &Uri, state: &WorkspaceState) -> (Vec<Diagnostic>, Vec<Tex
 }
 
 // ── Fix implementations ───────────────────────────────────────────────────────
+
+/// REQ-CA-28: the heads of `mf`'s history that its `down_revision` can be pointed at, sorted.
+/// Empty unless `mf` is a head with exactly one parent written as one string literal: a base
+/// revision has no `down_revision` to edit, and a merge migration's parents are not ours to pick.
+/// Only heads whose id sorts before this one are targets. No head descends from another, so one
+/// re-point never forms a cycle; the ordering keeps it so when `check --fix --unsafe` applies
+/// every head's fix at once (otherwise two heads would be pointed at each other).
+fn ca_28_targets(mf: &MigrationFile, state: &WorkspaceState) -> Vec<String> {
+    let Some(rev) = mf.revision.as_deref() else {
+        return Vec::new();
+    };
+    if !matches!(mf.down_revision, DownRevision::Single(_)) || mf.down_revision_refs.len() != 1 {
+        return Vec::new();
+    }
+    compute_head_set(state)
+        .remove(rev)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| h.as_str() < rev)
+        .collect()
+}
+
+/// REQ-CA-28: replace the `down_revision` id with `head`, keeping the literal's quotes.
+fn build_ca_28_edit(uri: &Uri, head: &str, state: &WorkspaceState) -> Option<WorkspaceEdit> {
+    let mf = state.migration_files.get(uri)?.clone();
+    if !ca_28_targets(&mf, state).iter().any(|h| h == head) {
+        return None;
+    }
+    let edit = TextEdit {
+        range: lsp_range(mf.down_revision_refs.first()?.range),
+        new_text: head.to_string(),
+    };
+    let mut changes = HashMap::new();
+    changes.insert(uri.clone(), vec![edit]);
+    Some(WorkspaceEdit::new(changes))
+}
 
 /// REQ-CA-03: insert `__tablename__ = "table_name"` as the first class-body statement
 /// (after the docstring when present), using the body's own indentation.
@@ -3424,5 +3477,145 @@ mod tests {
             commands[0].arguments,
             Some(vec![serde_json::json!({ "show": true })])
         );
+    }
+
+    // ── REQ-CA-28: point a forked head's down_revision at another head ────────
+
+    fn index_migration(state: &WorkspaceState, path: &str, src: &str) -> Uri {
+        let u = index_into(state, path, src);
+        let tree = parse_python(src).unwrap();
+        let mf = crate::alembic::extractor::extract_migration(src, &tree, None).unwrap();
+        state.update_migration(&u, mf);
+        u
+    }
+
+    fn migration(rev: &str, down: &str) -> String {
+        format!("revision = \"{rev}\"\ndown_revision = {down}\n\n\ndef upgrade():\n    pass\n")
+    }
+
+    fn w702_fixes(state: &WorkspaceState, u: &Uri) -> Vec<CodeAction> {
+        let r = state
+            .migration_files
+            .get(u)
+            .unwrap()
+            .revision_range
+            .unwrap();
+        let params = mk_params(
+            u.clone(),
+            vec![dummy_diag("SQLA-W702", lsp_range(r))],
+            lsp_range(r),
+        );
+        provide_code_actions(&params, state)
+            .into_iter()
+            .filter_map(|a| match a {
+                CodeActionOrCommand::CodeAction(a) if a.kind == Some(CodeActionKind::QUICKFIX) => {
+                    Some(a)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn forked() -> (WorkspaceState, Uri) {
+        let state = WorkspaceState::new();
+        index_migration(&state, "file:///m/versions/a0.py", &migration("a0", "None"));
+        index_migration(
+            &state,
+            "file:///m/versions/h1.py",
+            &migration("h1", "\"a0\""),
+        );
+        let u = index_migration(&state, "file:///m/versions/h2.py", &migration("h2", "'a0'"));
+        (state, u)
+    }
+
+    #[test]
+    fn req_ca_28_repoints_down_revision_at_the_other_head() {
+        let (state, u) = forked();
+        let fixes = w702_fixes(&state, &u);
+        assert_eq!(fixes.len(), 1, "{fixes:?}");
+        assert_eq!(fixes[0].title, "Point `down_revision` at `h1`");
+        assert_eq!(
+            fixes[0].is_preferred, None,
+            "Unsafe fixes are never preferred"
+        );
+        assert_eq!(fix_kind_for_code("SQLA-W702"), FixKind::Unsafe);
+
+        let resolved = resolve_code_action(fixes[0].clone(), &state);
+        let edits = resolved.edit.unwrap().changes.unwrap().remove(&u).unwrap();
+        let out = apply(&state.file_sources.get(&u).unwrap(), &edits);
+        assert!(
+            out.contains("down_revision = 'h1'\n"),
+            "quote style kept:\n{out}"
+        );
+
+        // Re-indexed, the history has one head again.
+        index_migration(&state, u.as_str(), &out);
+        let heads = compute_head_set(&state);
+        assert_eq!(heads.get("h2"), Some(&vec!["h2".to_string()]));
+        assert!(!heads.contains_key("h1"));
+    }
+
+    #[test]
+    fn req_ca_28_offers_one_fix_per_lower_head_sorted() {
+        let (state, _) = forked();
+        let u = index_migration(
+            &state,
+            "file:///m/versions/h3.py",
+            &migration("h3", "\"a0\""),
+        );
+        let titles: Vec<String> = w702_fixes(&state, &u)
+            .into_iter()
+            .map(|a| a.title)
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "Point `down_revision` at `h1`",
+                "Point `down_revision` at `h2`"
+            ]
+        );
+    }
+
+    #[test]
+    fn req_ca_28_lowest_head_gets_no_fix_so_batch_apply_cannot_cycle() {
+        let (state, _) = forked();
+        let h1 = uri("file:///m/versions/h1.py");
+        assert!(w702_fixes(&state, &h1).is_empty());
+    }
+
+    #[test]
+    fn req_ca_28_not_offered_for_a_root_or_a_merge() {
+        // Two roots: neither has a down_revision to re-point.
+        let state = WorkspaceState::new();
+        index_migration(&state, "file:///m/versions/a1.py", &migration("a1", "None"));
+        let u = index_migration(&state, "file:///m/versions/b1.py", &migration("b1", "None"));
+        assert!(w702_fixes(&state, &u).is_empty());
+
+        // A merge head: its parents are a choice the author already made.
+        let (state, _) = forked();
+        index_migration(
+            &state,
+            "file:///m/versions/x1.py",
+            &migration("x1", "\"a0\""),
+        );
+        let u = index_migration(
+            &state,
+            "file:///m/versions/m1.py",
+            &migration("m1", "(\"h1\", \"h2\")"),
+        );
+        assert!(w702_fixes(&state, &u).is_empty());
+    }
+
+    #[test]
+    fn req_ca_28_stale_fix_resolves_to_nothing() {
+        let (state, u) = forked();
+        let fix = w702_fixes(&state, &u).remove(0);
+        // The fork is merged elsewhere before the action resolves.
+        index_migration(
+            &state,
+            "file:///m/versions/m1.py",
+            &migration("m1", "(\"h1\", \"h2\")"),
+        );
+        assert!(resolve_code_action(fix, &state).edit.is_none());
     }
 }
