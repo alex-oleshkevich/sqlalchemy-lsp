@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.5   ·   **Last updated:** 2026-12-03
+> **Version:** 0.6   ·   **Last updated:** 2026-12-10
 >
 > **Purpose:** The quick fixes the server offers to repair a SQLAlchemy finding — generate a `__tablename__`, fix a `back_populates`, add a missing foreign-key column, modernize a `backref` — each tagged Safe or Unsafe, resolved lazily, and byte-identical to what `check --fix` applies.
 >
@@ -107,6 +107,7 @@ This is the authoritative list of every quick fix, the diagnostic it resolves, a
 | REQ-CA-17 | Scaffold a `naming_convention` | `SQLA-H107` | F02 | **Unsafe** | Inserts a `metadata = MetaData(naming_convention=…)` block on the resolved base |
 | REQ-CA-18 | Add `foreign_keys=…` | `SQLA-W304`, `SQLA-W305` | F02 | **Unsafe** | Scaffolds `foreign_keys=[…]` on the relationship with the candidate columns |
 | REQ-CA-19 | Rename the import alias to `sa` | `SQLA-I505` | F02 | **Safe** | Renames `import sqlalchemy as <x>` to `as sa` and every use of `<x>` in the file |
+| REQ-CA-28 | Point `down_revision` at `…` | `SQLA-W702` | F13 | **Unsafe** | Replaces a forked head's single `down_revision` id with another head of the same history, so the history has one head fewer |
 | REQ-CA-25..27 | Convert to `ForeignKey(User.id)` / `ForeignKey("users.id")`, `relationship(User)` / `relationship("User")`, `Convert <kwarg> to an expression` / `to a string` | *(none — refactor)* | — | **Safe** | Rewrites one FK reference, relationship target, or string kwarg value between its string and expression forms ([§5.7](#57-string--attribute-form-conversions)) |
 
 The "FixKind" column is the contract `check --fix` reads (REQ-CA-1A). The table below restates it as the Safe / Unsafe split, with the *why* for each call:
@@ -114,7 +115,7 @@ The "FixKind" column is the contract `check --fix` reads (REQ-CA-1A). The table 
 | FixKind | Fixes | Why |
 |---|---|---|
 | **Safe** | REQ-CA-04 fix `back_populates`, REQ-CA-06 proactive `back_populates`, REQ-CA-07 add `Optional[…]`, REQ-CA-13 wrap mutable default, REQ-CA-14 add `Mapped[…]`, REQ-CA-15 drop contradicting `nullable`, REQ-CA-19 rename import alias, REQ-CA-25..27 string ↔ attribute conversions | Each is an unambiguous correction with a single right answer that leaves the DB schema and runtime behavior unchanged — wrapping a mutable default in its callable, adding the `Optional`/`Mapped` the annotation already implies, or fixing a `back_populates` to its one correct counterpart. A conversion names the same target in either form and is offered only when both forms resolve the same way at runtime (REQ-CA-27). |
-| **Unsafe** | REQ-CA-03 generate `__tablename__`, REQ-CA-05 add FK column, REQ-CA-08 add `unique=True`, REQ-CA-09 rewrite cascade, REQ-CA-10 backref→`back_populates`, REQ-CA-11 `declarative_base()`→`DeclarativeBase`, REQ-CA-12 add `timezone=True`, REQ-CA-16 name constraint, REQ-CA-17 scaffold `naming_convention`, REQ-CA-18 add `foreign_keys=` | Each changes the DB schema or runtime behavior, or rests on a guess: the table name and the FK column are consequential names; `unique=True`, `timezone=True`, the FK column, and a named constraint move the migration; rewriting the cascade changes delete behavior; the backref rewrite and the `declarative_base()` rewrite restructure code; `foreign_keys=` is a disambiguation guess. |
+| **Unsafe** | REQ-CA-03 generate `__tablename__`, REQ-CA-05 add FK column, REQ-CA-08 add `unique=True`, REQ-CA-09 rewrite cascade, REQ-CA-10 backref→`back_populates`, REQ-CA-11 `declarative_base()`→`DeclarativeBase`, REQ-CA-12 add `timezone=True`, REQ-CA-16 name constraint, REQ-CA-17 scaffold `naming_convention`, REQ-CA-18 add `foreign_keys=`, REQ-CA-28 re-point `down_revision` | Each changes the DB schema or runtime behavior, or rests on a guess: the table name and the FK column are consequential names; `unique=True`, `timezone=True`, the FK column, and a named constraint move the migration; rewriting the cascade changes delete behavior; the backref rewrite and the `declarative_base()` rewrite restructure code; `foreign_keys=` is a disambiguation guess; re-pointing `down_revision` reorders the migration history, and which branch goes first is the author's call. |
 
 > **Note:** Many diagnostics deliberately have no fix because the right repair is a judgment call — `SQLA-W104` missing-primary-key (which column?), `SQLA-H206` unbounded-string (what length?), `SQLA-W408` unknown-cascade (which token did you mean?). Those rules guide with their message; this feature stays out of the user's way.
 
@@ -136,6 +137,7 @@ The "FixKind" column is the contract `check --fix` reads (REQ-CA-1A). The table 
 | REQ-CA-17 | Implemented | The scaffold follows the F02 REQ-LINT-04 example; it replaces a lone `pass` body or is appended to the body, and `MetaData` is imported when missing. |
 | REQ-CA-18 | Implemented | Candidates: the composite `ForeignKeyConstraint` columns aimed at the target, else the model's FK columns to it. Bare `foreign_keys=[a, b]` when every column is declared above the relationship, else `foreign_keys="[Model.a, Model.b]"`. |
 | REQ-CA-19 | Implemented | Declines when `sa` is already a name in the file or the alias is rebound (parameter, assignment target, …). |
+| REQ-CA-28 | Implemented | Offered only when the flagged file is a head whose `down_revision` is one string literal (not a root, not a merge), once per other head of its history whose id sorts before its own, in id order. |
 | REQ-CA-20 | Implemented | Actions sort by catalog position; the proactive refactor follows the quick fixes. |
 | REQ-CA-1A | Implemented | `isPreferred: true` on Safe actions only; the `FixKind` is also carried in the action's `data` (`safe`). |
 | REQ-CA-21..24 | Implemented | `context.only` matches hierarchically; the action is built from the stored diagnostics of the document and merged by `merge_fixes` (start offset, then catalog rank; a fix is skipped whole on overlap). |
@@ -194,6 +196,8 @@ Each fixable F02 lint gets a repair whose edit is, again, byte-identical to `che
 **REQ-CA-18 — Add `foreign_keys=`.** When `SQLA-W304` (ambiguous) or `SQLA-W305` (composite) flags a relationship that needs an explicit join column, the fix scaffolds `foreign_keys=[<candidates>]` with the candidate columns the index found, so SQLAlchemy can disambiguate the join.
 
 **REQ-CA-19 — Rename the import alias to `sa`.** When `SQLA-I505` flags `import sqlalchemy as sql`, the fix renames the alias in the import statement *and* every use of `sql.` in the file to `sa`. This is a file-local find-and-replace driven by the parse tree, not a workspace rename.
+
+**REQ-CA-28 — Point a forked head's `down_revision` at another head.** When `SQLA-W702` flags a head of a forked history, the fix rebases this branch on top of the other one: it replaces the single `down_revision` id with the other head's id, keeping the literal's quotes (`down_revision = "0002_add_posts"` → `down_revision = "0003a_add_tags"`). This is the linear alternative to an `alembic merge` migration, and the usual repair when a branch's migration has not been applied anywhere yet. A head never descends from another head, so one re-point cannot form a cycle. Targets are only the heads whose id sorts before this file's own: when `check --fix --unsafe` applies every head's fix in one pass, all edges then point to a lower id, so two heads are never pointed at each other. No fix is offered for a root (`down_revision = None`) or a merge migration (its parents are a choice already made), and the action is Unsafe because the right order of the two branches is a judgment call. Creating a merge migration remains out of scope ([F13 OQ-ALM-1](F13-alembic-support.md#15-open-questions--decisions)).
 
 ### 5.5 Ordering and engine
 
@@ -422,6 +426,7 @@ Finally, your teammate runs the same checks in CI with `sqlalchemy-lsp check --f
 - A `backref` rewrite where the target model lives in another file → the `WorkspaceEdit` carries edits for both URIs (REQ-CA-10); if the target file can't be located, no fix is offered.
 - A `Mapped[...]` fix where the SQL type can't be classified to a Python type → no action offered (P4).
 - The proactive `back_populates` refactor where the relationship already has `back_populates`, or no counterpart exists → not offered (REQ-CA-06).
+- `SQLA-W702` on a root, a merge migration, or the lowest-sorted head of a fork → no re-point fix (REQ-CA-28); a fork's other heads each offer one per lower head.
 - Several fixable diagnostics on one line → one action each, in catalog order (REQ-CA-20).
 - `source.fixAll.sqlalchemy` requested with `only: ["source.fixAll"]` → returned (parent kind); with `only: ["quickfix"]` or no `only` → not returned (REQ-CA-21).
 - Two Safe fixes whose edits overlap, or insert at the same offset → the earlier (by position, then catalog order) is applied, the other skipped whole; it re-offers after relink (REQ-CA-23).
@@ -474,6 +479,7 @@ Each row is a behavior under test. Computing an edit from the index needs cross-
 | Scaffold a `naming_convention` on the base | integration | [no-naming-convention](../foundations/E17-testing.md#no-naming-convention) | REQ-CA-17 |
 | Add `foreign_keys=` for ambiguous/composite FKs | integration | [ambiguous-foreign-keys](../foundations/E17-testing.md#ambiguous-foreign-keys) | REQ-CA-18 |
 | Rename import alias to `sa` across the file | unit | [import-alias](../foundations/E17-testing.md#import-alias) | REQ-CA-19 |
+| Re-point a forked head's `down_revision` (quotes kept, history left with one head fewer); one offer per lower head, sorted; none for a root, a merge, or the lowest head; stale resolve → no edit; `check --fix` skips it, `--fix --unsafe` applies it | unit, e2e | [multiple-heads](../foundations/E17-testing.md#multiple-heads) | REQ-CA-28 |
 | Actions return in catalog order; engine shared | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-CA-20 |
 | `source.fixAll.sqlalchemy` advertised; offered with `only` = kind or `source.fixAll`; absent without `only`; absent when no Safe fix | integration | [nullable-not-optional](../foundations/E17-testing.md#nullable-not-optional) | REQ-CA-21 |
 | Fix-all applies only Safe fixes; Unsafe and refactors excluded; noqa/disabled rules produce nothing; cross-file Safe fix excluded | integration | [mutable-default](../foundations/E17-testing.md#mutable-default), [missing-tablename](../foundations/E17-testing.md#missing-tablename), [import-alias](../foundations/E17-testing.md#import-alias) | REQ-CA-22 |
@@ -515,6 +521,7 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-CA-17 | `req_ca_17_scaffold_naming_convention` |
 | REQ-CA-18 | `req_ca_18_add_foreign_keys` |
 | REQ-CA-19 | `req_ca_19_rename_import_alias` |
+| REQ-CA-28 | `req_ca_28_repoints_down_revision_at_the_other_head`, `req_ca_28_offers_one_fix_per_lower_head_sorted`, `req_ca_28_lowest_head_gets_no_fix_so_batch_apply_cannot_cycle`, `req_ca_28_not_offered_for_a_root_or_a_merge`, `req_ca_28_stale_fix_resolves_to_nothing`, `test_sqla_w702_unsafe_fix_repoints_one_head` |
 | REQ-CA-20 | `req_ca_20_catalog_order_shared_engine` |
 | REQ-CA-21 | `req_ca_21_fixall_kind_and_only_filter` |
 | REQ-CA-22 | `req_ca_22_fixall_safe_only` |
@@ -598,6 +605,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 - **Related:** [F01-orm-correctness-diagnostics](F01-orm-correctness-diagnostics.md) — the correctness findings (`SQLA-W101`/`W201`/`W402`/`W403`/`H406`/`H407`/`W409`) these fixes resolve; [F02-best-practice-lints](F02-best-practice-lints.md) — the best-practice findings (`SQLA-H106`/`H107`/`H202`/`W203`/`H205`/`W304`/`W305`/`W413`/`W501`/`W502`/`W504`/`I505`) these fixes resolve; [F14-cli-linter](F14-cli-linter.md) — the `check --fix` front-end that shares this fix engine; [F07-rename](F07-rename.md) — the workspace rename capability, distinct from these fixed edits; [E29-e2e-testing](../foundations/E29-e2e-testing.md) — the harness and the relink→empty-publish journey that proves an applied fix clears its finding.
 
 ## 16. Changelog
+
+- **2026-12-10** — v0.6: added REQ-CA-28, an Unsafe quick fix for `SQLA-W702` that points a forked head's `down_revision` at another head of its history. Targets are the heads whose id sorts before the file's own, so `check --fix --unsafe` can apply every head's fix at once without forming a cycle; not offered on a root or a merge migration.
 
 - **2026-12-04** — REQ-CA-21: `source.fixAll` is offered only when its merged edit is non-empty; a finding whose code has a Safe fix that has nothing to change (no candidate) no longer yields an action that resolves to an empty edit.
 - **2026-12-03** — v0.5: added §5.7: `Convert to attribute form` / `Convert to string form` refactors for `ForeignKey` (in `mapped_column`, `Column`, Core `Table`, and `ForeignKeyConstraint` refcolumns), relationship targets, and the `order_by` / `foreign_keys` / `remote_side` / `primaryjoin` / `secondaryjoin` / `secondary` kwargs (REQ-CA-25..27). String → attribute needs every name bound at runtime in the file (decision 5); never offered in migrations. Bead `sqlalchemy-lsp-4mm`.
