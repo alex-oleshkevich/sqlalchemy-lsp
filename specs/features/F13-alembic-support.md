@@ -2,7 +2,7 @@
 
 > **Status:** Approved
 >
-> **Version:** 0.5   ·   **Last updated:** 2026-12-01
+> **Version:** 0.6   ·   **Last updated:** 2026-12-10
 >
 > **Purpose:** The Alembic half of the server — it reads migration files into facts, diagnoses a broken or forked migration history, completes and signs `op.*` calls, and jumps from a migration's table or column reference to the model it touches.
 >
@@ -21,7 +21,7 @@ Everything here is cross-cutting. It consumes the extraction and index facts the
 This spec covers:
 
 - **Migration extraction** — how `revision`, `down_revision`, and `op.*` calls become the facts the rest of this spec reads (consuming [E30](../foundations/E30-extraction-and-indexing.md) + [E07](../foundations/E07-data-model.md)).
-- **Four diagnostics** — `SQLA-W701` broken-migration-chain, `SQLA-W702` multiple-heads, `SQLA-H703` unknown-migration-table, and `SQLA-W704` null-constraint-name.
+- **Five diagnostics** — `SQLA-W701` broken-migration-chain, `SQLA-W702` multiple-heads, `SQLA-H703` unknown-migration-table, `SQLA-W704` null-constraint-name, and `SQLA-W707` duplicate-revision.
 - **`op.*` completions and signature help** — the Alembic slice of [F03](F03-completions.md) and [F09](F09-signature-help.md).
 - **Go-to-definition** — from a migration's table or column reference to the model that defines it ([F05](F05-go-to-definition.md)).
 - **`create_table` column extraction and two opt-in history checks** — `OpCall` records the columns a `create_table` declares ([REQ-ALM-12](#56-extraction-additions-and-new-navigation-surfaces)), feeding `SQLA-I705`/`SQLA-I706` ([F20](F20-model-migration-consistency.md), default off).
@@ -101,7 +101,7 @@ A file can be both a model module and a migration; the two extractors run indepe
 
 ### 5.2 The Alembic diagnostics (`SQLA-7xx`)
 
-Four rules read the migration facts. They follow the same six-part shape as the ORM rules ([F01 §5.0](F01-orm-correctness-diagnostics.md)) — code, trigger, message, range, example, detectability — and obey the same severity, suppression, and parity rules ([F01 §5.5](F01-orm-correctness-diagnostics.md), [§5.6](F01-orm-correctness-diagnostics.md)). All carry `source: "sqlalchemy-lsp"` and the `SQLA-` code in `Diagnostic.code`. The catalog is authoritative in the constitution ([§4.2](../constitution.md#42-naming--id-schemes)); this is the `7xx` slice.
+Five rules read the migration facts. They follow the same six-part shape as the ORM rules ([F01 §5.0](F01-orm-correctness-diagnostics.md)) — code, trigger, message, range, example, detectability — and obey the same severity, suppression, and parity rules ([F01 §5.5](F01-orm-correctness-diagnostics.md), [§5.6](F01-orm-correctness-diagnostics.md)). All carry `source: "sqlalchemy-lsp"` and the `SQLA-` code in `Diagnostic.code`. The catalog is authoritative in the constitution ([§4.2](../constitution.md#42-naming--id-schemes)); this is the `7xx` slice.
 
 **REQ-ALM-03 — `SQLA-W701` broken-migration-chain (warning).**
 
@@ -172,6 +172,23 @@ def upgrade():
 ```
 
 - **Detectability:** medium. We read the constraint-name argument off the extracted `OpCall` and fire only when it is the `None` literal or missing. A non-literal the tree can't resolve — a variable, a call, an f-string — leaves the name unknowable, so we stay silent rather than guess (P4). There is no quick-fix: the right name is a project decision (the existing constraint's real name, or one derived from a `naming_convention`), and inventing one risks renaming the wrong constraint, so we surface the warning and leave the fix to you.
+
+**REQ-ALM-15 — `SQLA-W707` duplicate-revision (warning).**
+
+A revision id must be unique. This fires when two migration files declare the same `revision` — usually a file copied to start a new migration without regenerating its id. Alembic doesn't fail on it: its `RevisionMap` only warns `Revision %s is present more than once` and keeps the file it loaded last, so the other file silently drops out of the history and its `upgrade()` never runs.
+
+- **Triggers when** this file's `revision` is also the `revision` of at least one other file in `migration_files`. One finding per file, on every file that shares the id.
+- **Message:** `` Revision `{rev}` is declared in more than one file: {file_a}, {file_b} `` — the file names of every definer, sorted by URI.
+- **Range:** this file's `revision` literal (`revision_range`).
+- **Example:** the [duplicate-revision](../foundations/E17-testing.md#duplicate-revision) fixture — `0002_add_comments.py` copied from `0002_add_posts.py` without a new id.
+
+```python
+# migrations/versions/0002_add_comments.py
+revision = "0002_add_posts"      # ← SQLA-W707: also declared in 0002_add_posts.py
+down_revision = "0001_init"
+```
+
+- **Detectability:** exact and workspace-wide. Both files carry the id as a literal, so the clash is certain rather than inferred. `revision_index` keeps only the first definer, so the rule reads `migration_files` directly. Like `SQLA-W702`, it reports on every file involved so the clash is visible from either side. There is no quick-fix: which file keeps the id, and what new id the other gets, is the author's call.
 
 ### 5.3 `op.*` completions (the Alembic slice of F03)
 
@@ -272,7 +289,7 @@ flowchart RL
     linkStyle 2 stroke:#28A745,stroke-width:2px
 ```
 
-The catalog of the six rules, for quick scanning (the last two are opt-in, [F20](F20-model-migration-consistency.md)):
+The catalog of the seven rules, for quick scanning (the last two are opt-in, [F20](F20-model-migration-consistency.md)):
 
 | Code | Default | Slug | Reads | Range |
 |---|---|---|---|---|
@@ -282,6 +299,7 @@ The catalog of the six rules, for quick scanning (the last two are opt-in, [F20]
 | `SQLA-W704` | warning | null-constraint-name | `OpCall` constraint-name arg | the `None` literal (or the call) |
 | `SQLA-I705` | info, **off by default** | model-table-never-migrated | model `table_name` vs migration ledger | the `__tablename__` literal |
 | `SQLA-I706` | info, **off by default** | model-column-never-migrated | model column vs migration ledger | the column attribute name |
+| `SQLA-W707` | warning | duplicate-revision | `revision` across `migration_files` | the `revision` literal |
 
 ## 8. Data Shapes
 
@@ -315,6 +333,7 @@ Now you delete `0001_init.py` while keeping `0002`. On the next re-index, `revis
 - `op.drop_constraint(None, …)` or `op.create_foreign_key(None, …)` → `SQLA-W704` fires on the `None` literal; autogenerate emitted it because it couldn't name the constraint (REQ-ALM-11).
 - A constraint op whose name argument is a variable or call we can't resolve → no `SQLA-W704`; an unknowable name isn't a missing one, so we stay silent (P4).
 - A constraint op with an explicit string name (`op.drop_constraint("uq_posts_slug", …)`) → `SQLA-W704` silent; the migration is already reproducible.
+- Two files declaring the same `revision` → `SQLA-W707` on each file's `revision` literal (REQ-ALM-15). Alembic keeps only one of them and logs a warning, so the other file's `upgrade()` never runs.
 - A migration with no `revision` (half-typed) → it contributes nothing to `revision_index`; chain diagnostics treat it as unlinkable and stay silent (P4, [E07](../foundations/E07-data-model.md)).
 - A migration file with `ERROR` nodes mid-edit → the well-formed assignments and `op.*` calls extract; the broken statement is skipped; no crash (P3).
 - Go-to-definition on a table whose model lives in a not-yet-indexed file → returns nothing until the scan settles; never a phantom location (P4).
@@ -342,6 +361,7 @@ Each row is a behavior under test. The chain rules use multi-file fixtures so th
 | Two unmerged heads → `SQLA-W702` on each head's `revision` literal | integration | [multiple-heads](../foundations/E17-testing.md#multiple-heads) | REQ-ALM-04 |
 | An `op.*` table no model owns → `SQLA-H703`; `create_table` skipped | unit | [unknown-migration-table](../foundations/E17-testing.md#unknown-migration-table) | REQ-ALM-05 |
 | A constraint op with a `None`/absent name → `SQLA-W704`; an explicit string is silent | unit | [null-constraint-name](../foundations/E17-testing.md#null-constraint-name) | REQ-ALM-11 |
+| Two files declaring one `revision` → `SQLA-W707` on each; unique ids and missing ids are silent | unit, e2e | [duplicate-revision](../foundations/E17-testing.md#duplicate-revision) | REQ-ALM-15 |
 | Clean migration directory → zero Alembic findings | integration | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-ALM-03, 04, 05 |
 | `op.` offers the operations API; nothing in a non-Alembic file | unit | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-ALM-06 |
 | First string arg completes tables; a later arg completes that table's columns | unit | [clean-blog](../foundations/E17-testing.md#clean-blog) | REQ-ALM-07 |
@@ -376,6 +396,7 @@ Every load-bearing requirement maps to a test — this table is the proof.
 | REQ-ALM-10 | `req_alm_10_column_ref_jumps_to_attribute`, `req_alm_10_unresolved_column_is_silent` |
 | REQ-ALM-12 | `req_alm_12_create_table_columns_and_revision_refs` |
 | REQ-ALM-13 | `req_alm_13_history_rules_default_off` |
+| REQ-ALM-15 | `req_alm_15_duplicate_revision_fires_on_every_definer`, `req_alm_15_unique_revisions_silent`, `req_alm_15_missing_revision_silent` |
 | REQ-ALM-14 | (pointer requirement — covered by [F17](F17-alembic-navigation.md#114-requirement-coverage), [F18](F18-code-lens.md#114-requirement-coverage), [F19](F19-document-links.md#114-requirement-coverage)) |
 
 ## 12. End-to-End Test Plan
@@ -446,6 +467,8 @@ The §12.2 scenarios, written Given/When/Then, are this feature's acceptance cri
 - **Testing:** [E17-testing](../foundations/E17-testing.md#5-fixtures-registry) — the [broken-migration-chain](../foundations/E17-testing.md#broken-migration-chain), [multiple-heads](../foundations/E17-testing.md#multiple-heads), and [unknown-migration-table](../foundations/E17-testing.md#unknown-migration-table) fixtures; [E29-e2e-testing](../foundations/E29-e2e-testing.md#2-coverage-policy) — the journey harness §12 drives.
 
 ## 17. Changelog
+
+- **2026-12-10** — v0.6: added `SQLA-W707` duplicate-revision (warning, on) — fires on every migration file that shares a `revision` id with another, since Alembic keeps only one of them (REQ-ALM-15). Exact, workspace-wide, no quick-fix. Added the catalog row, the §10 edge case, the `duplicate-revision` fixture link, and the §11 plan/coverage rows.
 
 - **2026-12-01** — REQ-ALM-12 implemented: `create_table` columns, `opaque_columns`, `new_column_name`, batch `add_column` column, and `RevisionRef`s for `down_revision` / `depends_on` (string, tuple, list, annotated). Bead `njq.1`.
 - **2026-12-01** — v0.6: Documented in REQ-ALM-05 that `SQLA-H703` also stays silent for a table created by a `create_table` elsewhere in the same migration (decision: that table is new in this migration and cannot be indexed yet; no code change).

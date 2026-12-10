@@ -340,6 +340,13 @@ def test_sqla_w704_null_constraint_name():
     assert "SQLA-W704" in codes(findings)
 
 
+def test_sqla_w707_duplicate_revision():
+    """Two migration files declare the same revision id → SQLA-W707 on both."""
+    findings = check("w707")
+    assert codes(findings) == ["SQLA-W707", "SQLA-W707"], codes(findings)
+    assert all("0002_add_comments.py, 0002_add_posts.py" in f["message"] for f in findings)
+
+
 # ── noqa suppression ──────────────────────────────────────────────────────────
 
 

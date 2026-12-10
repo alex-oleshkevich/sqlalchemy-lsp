@@ -78,6 +78,7 @@ Codes marked off are enabled through `select`.
 | `SQLA-W704` | null-constraint-name | on |
 | `SQLA-I705` | model-table-never-migrated | off |
 | `SQLA-I706` | model-column-never-migrated | off |
+| `SQLA-W707` | duplicate-revision | on |
 | `SQLA-W901` | unused-noqa | on |
 
 The letter after `SQLA-` is the default severity: E error, W warning, H hint, I info. The first digit is the family, so `SQLA-3xx` selects every foreign-key check.

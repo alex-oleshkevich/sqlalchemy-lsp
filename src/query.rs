@@ -400,6 +400,27 @@ pub fn compute_head_set(state: &WorkspaceState) -> HashMap<String, Vec<String>> 
     heads
 }
 
+/// Map every revision id that more than one migration file declares to those files' URIs (sorted).
+///
+/// Alembic keeps only the last file it loads for a duplicated id, so the other file silently drops
+/// out of the history. Revisions declared exactly once are absent from the map.
+pub fn compute_duplicate_revisions(state: &WorkspaceState) -> HashMap<String, Vec<Uri>> {
+    let mut definers: HashMap<String, Vec<Uri>> = HashMap::new();
+    for entry in state.migration_files.iter() {
+        if let Some(rev) = &entry.value().revision {
+            definers
+                .entry(rev.clone())
+                .or_default()
+                .push(entry.key().clone());
+        }
+    }
+    definers.retain(|_, uris| uris.len() > 1);
+    for uris in definers.values_mut() {
+        uris.sort_by(|a, b| a.as_str().cmp(b.as_str())); // deterministic message
+    }
+    definers
+}
+
 // ── Reference sites (string intelligence) ─────────────────────────────────────
 
 /// What a reference site names, resolved against the live index.

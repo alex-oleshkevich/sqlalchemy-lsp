@@ -552,6 +552,7 @@ fn compute_raw_diagnostics(
     }
 
     let heads = alembic_diag::compute_head_set(state);
+    let duplicates = alembic_diag::compute_duplicate_revisions(state);
     let migration_uris: Vec<Uri> = state
         .migration_files
         .iter()
@@ -564,7 +565,7 @@ fn compute_raw_diagnostics(
         let alembic = state
             .migration_files
             .get(&uri)
-            .map(|mf| alembic_diag::check_migration(&mf, state, &heads))
+            .map(|mf| alembic_diag::check_migration(&mf, state, &heads, &duplicates))
             .unwrap_or_default();
         all.entry(uri).or_default().extend(alembic);
     }

@@ -1,15 +1,18 @@
 /// F13 — Alembic diagnostics (SQLA-7xx).
 ///
-/// Four rules that read the migration index:
+/// Five rules that read the migration index:
 ///   W701 broken-migration-chain  — dangling down_revision pointer
 ///   W702 multiple-heads          — two or more unmerged heads
 ///   H703 unknown-migration-table — op.* names a table no model owns
 ///   W704 null-constraint-name    — constraint op passes None or omits the name
+///   W707 duplicate-revision      — two files declare the same revision id
 ///
 /// `check_migration` is called from Pass 2 for every known migration URI.
 use std::collections::{HashMap, HashSet};
 
-use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
+use tower_lsp_server::ls_types::{
+    Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range, Uri,
+};
 
 use crate::{
     alembic::{DownRevision, MigrationFile},
@@ -55,18 +58,20 @@ fn zero_range() -> types::Range {
 
 // ── Head-set computation ──────────────────────────────────────────────────────
 
-pub use crate::query::compute_head_set;
+pub use crate::query::{compute_duplicate_revisions, compute_head_set};
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 /// Run all F13 lints on a single migration file.
 ///
-/// `heads` is pre-computed by `compute_head_set` and passed in to avoid repeating
-/// the cross-file computation for every URI.
+/// `heads` and `duplicates` are pre-computed by `compute_head_set` and
+/// `compute_duplicate_revisions` and passed in to avoid repeating the cross-file
+/// computation for every URI.
 pub fn check_migration(
     mf: &MigrationFile,
     state: &WorkspaceState,
     heads: &HashMap<String, Vec<String>>,
+    duplicates: &HashMap<String, Vec<Uri>>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
 
@@ -74,6 +79,7 @@ pub fn check_migration(
     w702_multiple_heads(mf, heads, &mut out);
     h703_unknown_table(mf, state, &mut out);
     w704_null_constraint_name(mf, &mut out);
+    w707_duplicate_revision(mf, duplicates, &mut out);
 
     crate::util::findings::sort_findings(&mut out);
     out
@@ -188,6 +194,36 @@ fn w704_null_constraint_name(mf: &MigrationFile, out: &mut Vec<Diagnostic>) {
 }
 
 // ── Unit tests ─────────────────────────────────────────────────────────────────
+
+// ── W707 — duplicate-revision ─────────────────────────────────────────────────
+
+fn w707_duplicate_revision(
+    mf: &MigrationFile,
+    duplicates: &HashMap<String, Vec<Uri>>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let Some((rev, files)) = mf
+        .revision
+        .as_ref()
+        .and_then(|r| duplicates.get(r).map(|files| (r, files)))
+    else {
+        return;
+    };
+    let names: Vec<&str> = files
+        .iter()
+        .map(|u| u.path().as_str().rsplit('/').next().unwrap_or_default())
+        .collect();
+    let range = mf.revision_range.unwrap_or_else(zero_range);
+    out.push(diag(
+        "SQLA-W707",
+        DiagnosticSeverity::WARNING,
+        format!(
+            "Revision `{rev}` is declared in more than one file: {}",
+            names.join(", ")
+        ),
+        range,
+    ));
+}
 
 #[cfg(test)]
 mod tests {
@@ -319,7 +355,7 @@ mod tests {
             ..mf_base("c3", DownRevision::None)
         };
         let heads = HashMap::new();
-        let diags = check_migration(&mf, &state, &heads);
+        let diags = check_migration(&mf, &state, &heads, &HashMap::new());
         assert!(diags.iter().any(|d| code(d) == "SQLA-W701"), "{diags:?}");
     }
 
@@ -328,7 +364,7 @@ mod tests {
         let state = WorkspaceState::new();
         let mf = mf_base("a1", DownRevision::None);
         let heads = HashMap::new();
-        let diags = check_migration(&mf, &state, &heads);
+        let diags = check_migration(&mf, &state, &heads, &HashMap::new());
         assert!(!diags.iter().any(|d| code(d) == "SQLA-W701"), "{diags:?}");
     }
 
@@ -340,7 +376,7 @@ mod tests {
             .insert("a1".to_string(), uri("file:///a.py"));
         let mf = mf_base("b2", DownRevision::Single("a1".to_string()));
         let heads = HashMap::new();
-        let diags = check_migration(&mf, &state, &heads);
+        let diags = check_migration(&mf, &state, &heads, &HashMap::new());
         assert!(!diags.iter().any(|d| code(d) == "SQLA-W701"), "{diags:?}");
     }
 
@@ -355,7 +391,7 @@ mod tests {
             DownRevision::Multiple(vec!["a1".to_string(), "b2".to_string()]),
         );
         let heads = HashMap::new();
-        let diags = check_migration(&mf, &state, &heads);
+        let diags = check_migration(&mf, &state, &heads, &HashMap::new());
         let w701_count = diags.iter().filter(|d| code(d) == "SQLA-W701").count();
         assert_eq!(w701_count, 1, "one missing parent → one finding");
     }
@@ -383,7 +419,7 @@ mod tests {
             .migration_files
             .get(&uri(&format!("file://{path}")))
             .unwrap();
-        check_migration(&mf, state, heads)
+        check_migration(&mf, state, heads, &HashMap::new())
             .into_iter()
             .filter(|d| code(d) == "SQLA-W702")
             .collect()
@@ -464,7 +500,7 @@ mod tests {
         let mut mf = mf_base("a1", DownRevision::None);
         mf.op_calls = vec![op_call("add_column", Some("typo_posts"))];
         let heads = HashMap::new();
-        let diags = check_migration(&mf, &state, &heads);
+        let diags = check_migration(&mf, &state, &heads, &HashMap::new());
         assert!(diags.iter().any(|d| code(d) == "SQLA-H703"), "{diags:?}");
     }
 
@@ -476,7 +512,7 @@ mod tests {
         let mut mf = mf_base("a1", DownRevision::None);
         mf.op_calls = vec![op_call("add_column", Some("posts"))];
         let heads = HashMap::new();
-        let diags = check_migration(&mf, &state, &heads);
+        let diags = check_migration(&mf, &state, &heads, &HashMap::new());
         assert!(!diags.iter().any(|d| code(d) == "SQLA-H703"), "{diags:?}");
     }
 
@@ -487,7 +523,7 @@ mod tests {
         let mut mf = mf_base("a1", DownRevision::None);
         mf.op_calls = vec![op_call("create_table", Some("new_table"))];
         let heads = HashMap::new();
-        let diags = check_migration(&mf, &state, &heads);
+        let diags = check_migration(&mf, &state, &heads, &HashMap::new());
         assert!(!diags.iter().any(|d| code(d) == "SQLA-H703"), "{diags:?}");
     }
 
@@ -499,7 +535,7 @@ mod tests {
         let mut mf = mf_base("a1", DownRevision::None);
         mf.op_calls = vec![constraint_op_null("drop_constraint", Some("posts"))];
         let heads = HashMap::new();
-        let diags = check_migration(&mf, &state, &heads);
+        let diags = check_migration(&mf, &state, &heads, &HashMap::new());
         assert!(diags.iter().any(|d| code(d) == "SQLA-W704"), "{diags:?}");
     }
 
@@ -510,7 +546,7 @@ mod tests {
         // null_constraint_name_range is None → named → silent
         mf.op_calls = vec![op_call("drop_constraint", Some("posts"))];
         let heads = HashMap::new();
-        let diags = check_migration(&mf, &state, &heads);
+        let diags = check_migration(&mf, &state, &heads, &HashMap::new());
         assert!(!diags.iter().any(|d| code(d) == "SQLA-W704"), "{diags:?}");
     }
 
@@ -684,7 +720,7 @@ def downgrade(): pass
         let heads = compute_head_set(&state);
         for uri in &mig_uris {
             let mf = state.migration_files.get(uri).unwrap();
-            let diags = check_migration(&mf, &state, &heads);
+            let diags = check_migration(&mf, &state, &heads, &HashMap::new());
             assert!(
                 diags.is_empty(),
                 "clean_blog migration {:?}: unexpected findings: {diags:?}",
@@ -719,12 +755,68 @@ def downgrade(): pass
         state
             .revision_index
             .insert("a2".into(), uri("file:///a2.py"));
-        let diags = check_migration(&mf, &state, &HashMap::new());
+        let diags = check_migration(&mf, &state, &HashMap::new(), &HashMap::new());
         assert!(
             !diags
                 .iter()
                 .any(|d| matches!(code(d), "SQLA-H703" | "SQLA-W704" | "SQLA-W701")),
             "{diags:?}"
         );
+    }
+
+    // ── W707 ──────────────────────────────────────────────────────────────────
+
+    fn w707_on(state: &WorkspaceState, path: &str) -> Vec<Diagnostic> {
+        let mf = state
+            .migration_files
+            .get(&uri(&format!("file://{path}")))
+            .unwrap();
+        let duplicates = compute_duplicate_revisions(state);
+        check_migration(&mf, state, &HashMap::new(), &duplicates)
+            .into_iter()
+            .filter(|d| code(d) == "SQLA-W707")
+            .collect()
+    }
+
+    #[test]
+    fn req_alm_15_duplicate_revision_fires_on_every_definer() {
+        let (state, _) = indexed(&[
+            ("/m/versions/a0.py", "a0", DownRevision::None),
+            ("/m/versions/b1.py", "a1", DownRevision::Single("a0".into())),
+            ("/m/versions/a1.py", "a1", DownRevision::Single("a0".into())),
+        ]);
+        for path in ["/m/versions/a1.py", "/m/versions/b1.py"] {
+            let diags = w707_on(&state, path);
+            assert_eq!(diags.len(), 1, "{path}: {diags:?}");
+            assert_eq!(
+                diags[0].message,
+                "Revision `a1` is declared in more than one file: a1.py, b1.py"
+            );
+            assert_eq!(diags[0].range, to_lsp(def_range()));
+        }
+        assert!(w707_on(&state, "/m/versions/a0.py").is_empty(), "unique id");
+    }
+
+    #[test]
+    fn req_alm_15_unique_revisions_silent() {
+        let (state, _) = indexed(&[
+            ("/m/versions/a0.py", "a0", DownRevision::None),
+            ("/m/versions/a1.py", "a1", DownRevision::Single("a0".into())),
+        ]);
+        assert!(compute_duplicate_revisions(&state).is_empty());
+        assert!(w707_on(&state, "/m/versions/a1.py").is_empty());
+    }
+
+    #[test]
+    fn req_alm_15_missing_revision_silent() {
+        let state = WorkspaceState::new();
+        for path in ["/m/versions/x.py", "/m/versions/y.py"] {
+            let mf = MigrationFile {
+                revision: None,
+                ..mf_base("unused", DownRevision::None)
+            };
+            state.update_migration(&uri(&format!("file://{path}")), mf);
+        }
+        assert!(compute_duplicate_revisions(&state).is_empty());
     }
 }
